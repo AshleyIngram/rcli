@@ -24,7 +24,7 @@ import org.jetbrains.skia.Typeface
 
 /**
  * Deterministic Skiko-based renderer that turns a [TerminalFrame] (cell grid + z-ordered RGBA
- * graphics layers) into PNG bytes using bundled monospace fonts.
+ * graphics layers) into PNG bytes using bundled monospace fonts and geometric box/block elements.
  *
  * Designed for headless visual verification and PR screenshots with reproducible pixels across
  * OSes.
@@ -121,11 +121,16 @@ object AnsiToPngRenderer {
     val top = (row * cellSize.height).toFloat()
     val bottom = top + cellSize.height
     for (col in 0 until grid.columns) {
-      val bg = palette.resolveBg(grid[col, row])
+      val cell = grid[col, row]
+      // Skip continuation cells: the leader spans all displayWidth columns with its resolved bg
+      // (ensuring reversed wide characters color both columns identically).
+      if (cell.isContinuation) continue
+      val bg = palette.resolveBg(cell)
       if (bg != palette.defaultBg) {
         paint.color = bg
         val left = (col * cellSize.width).toFloat()
-        canvas.drawRect(Rect.makeLTRB(left, top, left + cellSize.width, bottom), paint)
+        val width = (cell.displayWidth * cellSize.width).toFloat()
+        canvas.drawRect(Rect.makeLTRB(left, top, left + width, bottom), paint)
       }
     }
   }
@@ -167,33 +172,56 @@ object AnsiToPngRenderer {
       cell.textScale.scale.toFloat() * cell.textScale.numerator / cell.textScale.denominator
     val spanWidth = (cell.displayWidth * ctx.cellSize.width * cell.textScale.scale).toFloat()
     val spanHeight = (ctx.cellSize.height * cell.textScale.scale).toFloat()
+    val cellBox = Rect.makeXYWH(left, top, spanWidth, spanHeight)
 
-    if (cell.grapheme != " ") {
-      ctx.paint.color = fg
-      val activeTypeface = if (cell.attrs.bold) boldTypeface else regularTypeface
-      val drawWithFont: (Font) -> Unit = { font ->
-        val metrics = font.metrics
-        val baseline = top + (spanHeight - (metrics.descent + metrics.ascent)) / 2f
-        if (cell.attrs.italic) {
-          ctx.canvas.save()
-          ctx.canvas.skew(-0.2f, 0f)
-          ctx.canvas.drawString(cell.grapheme, left + baseline * 0.2f, baseline, font, ctx.paint)
-          ctx.canvas.restore()
-        } else {
-          ctx.canvas.drawString(cell.grapheme, left, baseline, font, ctx.paint)
-        }
-      }
-      if (cell.textScale.isNormal) {
-        drawWithFont(if (cell.attrs.bold) ctx.boldFont else ctx.regularFont)
-      } else {
-        Font(activeTypeface, ctx.cellSize.baseFontSize * scale).use(drawWithFont)
-      }
+    if (
+      cell.grapheme != " " &&
+        !BoxAndBlockGlyphPainter.tryDraw(ctx.canvas, cell.grapheme, cellBox, fg, ctx.paint)
+    ) {
+      drawFontGlyph(ctx, cell, fg, cellBox, scale)
     }
 
-    drawCellDecorations(ctx, cell, fg, Rect.makeXYWH(left, top, spanWidth, spanHeight))
+    drawCellDecorations(ctx, cell, fg, cellBox)
+  }
+
+  private fun drawFontGlyph(
+    ctx: TextRenderContext,
+    cell: Cell,
+    fg: Int,
+    cellBox: Rect,
+    scale: Float,
+  ) {
+    ctx.paint.color = fg
+    ctx.paint.mode = PaintMode.FILL
+    ctx.paint.isAntiAlias = true
+    val activeTypeface = if (cell.attrs.bold) boldTypeface else regularTypeface
+    val drawWithFont: (Font) -> Unit = { font ->
+      val metrics = font.metrics
+      val glyphWidth = font.measureTextWidth(cell.grapheme, ctx.paint)
+      val drawX = cellBox.left + ((cellBox.width - glyphWidth) / 2f).coerceAtLeast(0f)
+      val baseline = cellBox.top + (cellBox.height - (metrics.descent + metrics.ascent)) / 2f
+      if (cell.attrs.italic) {
+        ctx.canvas.save()
+        try {
+          ctx.canvas.skew(-0.2f, 0f)
+          ctx.canvas.drawString(cell.grapheme, drawX + baseline * 0.2f, baseline, font, ctx.paint)
+        } finally {
+          ctx.canvas.restore()
+        }
+      } else {
+        ctx.canvas.drawString(cell.grapheme, drawX, baseline, font, ctx.paint)
+      }
+    }
+    if (cell.textScale.isNormal) {
+      drawWithFont(if (cell.attrs.bold) ctx.boldFont else ctx.regularFont)
+    } else {
+      Font(activeTypeface, ctx.cellSize.baseFontSize * scale).use(drawWithFont)
+    }
   }
 
   private fun drawCellDecorations(ctx: TextRenderContext, cell: Cell, fg: Int, cellBox: Rect) {
+    ctx.paint.mode = PaintMode.STROKE
+    ctx.paint.isAntiAlias = true
     if (cell.attrs.underlineStyle != UnderlineStyle.NONE) {
       ctx.paint.color = resolveColor(cell.attrs.underlineColor, fg)
       ctx.paint.strokeWidth = 1.5f
@@ -211,33 +239,6 @@ object AnsiToPngRenderer {
     }
   }
 
-  private fun drawGraphicsLayers(
-    canvas: Canvas,
-    layers: List<GraphicsLayer>,
-    cellSize: CellSizePx,
-  ) {
-    for (layer in layers) {
-      val info =
-        ImageInfo(
-          width = layer.pixelWidth,
-          height = layer.pixelHeight,
-          colorType = ColorType.RGBA_8888,
-          alphaType = ColorAlphaType.UNPREMUL,
-        )
-      val pixels = layer.copyRgbaPixels()
-      Image.makeRaster(info, pixels, layer.pixelWidth * 4).use { image ->
-        val dst =
-          Rect.makeLTRB(
-            (layer.bounds.left * cellSize.width).toFloat(),
-            (layer.bounds.top * cellSize.height).toFloat(),
-            (layer.bounds.right * cellSize.width).toFloat(),
-            (layer.bounds.bottom * cellSize.height).toFloat(),
-          )
-        canvas.drawImageRect(image, dst)
-      }
-    }
-  }
-
   private fun loadBundledTypeface(resourcePath: String): Typeface {
     val stream =
       checkNotNull(AnsiToPngRenderer::class.java.classLoader.getResourceAsStream(resourcePath)) {
@@ -249,11 +250,6 @@ object AnsiToPngRenderer {
         "Failed to decode bundled font: $resourcePath"
       }
     }
-  }
-
-  private data class CellSizePx(val width: Int, val height: Int) {
-    val baseFontSize: Float
-      get() = height * 0.72f
   }
 
   private data class ThemePalette(val defaultFg: Int, val defaultBg: Int) {
@@ -289,6 +285,38 @@ object AnsiToPngRenderer {
     val boldFont: Font,
     val paint: Paint,
   )
+}
+
+private data class CellSizePx(val width: Int, val height: Int) {
+  val baseFontSize: Float
+    get() = height * 0.72f
+}
+
+private fun drawGraphicsLayers(
+  canvas: Canvas,
+  layers: List<GraphicsLayer>,
+  cellSize: CellSizePx,
+) {
+  for (layer in layers) {
+    val info =
+      ImageInfo(
+        width = layer.pixelWidth,
+        height = layer.pixelHeight,
+        colorType = ColorType.RGBA_8888,
+        alphaType = ColorAlphaType.UNPREMUL,
+      )
+    val pixels = layer.copyRgbaPixels()
+    Image.makeRaster(info, pixels, layer.pixelWidth * 4).use { image ->
+      val dst =
+        Rect.makeLTRB(
+          (layer.bounds.left * cellSize.width).toFloat(),
+          (layer.bounds.top * cellSize.height).toFloat(),
+          (layer.bounds.right * cellSize.width).toFloat(),
+          (layer.bounds.bottom * cellSize.height).toFloat(),
+        )
+      canvas.drawImageRect(image, dst)
+    }
+  }
 }
 
 private fun resolveColor(color: TerminalColor, fallback: Int): Int =

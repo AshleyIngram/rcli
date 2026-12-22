@@ -14,6 +14,8 @@ import dev.rcli.core.surface.TerminalFrame
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
+import java.util.Locale
+import java.util.Properties
 import kotlinx.serialization.json.Json
 
 /**
@@ -21,7 +23,10 @@ import kotlinx.serialization.json.Json
  * screenshots from the live upstream `operations.json` schema and profile classifiers.
  */
 object ConformanceReportGenerator {
-  private const val REMOTE_COMPOSE_VERSION = "1.0.0-alpha26"
+  private const val METADATA_RESOURCE = "rcli-conformance.properties"
+  private const val VERSION_PROPERTY_KEY = "remoteComposeVersion"
+
+  private val remoteComposeVersion: String by lazy { loadRemoteComposeVersion() }
 
   private val prettyJson = Json {
     prettyPrint = true
@@ -65,7 +70,7 @@ object ConformanceReportGenerator {
     return ConformanceReport(
       schemaVersion = schema.schemaVersion,
       remoteComposeApiLevel = schema.targetApiLevel,
-      remoteComposeArtifactVersion = REMOTE_COMPOSE_VERSION,
+      remoteComposeArtifactVersion = remoteComposeVersion,
       gitSha = gitSha,
       generatedAtIso = generatedAtIso,
       totalSchemaOpcodes = schema.operations.size,
@@ -105,14 +110,14 @@ object ConformanceReportGenerator {
     appendLine("| :--- | ---: | ---: | ---: | ---: |")
     for (profile in report.profiles) {
       val pct =
-        if (report.totalSchemaOpcodes == 0) {
-          0.0
-        } else {
-          (profile.supportedCount + profile.approximatedCount) * 100.0 / report.totalSchemaOpcodes
-        }
+        formatCoveragePct(
+          supported = profile.supportedCount,
+          approximated = profile.approximatedCount,
+          total = report.totalSchemaOpcodes,
+        )
       appendLine(
         "| `${profile.profileId}` | ${profile.supportedCount} | ${profile.approximatedCount} | " +
-          "${profile.unsupportedCount} | ${"%.1f".format(pct)}% |",
+          "${profile.unsupportedCount} | $pct% |",
       )
     }
     appendLine()
@@ -125,6 +130,27 @@ object ConformanceReportGenerator {
         "| ${tier.tierId} | ${tier.name} | ${tier.passed} / ${tier.total} | ${tier.status} |",
       )
     }
+  }
+
+  internal fun formatCoveragePct(supported: Int, approximated: Int, total: Int): String {
+    val pct = if (total == 0) 0.0 else (supported + approximated) * 100.0 / total
+    return String.format(Locale.ROOT, "%.1f", pct)
+  }
+
+  private fun loadRemoteComposeVersion(): String {
+    val stream =
+      checkNotNull(
+        ConformanceReportGenerator::class.java.classLoader.getResourceAsStream(METADATA_RESOURCE),
+      ) {
+        "Missing generated conformance metadata resource: $METADATA_RESOURCE"
+      }
+    val props = Properties()
+    stream.use { props.load(it) }
+    val version = props.getProperty(VERSION_PROPERTY_KEY)?.trim().orEmpty()
+    check(version.isNotEmpty()) {
+      "Missing '$VERSION_PROPERTY_KEY' in generated $METADATA_RESOURCE"
+    }
+    return version
   }
 
   private fun defaultBaselineClassifiers(): Map<String, (Int) -> SupportLevel> =
@@ -156,25 +182,30 @@ object ConformanceReportGenerator {
     val cardBg = TerminalColor.Rgb.of(28, 33, 40)
 
     drawBox(grid, CellRect(1, 1, 55, 8), accent, cardBg)
-    writeText(grid, 3, 2, "rcli — RemoteCompose Terminal Player", accent, cardBg, bold = true)
-    writeText(
-      grid,
-      3,
-      4,
-      "Schema: ${report.remoteComposeArtifactVersion} (API ${report.remoteComposeApiLevel})",
-      TerminalColor.Default,
-      cardBg,
-    )
-    writeText(
-      grid,
-      3,
-      5,
-      "Upstream Opcodes Tracked: ${report.totalSchemaOpcodes}",
-      green,
-      cardBg,
-      bold = true,
-    )
-    writeText(grid, 3, 6, "Profiles: standard (ANSI) | kitty (Hybrid)", muted, cardBg)
+    grid.pushClip(CellRect(2, 2, 54, 7))
+    try {
+      writeText(grid, 3, 2, "rcli — RemoteCompose Terminal Player", accent, cardBg, bold = true)
+      writeText(
+        grid,
+        3,
+        4,
+        "Schema: ${report.remoteComposeArtifactVersion} (API ${report.remoteComposeApiLevel})",
+        TerminalColor.Default,
+        cardBg,
+      )
+      writeText(
+        grid,
+        3,
+        5,
+        "Upstream Opcodes Tracked: ${report.totalSchemaOpcodes}",
+        green,
+        cardBg,
+        bold = true,
+      )
+      writeText(grid, 3, 6, "Profiles: standard (ANSI) | kitty (Hybrid)", muted, cardBg)
+    } finally {
+      grid.popClip()
+    }
 
     // Subtle accent bar rendered via negative-z RGBA layer behind the header row.
     val barW = 4

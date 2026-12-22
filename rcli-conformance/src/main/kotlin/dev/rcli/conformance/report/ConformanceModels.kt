@@ -59,19 +59,27 @@ data class ConformanceDelta(
 /** Delta in supported/approximated/unsupported opcode counts for one profile. */
 data class ProfileDelta(
   val profileId: String,
+  val currentSupported: Int,
+  val currentApproximated: Int,
+  val currentUnsupported: Int,
   val supportedDelta: Int,
   val approximatedDelta: Int,
   val unsupportedDelta: Int,
   val newlySupported: List<String>,
   val newlyRegressed: List<String>,
+  val added: Boolean = false,
+  val removed: Boolean = false,
 )
 
-/** Delta in passed/total counts for one conformance tier. */
+/** Delta in passed/total/failed counts for one conformance tier. */
 data class TierDelta(
   val tierId: String,
   val name: String,
   val passedDelta: Int,
   val totalDelta: Int,
+  val failedDelta: Int,
   val currentPassed: Int,
   val currentTotal: Int,
+  val added: Boolean = false,
+  val removed: Boolean = false,
 )

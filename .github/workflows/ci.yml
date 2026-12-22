@@ -36,20 +36,30 @@ jobs:
 
       - name: Fetch main conformance baseline (if published)
         if: github.event_name == 'pull_request'
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
-          PAGES_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/conformance-report.json"
-          if curl -fsSL "$PAGES_URL" -o main-conformance-report.json; then
+          PAGES_URL="https://${REPO_OWNER}.github.io/${REPO_NAME}/conformance-report.json"
+          if curl -fsSL --connect-timeout 10 --max-time 30 "$PAGES_URL" -o main-conformance-report.json.tmp; then
+            mv main-conformance-report.json.tmp main-conformance-report.json
             echo "Downloaded baseline from $PAGES_URL"
           else
+            rm -f main-conformance-report.json.tmp
             echo "No published baseline found yet at $PAGES_URL; proceeding without baseline."
           fi
 
-      - name: Generate conformance report, diff, and screenshots
+      - name: Generate conformance report, diff, screenshots, and Pages site preview
+        env:
+          CONFORMANCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [ -f main-conformance-report.json ]; then
-            ./gradlew :rcli-conformance:diffConformanceReport -Pbaseline="$(pwd)/main-conformance-report.json" -PconformanceGitSha="${{ github.sha }}" --no-daemon
+            ./gradlew :rcli-conformance:diffConformanceReport :rcli-conformance:generateConformanceSite \
+              -Pbaseline="$(pwd)/main-conformance-report.json" \
+              -PconformanceGitSha="$CONFORMANCE_SHA" --no-daemon
           else
-            ./gradlew :rcli-conformance:diffConformanceReport -PconformanceGitSha="${{ github.sha }}" --no-daemon
+            ./gradlew :rcli-conformance:diffConformanceReport :rcli-conformance:generateConformanceSite \
+              -PconformanceGitSha="$CONFORMANCE_SHA" --no-daemon
           fi
 
       - name: Upload conformance report and PNG screenshots
@@ -75,7 +85,7 @@ jobs:
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const body = fs.readFileSync(path, 'utf8') +
               `\n\n---\n📎 **Artifacts & Screenshots**: Download \`conformance-report-and-screenshots\` from [this CI run](${runUrl}).\n`;
-            const { data: comments } = await github.rest.issues.listComments({
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,

@@ -106,14 +106,14 @@ object ConformanceSiteGenerator {
     appendLine("  <div class=\"cards\">")
     for (profile in report.profiles) {
       val pct =
-        if (report.totalSchemaOpcodes == 0) {
-          0.0
-        } else {
-          (profile.supportedCount + profile.approximatedCount) * 100.0 / report.totalSchemaOpcodes
-        }
+        ConformanceReportGenerator.formatCoveragePct(
+          supported = profile.supportedCount,
+          approximated = profile.approximatedCount,
+          total = report.totalSchemaOpcodes,
+        )
       appendLine("    <div class=\"card\">")
       appendLine("      <h2><code>${escapeHtml(profile.profileId)}</code></h2>")
-      appendLine("      <p><strong>${"%.1f".format(pct)}%</strong> opcode coverage</p>")
+      appendLine("      <p><strong>$pct%</strong> opcode coverage</p>")
       appendLine(
         "      <p>${profile.supportedCount} supported &middot; " +
           "${profile.approximatedCount} approximated &middot; " +
@@ -141,7 +141,7 @@ object ConformanceSiteGenerator {
 
   private fun StringBuilder.appendOpcodeTable(report: ConformanceReport) {
     val profileMaps = report.profiles.map { p -> p.profileId to p.opcodes.associateBy { it.id } }
-    val allOpcodes = report.profiles.firstOrNull()?.opcodes.orEmpty()
+    val allOpcodes = report.profiles.flatMap { it.opcodes }.distinctBy { it.id }.sortedBy { it.id }
 
     append("  <table><thead><tr><th>ID</th><th>Operation</th><th>Category</th>")
     for ((profileId, _) in profileMaps) {

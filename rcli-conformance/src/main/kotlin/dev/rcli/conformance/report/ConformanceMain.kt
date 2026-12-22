@@ -20,6 +20,11 @@ fun main(args: Array<String>) {
     "diff" -> {
       require(args.size >= 4) { "Usage: diff <baselineJson> <currentJson> <outMd>" }
       val baselinePath = args[1].takeIf { it.isNotBlank() }?.let { Path.of(it) }
+      if (baselinePath != null) {
+        require(Files.isRegularFile(baselinePath)) {
+          "Baseline conformance report not found: $baselinePath"
+        }
+      }
       val currentPath = Path.of(args[2])
       val outMd = Path.of(args[3])
       val baseline = ConformanceDiffTool.readReportOrNull(baselinePath)

@@ -1,3 +1,5 @@
+import org.gradle.process.CommandLineArgumentProvider
+
 plugins {
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.kotlin.serialization)
@@ -21,34 +23,85 @@ dependencies {
   testImplementation(libs.kotlinx.coroutines.test)
 }
 
-val conformanceGitSha: String =
+val generatedResourcesDir = layout.buildDirectory.dir("generated/resources/rcli-conformance")
+val remoteComposeVersionProvider = libs.versions.androidx.remote
+
+val generateConformanceMetadata =
+  tasks.register("generateConformanceMetadata") {
+    inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
+    outputs.dir(generatedResourcesDir)
+    doLast {
+      val outDir = generatedResourcesDir.get().asFile
+      outDir.mkdirs()
+      outDir
+        .resolve("rcli-conformance.properties")
+        .writeText("remoteComposeVersion=${remoteComposeVersionProvider.get()}\n")
+    }
+  }
+
+sourceSets.named("main") { resources.srcDir(generateConformanceMetadata) }
+
+val conformanceGitShaProvider =
   providers
     .gradleProperty("conformanceGitSha")
     .orElse(providers.environmentVariable("GITHUB_SHA"))
     .orElse("local")
-    .get()
 
+val conformanceBaselineProvider = providers.gradleProperty("baseline").orElse("")
 val conformanceReportDir = layout.buildDirectory.dir("reports/conformance")
 val conformanceSiteDir = layout.buildDirectory.dir("reports/conformance-site")
 
-tasks.register<JavaExec>("generateConformanceReport") {
-  group = "verification"
-  description = "Generates conformance-report.json, CONFORMANCE_MATRIX.md, and preview screenshots."
-  classpath = sourceSets.main.get().runtimeClasspath
-  mainClass.set("dev.rcli.conformance.report.ConformanceMainKt")
-  args("report", conformanceReportDir.get().asFile.absolutePath, conformanceGitSha)
-}
+val generateConformanceReport =
+  tasks.register<JavaExec>("generateConformanceReport") {
+    group = "verification"
+    description =
+      "Generates conformance-report.json, CONFORMANCE_MATRIX.md, and preview screenshots."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("dev.rcli.conformance.report.ConformanceMainKt")
+    inputs.property("gitSha", conformanceGitShaProvider)
+    inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
+    outputs.file(conformanceReportDir.map { it.file("conformance-report.json") })
+    outputs.file(conformanceReportDir.map { it.file("CONFORMANCE_MATRIX.md") })
+    outputs.dir(conformanceReportDir.map { it.dir("screenshots") })
+    argumentProviders.add(
+      CommandLineArgumentProvider {
+        listOf(
+          "report",
+          conformanceReportDir.get().asFile.absolutePath,
+          conformanceGitShaProvider.get(),
+        )
+      },
+    )
+  }
 
 tasks.register<JavaExec>("diffConformanceReport") {
   group = "verification"
   description = "Diffs the generated conformance report against a baseline conformance-report.json."
-  dependsOn("generateConformanceReport")
+  dependsOn(generateConformanceReport)
   classpath = sourceSets.main.get().runtimeClasspath
   mainClass.set("dev.rcli.conformance.report.ConformanceMainKt")
-  val baselinePath = providers.gradleProperty("baseline").orElse("").get()
-  val currentJson = conformanceReportDir.get().file("conformance-report.json").asFile.absolutePath
-  val diffMd = conformanceReportDir.get().file("conformance-diff.md").asFile.absolutePath
-  args("diff", baselinePath, currentJson, diffMd)
+  val currentJsonFile = conformanceReportDir.map { it.file("conformance-report.json") }
+  val diffMdFile = conformanceReportDir.map { it.file("conformance-diff.md") }
+  inputs.file(currentJsonFile)
+  inputs.property("baselinePath", conformanceBaselineProvider)
+  inputs
+    .files(
+      conformanceBaselineProvider.map { path ->
+        if (path.isBlank()) emptyList() else listOf(file(path))
+      },
+    )
+    .optional()
+  outputs.file(diffMdFile)
+  argumentProviders.add(
+    CommandLineArgumentProvider {
+      listOf(
+        "diff",
+        conformanceBaselineProvider.get(),
+        currentJsonFile.get().asFile.absolutePath,
+        diffMdFile.get().asFile.absolutePath,
+      )
+    },
+  )
 }
 
 tasks.register<JavaExec>("generateConformanceSite") {
@@ -56,5 +109,12 @@ tasks.register<JavaExec>("generateConformanceSite") {
   description = "Generates the static HTML GitHub Pages conformance dashboard."
   classpath = sourceSets.main.get().runtimeClasspath
   mainClass.set("dev.rcli.conformance.report.ConformanceMainKt")
-  args("site", conformanceSiteDir.get().asFile.absolutePath, conformanceGitSha)
+  inputs.property("gitSha", conformanceGitShaProvider)
+  inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
+  outputs.dir(conformanceSiteDir)
+  argumentProviders.add(
+    CommandLineArgumentProvider {
+      listOf("site", conformanceSiteDir.get().asFile.absolutePath, conformanceGitShaProvider.get())
+    },
+  )
 }
