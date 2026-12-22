@@ -1,3 +1,5 @@
+import org.gradle.process.CommandLineArgumentProvider
+
 plugins {
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.kotlin.serialization)
@@ -19,4 +21,30 @@ dependencies {
   runtimeOnly(skikoRuntimeCoordinate)
 
   testImplementation(libs.kotlinx.coroutines.test)
+}
+
+val generatedResourcesDir = layout.buildDirectory.dir("generated/resources/rcli-conformance")
+val remoteComposeVersionProvider = libs.versions.androidx.remote
+
+val generateConformanceMetadata =
+  tasks.register("generateConformanceMetadata") {
+    inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
+    outputs.dir(generatedResourcesDir)
+    doLast {
+      val outDir = generatedResourcesDir.get().asFile
+      outDir.mkdirs()
+      outDir
+        .resolve("rcli-conformance.properties")
+        .writeText("remoteComposeVersion=${remoteComposeVersionProvider.get()}\n")
+    }
+  }
+
+sourceSets.named("main") { resources.srcDir(generateConformanceMetadata) }
+
+tasks.withType<Test>().configureEach {
+  jvmArgumentProviders.add(
+    CommandLineArgumentProvider {
+      listOf("-Drcli.expectedRemoteComposeVersion=${remoteComposeVersionProvider.get()}")
+    },
+  )
 }
