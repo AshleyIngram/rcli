@@ -39,6 +39,10 @@ All agents contributing to or reviewing changes in `rcli` MUST follow these stan
 
 ## 3. Unit Testing Standards
 
+- **Test naming (`Method_Scenario_Expected`)**: Every `@Test` method MUST follow the
+  `Method_Scenario_Expected` convention — three camelCase segments separated by single underscores
+  (`<methodOrTypeUnderTest>_<scenarioOrInput>_<expectedOutcome>`, e.g.
+  `diffFrom_identicalSnapshot_returnsEmpty` or `renderToPng_emptyGrid_throwsIllegalArgument`).
 - Test key flows, invariants, boundary conditions, and **negative controls** (verify both when a
   condition/feature triggers and when it does *not*).
 - **Do NOT add pointless filler tests** (e.g., testing generated data-class getters, mocking out the
@@ -53,7 +57,8 @@ separate from the authoring agent) MUST review the PR diff strictly across:
 2. **Correctness, bugs, and edge cases** (off-by-one coordinates, clipping, Unicode widths, `NaN`
    RemoteCompose IDs, malformed `.rc` streams, terminal cleanup, concurrency)
 3. **Google Kotlin Style Guide & idiomatic Kotlin compliance**
-4. **Meaningful unit tests** (rejecting missing key coverage AND rejecting pointless filler tests)
+4. **Meaningful unit tests** (enforcing `Method_Scenario_Expected` test naming, rejecting missing
+   key coverage, and rejecting pointless filler tests)
 5. **PR structure & scope** (require splitting if oversized or mixing refactors with functional work)
 6. **CI health, attached screenshots, and conformance report deltas**
 
