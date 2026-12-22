@@ -56,7 +56,7 @@ ktfmt {
 }
 
 allprojects {
-  group = "dev.rcli"
+  group = "codes.ingram.rcli"
   version = "0.1.0-SNAPSHOT"
 }
 
