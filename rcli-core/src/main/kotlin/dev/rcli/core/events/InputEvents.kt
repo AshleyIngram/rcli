@@ -1,0 +1,118 @@
+package dev.rcli.core.events
+
+import dev.rcli.core.surface.TerminalFrame
+
+/** Modifier keys active during a keyboard or pointer event. */
+public data class KeyModifiers(
+  public val shift: Boolean = false,
+  public val alt: Boolean = false,
+  public val ctrl: Boolean = false,
+  public val meta: Boolean = false,
+) {
+  public companion object {
+    public val NONE: KeyModifiers = KeyModifiers()
+  }
+}
+
+/** Key transition type (extended beyond [PRESS] when Kitty Keyboard Protocol is active). */
+public enum class KeyEventType {
+  PRESS,
+  REPEAT,
+  RELEASE,
+}
+
+/** Logical key identity parsed from VT/ANSI or Kitty Keyboard CSI-u input. */
+public sealed interface KeyCode {
+  /** Unicode character input (single code point). */
+  public data class Char(public val codePoint: Int) : KeyCode
+
+  public data object Enter : KeyCode
+
+  public data object Tab : KeyCode
+
+  public data object Escape : KeyCode
+
+  public data object Backspace : KeyCode
+
+  public data object Delete : KeyCode
+
+  public data object Up : KeyCode
+
+  public data object Down : KeyCode
+
+  public data object Left : KeyCode
+
+  public data object Right : KeyCode
+
+  public data object Home : KeyCode
+
+  public data object End : KeyCode
+
+  public data object PageUp : KeyCode
+
+  public data object PageDown : KeyCode
+}
+
+/** Mouse button identifier for pointer events. */
+public enum class MouseButton {
+  LEFT,
+  MIDDLE,
+  RIGHT,
+  NONE,
+}
+
+/** Input event delivered from a terminal backend or host TUI application to the player. */
+public sealed interface TerminalInputEvent {
+  /** Keyboard input event. */
+  public data class Key(
+    public val code: KeyCode,
+    public val modifiers: KeyModifiers = KeyModifiers.NONE,
+    public val type: KeyEventType = KeyEventType.PRESS,
+  ) : TerminalInputEvent
+
+  /**
+   * Pointer/mouse input event with 0-based cell coordinates and optional sub-cell pixel
+   * coordinates.
+   */
+  public data class Pointer(
+    public val kind: PointerKind,
+    public val col: Int,
+    public val row: Int,
+    public val button: MouseButton = MouseButton.LEFT,
+    public val modifiers: KeyModifiers = KeyModifiers.NONE,
+    public val scrollDeltaY: Int = 0,
+    public val pixelX: Float? = null,
+    public val pixelY: Float? = null,
+  ) : TerminalInputEvent
+}
+
+/** Lifecycle phase of a [TerminalInputEvent.Pointer] event. */
+public enum class PointerKind {
+  DOWN,
+  MOVE,
+  UP,
+  SCROLL,
+  CANCEL,
+}
+
+/** Host action emitted by a RemoteCompose document back to the host CLI or embedding app. */
+public sealed interface HostActionEvent {
+  /** Numeric action ID (`HostActionOperation` / `HostActionMetadataOperation`). */
+  public data class IdAction(public val id: Int, public val metadata: String) : HostActionEvent
+
+  /** Named action (`HostNamedActionOperation`). */
+  public data class NamedAction(public val name: String, public val value: Any?) : HostActionEvent
+}
+
+/** Output produced by rendering a single document frame. */
+public data class RenderResult(
+  public val frame: TerminalFrame,
+  public val needsRepaint: Boolean,
+  public val nextWakeDelayMs: Long? = null,
+) {
+  init {
+    if (nextWakeDelayMs != null) {
+      require(nextWakeDelayMs >= 0L) { "nextWakeDelayMs must be >= 0, was $nextWakeDelayMs" }
+    }
+  }
+}
