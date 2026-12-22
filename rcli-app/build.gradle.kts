@@ -7,7 +7,7 @@ val skikoRuntimeCoordinate: String by rootProject.extra
 
 application {
   applicationName = "rcli"
-  mainClass.set("dev.rcli.app.MainKt")
+  mainClass.set("codes.ingram.rcli.app.MainKt")
 }
 
 dependencies {
