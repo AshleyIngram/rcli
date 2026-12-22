@@ -21,8 +21,6 @@ style:
     excludeGuardClauses: true
   UnusedPrivateMember:
     active: true
-  UnusedImports:
-    active: true
 
 complexity:
   LongMethod:

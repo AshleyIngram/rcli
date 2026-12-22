@@ -1,6 +1,9 @@
-plugins { alias(libs.plugins.kotlin.serialization) }
+plugins {
+  alias(libs.plugins.kotlin.compose)
+  alias(libs.plugins.kotlin.serialization)
+}
 
-val skikoRuntimeClassifier: String by rootProject.extra
+val skikoRuntimeCoordinate: String by rootProject.extra
 
 dependencies {
   implementation(project(":rcli-core"))
@@ -13,9 +16,7 @@ dependencies {
   implementation(libs.androidx.remote.generator)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.skiko.awt)
-  runtimeOnly(
-    "org.jetbrains.skiko:skiko-awt-runtime-$skikoRuntimeClassifier:${libs.versions.skiko.get()}",
-  )
+  runtimeOnly(skikoRuntimeCoordinate)
 
   testImplementation(libs.kotlinx.coroutines.test)
 }

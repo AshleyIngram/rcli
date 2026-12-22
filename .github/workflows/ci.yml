@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-and-test:
@@ -31,12 +31,14 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run Gradle check (compile, ktfmtCheck, detekt, tests)
-        run: ./gradlew check ktfmtCheck --no-daemon
+        run: ./gradlew check ktfmtCheck --no-daemon --stacktrace
 
-      - name: Upload test reports on failure
+      - name: Upload test and detekt reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-reports
-          path: "**/build/reports/tests/"
+          name: ci-failure-reports
+          path: |
+            **/build/reports/tests/
+            **/build/reports/detekt/
           if-no-files-found: ignore

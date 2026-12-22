@@ -1,4 +1,9 @@
-plugins { application }
+plugins {
+  application
+  alias(libs.plugins.kotlin.compose)
+}
+
+val skikoRuntimeCoordinate: String by rootProject.extra
 
 application {
   applicationName = "rcli"
@@ -12,4 +17,5 @@ dependencies {
   implementation(libs.clikt)
   implementation(libs.androidx.remote.creation.core)
   implementation(libs.androidx.remote.creation.compose)
+  runtimeOnly(skikoRuntimeCoordinate)
 }
