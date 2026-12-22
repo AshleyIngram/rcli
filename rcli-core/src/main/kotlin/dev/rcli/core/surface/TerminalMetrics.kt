@@ -34,16 +34,24 @@ public data class TerminalMetrics(
   public val viewportPixelHeight: Float
     get() = rows * cellPixelHeight
 
-  /** Converts a pixel X coordinate to a 0-based column index via floor division. */
+  /**
+   * Converts a pixel X coordinate to a 0-based column index via floor division. Returns `0` if [x]
+   * or the scaled cell coordinate is non-finite (`NaN` or `±Infinity`).
+   */
   public fun pxToCol(x: Float): Int {
-    if (!x.isFinite()) return 0
-    return floor(x / cellPixelWidth).toInt()
+    val scaled = x / cellPixelWidth
+    if (!scaled.isFinite()) return 0
+    return floor(scaled).toInt()
   }
 
-  /** Converts a pixel Y coordinate to a 0-based row index via floor division. */
+  /**
+   * Converts a pixel Y coordinate to a 0-based row index via floor division. Returns `0` if [y] or
+   * the scaled cell coordinate is non-finite (`NaN` or `±Infinity`).
+   */
   public fun pxToRow(y: Float): Int {
-    if (!y.isFinite()) return 0
-    return floor(y / cellPixelHeight).toInt()
+    val scaled = y / cellPixelHeight
+    if (!scaled.isFinite()) return 0
+    return floor(scaled).toInt()
   }
 
   /** Returns the pixel X coordinate of the left edge of [col]. */
@@ -82,8 +90,9 @@ public data class TerminalMetrics(
     public const val DEFAULT_CELL_PIXEL_HEIGHT: Float = 16f
 
     /**
-     * Constructs [TerminalMetrics] from live terminal cell and pixel dimensions, falling back to
-     * logical default cell pixel sizes when pixel dimensions are unavailable (`<= 0`).
+     * Constructs [TerminalMetrics] from live terminal cell and pixel dimensions. Both [pixelWidth]
+     * and [pixelHeight] must be positive to use live pixel dimensions; otherwise logical defaults
+     * are used for both axes to preserve cell aspect ratio.
      */
     public fun fromTerminalSize(
       columns: Int,
@@ -93,8 +102,9 @@ public data class TerminalMetrics(
     ): TerminalMetrics {
       require(columns > 0) { "columns must be > 0, was $columns" }
       require(rows > 0) { "rows must be > 0, was $rows" }
-      val cellW = if (pixelWidth > 0) pixelWidth.toFloat() / columns else DEFAULT_CELL_PIXEL_WIDTH
-      val cellH = if (pixelHeight > 0) pixelHeight.toFloat() / rows else DEFAULT_CELL_PIXEL_HEIGHT
+      val hasPixelSize = pixelWidth > 0 && pixelHeight > 0
+      val cellW = if (hasPixelSize) pixelWidth.toFloat() / columns else DEFAULT_CELL_PIXEL_WIDTH
+      val cellH = if (hasPixelSize) pixelHeight.toFloat() / rows else DEFAULT_CELL_PIXEL_HEIGHT
       return TerminalMetrics(
         columns = columns,
         rows = rows,

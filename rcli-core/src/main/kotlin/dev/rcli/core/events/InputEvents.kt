@@ -23,8 +23,17 @@ public enum class KeyEventType {
 
 /** Logical key identity parsed from VT/ANSI or Kitty Keyboard CSI-u input. */
 public sealed interface KeyCode {
-  /** Unicode character input (single code point). */
-  public data class Char(public val codePoint: Int) : KeyCode
+  /** Unicode scalar value input (valid code point excluding UTF-16 surrogates). */
+  public data class Char(public val codePoint: Int) : KeyCode {
+    init {
+      require(
+        Character.isValidCodePoint(codePoint) &&
+          codePoint !in Character.MIN_SURROGATE.code..Character.MAX_SURROGATE.code,
+      ) {
+        "codePoint must be a valid Unicode scalar value, was 0x${codePoint.toString(16)}"
+      }
+    }
+  }
 
   public data object Enter : KeyCode
 
@@ -72,7 +81,7 @@ public sealed interface TerminalInputEvent {
 
   /**
    * Pointer/mouse input event with 0-based cell coordinates and optional sub-cell pixel
-   * coordinates.
+   * coordinates. If provided, [pixelX] and [pixelY] must both be non-null and finite.
    */
   public data class Pointer(
     public val kind: PointerKind,
@@ -83,7 +92,18 @@ public sealed interface TerminalInputEvent {
     public val scrollDeltaY: Int = 0,
     public val pixelX: Float? = null,
     public val pixelY: Float? = null,
-  ) : TerminalInputEvent
+  ) : TerminalInputEvent {
+    init {
+      require((pixelX == null) == (pixelY == null)) {
+        "pixelX and pixelY must either both be null or both be provided"
+      }
+      if (pixelX != null && pixelY != null) {
+        require(pixelX.isFinite() && pixelY.isFinite()) {
+          "pixel coordinates must be finite, were ($pixelX, $pixelY)"
+        }
+      }
+    }
+  }
 }
 
 /** Lifecycle phase of a [TerminalInputEvent.Pointer] event. */

@@ -6,6 +6,24 @@ import org.junit.jupiter.api.Test
 
 class CellGridTest {
   @Test
+  fun constructorRejectsNegativeAndOverflowingDimensions() {
+    assertFailsWith<IllegalArgumentException> { CellGrid(columns = -1, rows = 4) }
+    assertFailsWith<IllegalArgumentException> { CellGrid(columns = 4, rows = -1) }
+    assertFailsWith<IllegalArgumentException> { CellGrid(columns = 65_536, rows = 65_536) }
+    assertFailsWith<IllegalArgumentException> { CellGrid(columns = 50_000, rows = 50_000) }
+  }
+
+  @Test
+  fun getThrowsIndexOutOfBoundsForInvalidCoordinates() {
+    val grid = CellGrid(columns = 3, rows = 2)
+    assertFailsWith<IndexOutOfBoundsException> { grid[-1, 0] }
+    assertFailsWith<IndexOutOfBoundsException> { grid[3, 0] }
+    assertFailsWith<IndexOutOfBoundsException> { grid[0, 2] }
+    val snap = grid.snapshot()
+    assertFailsWith<IndexOutOfBoundsException> { snap[3, 0] }
+  }
+
+  @Test
   fun clipStackIntersectsNestedRectsAndBlocksOutOfBoundsWrites() {
     val grid = CellGrid(columns = 6, rows = 4)
     grid.pushClip(CellRect(1, 1, 5, 4))
@@ -35,25 +53,33 @@ class CellGridTest {
   }
 
   @Test
-  fun wideCharacterWritesContinuationAndCleansUpOverlapsFromEitherHalf() {
+  fun wideCharacterOverlapCleanupHandlesSingleAndDualSpanWrites() {
     val grid = CellGrid(columns = 5, rows = 1)
     val bg = TerminalColor.Rgb.of(10, 20, 30)
-    val wide = Cell(grapheme = "漢", bg = bg, displayWidth = 2)
+    val wideA = Cell(grapheme = "漢", bg = bg, displayWidth = 2)
+    val wideB = Cell(grapheme = "字", displayWidth = 2)
 
-    grid[1, 0] = wide
-    assertThat(grid[1, 0]).isEqualTo(wide)
+    grid[1, 0] = wideA
+    assertThat(grid[1, 0]).isEqualTo(wideA)
     assertThat(grid[2, 0]).isEqualTo(Cell.continuation(bg = bg))
+
+    // Passing a continuation cell directly must be a no-op (negative control).
+    grid[1, 0] = Cell.continuation()
+    assertThat(grid[1, 0]).isEqualTo(wideA)
 
     // Overwriting the trailing continuation cell must clear the orphaned leading cell.
     grid[2, 0] = Cell("A")
     assertThat(grid[1, 0]).isEqualTo(Cell.EMPTY)
     assertThat(grid[2, 0]).isEqualTo(Cell("A"))
 
-    // Write wide again, then overwrite the leading cell; trailing continuation must clear.
-    grid[1, 0] = wide
-    grid[1, 0] = Cell("B")
-    assertThat(grid[1, 0]).isEqualTo(Cell("B"))
-    assertThat(grid[2, 0]).isEqualTo(Cell.EMPTY)
+    // Two adjacent wide chars [0..1] and [2..3]; writing a wide char at [1..2] clears both halves.
+    grid[0, 0] = wideA
+    grid[2, 0] = wideB
+    grid[1, 0] = Cell(grapheme = "語", displayWidth = 2)
+    assertThat(grid[0, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(grid[1, 0]).isEqualTo(Cell(grapheme = "語", displayWidth = 2))
+    assertThat(grid[2, 0]).isEqualTo(Cell.continuation())
+    assertThat(grid[3, 0]).isEqualTo(Cell.EMPTY)
   }
 
   @Test
@@ -61,7 +87,6 @@ class CellGridTest {
     val grid = CellGrid(columns = 4, rows = 1)
     val wide = Cell(grapheme = "漢", displayWidth = 2)
 
-    // Column 3 has no column 4 for the trailing half, so the write must be dropped.
     grid[3, 0] = wide
     assertThat(grid[3, 0]).isEqualTo(Cell.EMPTY)
 
@@ -72,17 +97,20 @@ class CellGridTest {
   }
 
   @Test
-  fun diffFromEmitsMinimalChangesAndFullRedrawOnResize() {
-    val previous = CellGrid(columns = 3, rows = 2)
-    previous[1, 0] = Cell("H")
-    val current = previous.snapshot()
+  fun diffFromEmitsMinimalChangesNullRedrawAndResizeRedraw() {
+    val grid = CellGrid(columns = 3, rows = 2)
+    grid[1, 0] = Cell("H")
+    val previous = grid.snapshot()
 
-    // Negative control: identical grids yield no changes.
-    assertThat(current.diffFrom(previous)).isEmpty()
+    // Null previous emits every cell in row-major order.
+    assertThat(previous.diffFrom(null)).hasSize(6)
 
-    current[2, 1] = Cell("!")
-    assertThat(current.diffFrom(previous)).containsExactly(CellChange(2, 1, Cell("!")))
-    // Snapshot isolation: mutating current must not mutate previous.
+    // Negative control: identical snapshot yields no changes.
+    assertThat(grid.diffFrom(previous)).isEmpty()
+    assertThat(grid.snapshot().diffFrom(previous)).isEmpty()
+
+    grid[2, 1] = Cell("!")
+    assertThat(grid.diffFrom(previous)).containsExactly(CellChange(2, 1, Cell("!")))
     assertThat(previous[2, 1]).isEqualTo(Cell.EMPTY)
 
     // Resized grid triggers full row-major diff.
@@ -100,18 +128,33 @@ class CellGridTest {
   }
 
   @Test
-  fun clearClippedRespectsActiveClipAndCleansWideOverlaps() {
-    val grid = CellGrid(columns = 4, rows = 2)
-    grid[0, 0] = Cell("漢", displayWidth = 2)
-    grid[3, 0] = Cell("K")
+  fun resetAndClearClippedHandleClipEdgesAndInvalidFills() {
+    val grid = CellGrid(columns = 4, rows = 1)
+    grid[0, 0] = Cell("漢", displayWidth = 2) // occupies 0..1
+    grid[2, 0] = Cell("字", displayWidth = 2) // occupies 2..3
 
-    // Clip covers col 1..3 (splitting the wide char at cols 0..1).
+    // Clip [1, 3) splits BOTH the left wide char (col 1) and right wide char (col 2).
     grid.pushClip(CellRect(1, 0, 3, 1))
     grid.clearClipped(Cell("."))
-
     assertThat(grid[0, 0]).isEqualTo(Cell.EMPTY)
     assertThat(grid[1, 0]).isEqualTo(Cell("."))
     assertThat(grid[2, 0]).isEqualTo(Cell("."))
-    assertThat(grid[3, 0]).isEqualTo(Cell("K"))
+    assertThat(grid[3, 0]).isEqualTo(Cell.EMPTY)
+
+    // Empty clip must be a no-op (negative control).
+    grid.pushClip(CellRect.EMPTY)
+    grid.clearClipped(Cell("#"))
+    assertThat(grid[1, 0]).isEqualTo(Cell("."))
+
+    // Invalid fills must fail fast.
+    assertFailsWith<IllegalArgumentException> { grid.clearClipped(Cell("漢", displayWidth = 2)) }
+    assertFailsWith<IllegalArgumentException> { grid.clearClipped(Cell.continuation()) }
+    assertFailsWith<IllegalArgumentException> { grid.reset(Cell("漢", displayWidth = 2)) }
+
+    // reset() clears the entire clip stack back to root and fills all cells.
+    grid.reset(Cell("_"))
+    assertThat(grid.currentClip).isEqualTo(CellRect(0, 0, 4, 1))
+    assertThat(grid[0, 0]).isEqualTo(Cell("_"))
+    assertThat(grid[3, 0]).isEqualTo(Cell("_"))
   }
 }

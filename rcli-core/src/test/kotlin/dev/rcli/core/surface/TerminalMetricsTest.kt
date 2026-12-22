@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test
 
 class TerminalMetricsTest {
   @Test
-  fun pixelAndCellConversionsHandleBoundariesAndNonFiniteInputs() {
+  fun pixelAndCellConversionsHandleBoundariesAndOverflowToInfinity() {
     val metrics =
       TerminalMetrics(columns = 80, rows = 24, cellPixelWidth = 8f, cellPixelHeight = 16f)
 
@@ -19,9 +19,13 @@ class TerminalMetricsTest {
     assertThat(metrics.pxToRow(31.99f)).isEqualTo(1)
     assertThat(metrics.pxToRow(32f)).isEqualTo(2)
 
-    // Non-finite coordinates must not produce garbage indices.
+    // Non-finite coordinates and finite coordinates overflowing division must return 0.
     assertThat(metrics.pxToCol(Float.NaN)).isEqualTo(0)
     assertThat(metrics.pxToRow(Float.POSITIVE_INFINITY)).isEqualTo(0)
+    val subPixel =
+      TerminalMetrics(columns = 80, rows = 24, cellPixelWidth = 0.5f, cellPixelHeight = 0.5f)
+    assertThat(subPixel.pxToCol(Float.MAX_VALUE)).isEqualTo(0)
+    assertThat(subPixel.pxToRow(-Float.MAX_VALUE)).isEqualTo(0)
 
     assertThat(metrics.cellCenterX(2)).isEqualTo(20f)
     assertThat(metrics.cellCenterY(1)).isEqualTo(24f)
@@ -32,7 +36,6 @@ class TerminalMetricsTest {
     val metrics =
       TerminalMetrics(columns = 10, rows = 5, cellPixelWidth = 8f, cellPixelHeight = 16f)
 
-    // Partial cell coverage floors start and ceils end, clamped to viewport.
     assertThat(metrics.pxRectToCellRect(-4f, 15f, 17f, 96f)).isEqualTo(CellRect(0, 0, 3, 5))
 
     // Negative controls: degenerate, inverted, non-finite, and completely off-screen rects.
@@ -43,7 +46,7 @@ class TerminalMetricsTest {
   }
 
   @Test
-  fun fromTerminalSizeUsesLivePixelsAndFallsBackToDefaultsWhenAbsent() {
+  fun fromTerminalSizeRequiresBothPixelDimensionsToAvoidAspectDistortion() {
     val hidpi =
       TerminalMetrics.fromTerminalSize(
         columns = 100,
@@ -55,10 +58,11 @@ class TerminalMetricsTest {
     assertThat(hidpi.cellPixelHeight).isEqualTo(32f)
     assertThat(hidpi.density).isEqualTo(2f)
 
-    val standard = TerminalMetrics.fromTerminalSize(columns = 80, rows = 24)
-    assertThat(standard.cellPixelWidth).isEqualTo(TerminalMetrics.DEFAULT_CELL_PIXEL_WIDTH)
-    assertThat(standard.cellPixelHeight).isEqualTo(TerminalMetrics.DEFAULT_CELL_PIXEL_HEIGHT)
-    assertThat(standard.density).isEqualTo(1f)
+    // Partial pixel size (only width reported) falls back to default dimensions on both axes.
+    val partial = TerminalMetrics.fromTerminalSize(columns = 80, rows = 24, pixelWidth = 1600)
+    assertThat(partial.cellPixelWidth).isEqualTo(TerminalMetrics.DEFAULT_CELL_PIXEL_WIDTH)
+    assertThat(partial.cellPixelHeight).isEqualTo(TerminalMetrics.DEFAULT_CELL_PIXEL_HEIGHT)
+    assertThat(partial.density).isEqualTo(1f)
   }
 
   @Test

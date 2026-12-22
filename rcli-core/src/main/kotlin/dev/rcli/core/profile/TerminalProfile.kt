@@ -65,6 +65,7 @@ public data class OpcodeDiagnostic(
   public val note: String? = null,
 ) {
   init {
+    require(name.isNotBlank()) { "opcode name must not be blank" }
     require(count >= 0) { "count must be >= 0, was $count" }
   }
 }
@@ -77,17 +78,30 @@ public data class ProfileCompatibilityReport(
   public val totalOperations: Int,
   public val diagnostics: List<OpcodeDiagnostic>,
 ) {
-  public val supportedCount: Int
+  init {
+    require(profileId.isNotBlank()) { "profileId must not be blank" }
+    require(totalOperations >= 0) { "totalOperations must be >= 0, was $totalOperations" }
+  }
+
+  /** Number of distinct opcode entries in [diagnostics] classified as [SupportLevel.SUPPORTED]. */
+  public val supportedOpcodeCount: Int
     get() = diagnostics.count { it.supportLevel == SupportLevel.SUPPORTED }
 
-  public val approximatedCount: Int
+  /**
+   * Number of distinct opcode entries in [diagnostics] classified as [SupportLevel.APPROXIMATED].
+   */
+  public val approximatedOpcodeCount: Int
     get() = diagnostics.count { it.supportLevel == SupportLevel.APPROXIMATED }
 
-  public val unsupportedCount: Int
+  /**
+   * Number of distinct opcode entries in [diagnostics] classified as [SupportLevel.UNSUPPORTED].
+   */
+  public val unsupportedOpcodeCount: Int
     get() = diagnostics.count { it.supportLevel == SupportLevel.UNSUPPORTED }
 
+  /** True when every distinct opcode entry in [diagnostics] is [SupportLevel.SUPPORTED]. */
   public val isFullySupported: Boolean
-    get() = approximatedCount == 0 && unsupportedCount == 0
+    get() = approximatedOpcodeCount == 0 && unsupportedOpcodeCount == 0
 }
 
 /**

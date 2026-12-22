@@ -8,7 +8,7 @@ public sealed interface TerminalColor {
   /** Terminal's default foreground or background color. */
   public data object Default : TerminalColor
 
-  /** 32-bit ARGB color (0xAARRGGBB). */
+  /** 32-bit ARGB color (`0xAARRGGBB`). */
   public data class Rgb(public val argb: Int) : TerminalColor {
     public val alpha: Int
       get() = (argb ushr 24) and 0xFF
@@ -23,7 +23,7 @@ public sealed interface TerminalColor {
       get() = argb and 0xFF
 
     public companion object {
-      /** Creates an opaque RGB color from 8-bit channel components. */
+      /** Creates an ARGB color (opaque by default) from 8-bit channel components. */
       public fun of(red: Int, green: Int, blue: Int, alpha: Int = 255): Rgb {
         require(red in 0..255) { "red must be in 0..255, was $red" }
         require(green in 0..255) { "green must be in 0..255, was $green" }
@@ -96,7 +96,7 @@ public data class TextScale(
 }
 
 /**
- * Single cell in a [CellGrid].
+ * Single cell in a [CellGrid] or [CellGridSnapshot].
  *
  * Wide characters (e.g., CJK or emoji) set [displayWidth] to 2 on the leading cell, and occupy the
  * adjacent column with a trailing cell whose [isContinuation] is `true`.
@@ -112,10 +112,12 @@ public data class Cell(
 ) {
   init {
     if (isContinuation) {
+      require(grapheme.isEmpty()) { "Continuation cell must have empty grapheme, was '$grapheme'" }
       require(displayWidth == 0) {
         "Continuation cell must have displayWidth 0, was $displayWidth"
       }
     } else {
+      require(grapheme.isNotEmpty()) { "Non-continuation cell must have non-empty grapheme" }
       require(displayWidth in 1..2) {
         "Non-continuation cell must have displayWidth in 1..2, was $displayWidth"
       }
@@ -139,17 +141,27 @@ public data class CellRect(
   public val bottom: Int,
 ) {
   public val width: Int
-    get() = max(0, right - left)
+    get() =
+      if (left >= right) {
+        0
+      } else {
+        (right.toLong() - left.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+      }
 
   public val height: Int
-    get() = max(0, bottom - top)
+    get() =
+      if (top >= bottom) {
+        0
+      } else {
+        (bottom.toLong() - top.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+      }
 
   public val isEmpty: Boolean
     get() = left >= right || top >= bottom
 
   /** Returns true if `(col, row)` falls inside this half-open rectangle. */
   public fun contains(col: Int, row: Int): Boolean =
-    col in left until right && row in top until bottom
+    col >= left && col < right && row >= top && row < bottom
 
   /** Returns the intersection of this rectangle with [other], or [EMPTY] if disjoint. */
   public fun intersect(other: CellRect): CellRect {
@@ -166,148 +178,6 @@ public data class CellRect(
 
   public companion object {
     public val EMPTY: CellRect = CellRect(0, 0, 0, 0)
-  }
-}
-
-/** Single changed cell emitted by [CellGrid.diffFrom]. */
-public data class CellChange(public val col: Int, public val row: Int, public val cell: Cell)
-
-/**
- * Mutable 2D character-cell buffer supporting nested clipping, wide-character consistency, and
- * minimal diff calculation against a previous frame.
- */
-public class CellGrid(public val columns: Int, public val rows: Int) {
-  init {
-    require(columns >= 0) { "columns must be >= 0, was $columns" }
-    require(rows >= 0) { "rows must be >= 0, was $rows" }
-  }
-
-  private val cells: Array<Cell> = Array(columns * rows) { Cell.EMPTY }
-  private val bounds: CellRect = CellRect(0, 0, columns, rows)
-  private val clipStack: ArrayDeque<CellRect> = ArrayDeque<CellRect>().apply { addLast(bounds) }
-
-  /** Active half-open clipping rectangle. Always bounded by `[0, columns) x [0, rows)`. */
-  public val currentClip: CellRect
-    get() = clipStack.last()
-
-  /** Returns the cell at `(col, row)`. Throws [IndexOutOfBoundsException] if out of bounds. */
-  public operator fun get(col: Int, row: Int): Cell {
-    checkBounds(col, row)
-    return cells[indexOf(col, row)]
-  }
-
-  /**
-   * Writes [cell] at `(col, row)` if inside [currentClip].
-   *
-   * Automatically maintains wide-character invariants: overwriting either half of an existing
-   * 2-column grapheme clears its partner cell to [Cell.EMPTY], and writing a 2-column cell writes
-   * its continuation placeholder at `(col + 1, row)` (or drops the write if the trailing column
-   * does not fit inside [currentClip]).
-   */
-  public operator fun set(col: Int, row: Int, cell: Cell) {
-    val clip = currentClip
-    if (!clip.contains(col, row) || cell.isContinuation) {
-      return
-    }
-    if (cell.displayWidth == 2 && !clip.contains(col + 1, row)) {
-      return
-    }
-
-    clearWideOverlap(col, row)
-    if (cell.displayWidth == 2) {
-      clearWideOverlap(col + 1, row)
-      cells[indexOf(col, row)] = cell
-      cells[indexOf(col + 1, row)] = Cell.continuation(bg = cell.bg)
-    } else {
-      cells[indexOf(col, row)] = cell
-    }
-  }
-
-  /** Pushes a new clip rectangle intersected with [currentClip]. */
-  public fun pushClip(rect: CellRect) {
-    clipStack.addLast(currentClip.intersect(rect))
-  }
-
-  /** Pops the most recently pushed clip rectangle. Throws if only the root clip remains. */
-  public fun popClip() {
-    check(clipStack.size > 1) { "Cannot pop root clip rectangle" }
-    clipStack.removeLast()
-  }
-
-  /** Resets the clip stack to full grid bounds and fills every cell with [fill]. */
-  public fun reset(fill: Cell = Cell.EMPTY) {
-    require(!fill.isContinuation && fill.displayWidth == 1) {
-      "Fill cell must be a 1-column non-continuation cell"
-    }
-    while (clipStack.size > 1) {
-      clipStack.removeLast()
-    }
-    cells.fill(fill)
-  }
-
-  /** Clears all cells within [currentClip] to [fill]. */
-  public fun clearClipped(fill: Cell = Cell.EMPTY) {
-    require(!fill.isContinuation && fill.displayWidth == 1) {
-      "Fill cell must be a 1-column non-continuation cell"
-    }
-    val clip = currentClip
-    if (clip.isEmpty) return
-    for (row in clip.top until clip.bottom) {
-      for (col in clip.left until clip.right) {
-        clearWideOverlap(col, row)
-        cells[indexOf(col, row)] = fill
-      }
-    }
-  }
-
-  /**
-   * Computes row-major cell differences from [previous] to this grid.
-   *
-   * If [previous] is `null` or has different dimensions, every cell in this grid is returned.
-   */
-  public fun diffFrom(previous: CellGrid?): List<CellChange> {
-    val prevCells =
-      if (previous != null && previous.columns == columns && previous.rows == rows) {
-        previous.cells
-      } else {
-        null
-      }
-    val changes = ArrayList<CellChange>()
-    for (row in 0 until rows) {
-      val rowOffset = row * columns
-      for (col in 0 until columns) {
-        val current = cells[rowOffset + col]
-        if (prevCells == null || current != prevCells[rowOffset + col]) {
-          changes.add(CellChange(col, row, current))
-        }
-      }
-    }
-    return changes
-  }
-
-  /** Returns an independent copy of this grid's cells (with root clip bounds). */
-  public fun snapshot(): CellGrid {
-    val copy = CellGrid(columns, rows)
-    cells.copyInto(copy.cells)
-    return copy
-  }
-
-  private fun clearWideOverlap(col: Int, row: Int) {
-    val idx = indexOf(col, row)
-    val existing = cells[idx]
-    if (existing.isContinuation && col > 0) {
-      cells[idx - 1] = Cell.EMPTY
-    } else if (existing.displayWidth == 2 && col + 1 < columns) {
-      cells[idx + 1] = Cell.EMPTY
-    }
-  }
-
-  private fun indexOf(col: Int, row: Int): Int = row * columns + col
-
-  private fun checkBounds(col: Int, row: Int) {
-    if (col !in 0 until columns || row !in 0 until rows) {
-      throw IndexOutOfBoundsException("($col, $row) out of bounds for ${columns}x$rows CellGrid")
-    }
   }
 }
 
@@ -334,7 +204,11 @@ public class GraphicsLayer(
     }
     require(pixelWidth > 0) { "pixelWidth must be > 0, was $pixelWidth" }
     require(pixelHeight > 0) { "pixelHeight must be > 0, was $pixelHeight" }
-    val expectedBytes = pixelWidth.toLong() * pixelHeight.toLong() * BYTES_PER_PIXEL
+    val pixelCount = pixelWidth.toLong() * pixelHeight.toLong()
+    require(pixelCount <= MAX_PIXEL_COUNT) {
+      "pixel dimensions ${pixelWidth}x$pixelHeight exceed maximum RGBA buffer capacity"
+    }
+    val expectedBytes = pixelCount * BYTES_PER_PIXEL
     require(rgbaPixels.size.toLong() == expectedBytes) {
       "rgbaPixels length (${rgbaPixels.size}) != $expectedBytes for ${pixelWidth}x$pixelHeight"
     }
@@ -373,6 +247,7 @@ public class GraphicsLayer(
 
   public companion object {
     private const val BYTES_PER_PIXEL: Long = 4L
+    private const val MAX_PIXEL_COUNT: Long = Int.MAX_VALUE / BYTES_PER_PIXEL
   }
 }
 
@@ -388,12 +263,36 @@ public data class CursorState(
   }
 }
 
-/** Immutable snapshot of a single rendered terminal frame. */
-public data class TerminalFrame(
-  public val grid: CellGrid,
-  public val graphicsLayers: List<GraphicsLayer> = emptyList(),
+/**
+ * Immutable snapshot of a single rendered terminal frame.
+ *
+ * Both [grid] and [graphicsLayers] are defensively isolated from subsequent writer mutations.
+ */
+public class TerminalFrame(
+  public val grid: CellGridSnapshot,
+  graphicsLayers: List<GraphicsLayer> = emptyList(),
   public val cursor: CursorState? = null,
-)
+) {
+  /** Z-ordered offscreen graphics layers attached to this frame. */
+  public val graphicsLayers: List<GraphicsLayer> = graphicsLayers.toList()
+
+  override fun equals(other: Any?): Boolean {
+    if (this === other) return true
+    if (other !is TerminalFrame) return false
+    return grid == other.grid && graphicsLayers == other.graphicsLayers && cursor == other.cursor
+  }
+
+  override fun hashCode(): Int {
+    var result = grid.hashCode()
+    result = 31 * result + graphicsLayers.hashCode()
+    result = 31 * result + (cursor?.hashCode() ?: 0)
+    return result
+  }
+
+  override fun toString(): String =
+    "TerminalFrame(grid=${grid.columns}x${grid.rows}, " +
+      "graphicsLayers=${graphicsLayers.size}, cursor=$cursor)"
+}
 
 /** Mutable write target handed to profile-specific [androidx.compose.remote.core.PaintContext]s. */
 public interface TerminalSurfaceWriter {
