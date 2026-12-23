@@ -248,9 +248,9 @@ class PaintStateStackTest {
     val paintContext = StubPaintContext()
     val stack = PaintStateStack()
 
-    // Linear gradient defensive copy.
+    // Linear gradient defensive copy and -0.0f stop normalization.
     val colors = intArrayOf(0xFFFF0000.toInt(), 0xFF0000FF.toInt())
-    val stops = floatArrayOf(0f, 1f)
+    val stops = floatArrayOf(-0.0f, 1f)
     stack.setLinearGradient(colors, stops, 0f, 0f, 100f, 50f, 1)
     stack.savePaint()
     colors[0] = 0
@@ -267,6 +267,7 @@ class PaintStateStackTest {
           tileMode = 1,
         ),
       )
+    assertThat(stack.current.gradient?.stops?.first()?.toRawBits()).isEqualTo(0)
 
     // Radial gradient via PaintBundle integration.
     val radialBundle =
@@ -353,8 +354,12 @@ class PaintStateStackTest {
     values[0] = 1f
     assertThat(stack.current.fontVariationAxes).containsExactly(FontVariationAxis("wght", 700f))
 
-    // Null font variation tag array clears axes cleanly.
+    // Null font variation tag or value array clears axes cleanly without throwing.
     stack.setFontVariationAxes(null, floatArrayOf(400f))
+    assertThat(stack.current.fontVariationAxes).isEmpty()
+    stack.setFontVariationAxes(arrayOf("wght"), floatArrayOf(600f))
+    assertThat(stack.current.fontVariationAxes).containsExactly(FontVariationAxis("wght", 600f))
+    stack.setFontVariationAxes(arrayOf("wght"), null)
     assertThat(stack.current.fontVariationAxes).isEmpty()
 
     // PaintBundle with unresolved text ID passes a null element from Java; must skip safely.
@@ -362,6 +367,30 @@ class PaintStateStackTest {
       PaintBundle().apply { setTextAxis(intArrayOf(50, 999), floatArrayOf(500f, 100f)) }
     stack.apply(StubPaintContext(texts = mapOf(50 to "wght")), unresolvedAxisBundle)
     assertThat(stack.current.fontVariationAxes).containsExactly(FontVariationAxis("wght", 500f))
+  }
+
+  @Test
+  fun setTypeFace_unresolvedFontTextId_preservesExistingTypeface() {
+    val paintContext = StubPaintContext(texts = mapOf(42 to "JetBrains Mono"))
+    val stack = PaintStateStack()
+
+    // Negative control: unresolved font text ID returns null from getText(999) and must not crash.
+    val unresolvedBundle = PaintBundle().apply { setTextStyle(999, 700, true) }
+    stack.apply(paintContext, unresolvedBundle)
+    assertThat(stack.current.typeface).isEqualTo(TypefaceSpec.DEFAULT)
+
+    // Positive control: resolved font text ID updates typeface cleanly.
+    val resolvedBundle = PaintBundle().apply { setTextStyle(42, 600, false) }
+    stack.apply(paintContext, resolvedBundle)
+    val expectedNamed = TypefaceSpec.Named("JetBrains Mono", 600, false)
+    assertThat(stack.current.typeface).isEqualTo(expectedNamed)
+
+    // Negative control: subsequent unresolved font ID or direct null call preserves active
+    // typeface.
+    stack.apply(paintContext, unresolvedBundle)
+    assertThat(stack.current.typeface).isEqualTo(expectedNamed)
+    stack.setTypeFace(null, 800, true)
+    assertThat(stack.current.typeface).isEqualTo(expectedNamed)
   }
 
   @Test

@@ -155,8 +155,10 @@ public data class FontVariationAxis(public val tag: String, public val value: Fl
  * Immutable snapshot of RemoteCompose paint attributes tracked by [PaintStateStack].
  *
  * Numeric attributes enforce finite, non-negative bounds ([alpha] in `0f..1f`; [strokeWidth],
- * [strokeMiter], and [textSize] >= `0f`). Note that [shaderMatrix] may hold a NaN-encoded
- * RemoteCompose matrix variable ID (`Utils.asNan(id)`), so NaN is intentionally permitted there.
+ * [strokeMiter], and [textSize] >= `0f`). Note that [shaderMatrix] and [pathEffect] may carry
+ * NaN-encoded RemoteCompose variable IDs (`Utils.asNan(id)`): raw NaN bit payloads are preserved
+ * verbatim (extractable via `Utils.idFromNan`), whereas Kotlin `data class` `Float` equality
+ * canonicalizes distinct NaN payloads.
  */
 @Suppress("LongParameterList") // Full immutable snapshot of RemoteCompose PaintChanges state
 public data class PaintState(
@@ -172,6 +174,10 @@ public data class PaintState(
   public val fallbackTypeface: TypefaceSpec.Generic? = null,
   public val gradient: GradientSpec? = null,
   public val shaderId: Int = 0,
+  /**
+   * Shader matrix float or NaN-encoded matrix variable ID. Raw NaN bit payloads are preserved
+   * (`Utils.idFromNan`), while Kotlin `data class` `Float` equality canonicalizes NaN payloads.
+   */
   public val shaderMatrix: Float = 0f,
   public val colorFilter: ColorFilterSpec? = null,
   public val blendMode: Int = PaintBundle.BLEND_MODE_SRC_OVER,
@@ -180,6 +186,10 @@ public data class PaintState(
   public val imageFilterQuality: Int = 0,
   public val fontVariationAxes: List<FontVariationAxis> = emptyList(),
   public val textureShader: TextureShaderSpec? = null,
+  /**
+   * Encoded path effect floats from `PaintPathEffects`. Raw NaN bit payloads are preserved
+   * (`Utils.idFromNan`), while Kotlin `data class` `Float` equality canonicalizes NaN payloads.
+   */
   public val pathEffect: List<Float>? = null,
 ) {
   init {

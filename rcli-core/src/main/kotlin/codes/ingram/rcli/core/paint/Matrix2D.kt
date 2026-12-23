@@ -18,7 +18,8 @@ import kotlin.math.sin
  * 0f).scale(2f, 2f)` first scales local coordinates by 2 and then translates by 10, mapping `(1,
  * 0)` to `(12, 0)`.
  *
- * All six entries must be finite floats.
+ * All six entries must be finite floats. [equals] and [hashCode] treat `-0.0f` and `+0.0f` as
+ * identical across all entries.
  */
 public data class Matrix2D(
   public val m00: Float,
@@ -144,6 +145,27 @@ public data class Matrix2D(
 
   /** Maps point `([x], [y])` and returns the transformed Y coordinate. */
   public fun mapY(x: Float, y: Float): Float = normalizeZero(m10 * x + m11 * y + m12)
+
+  override fun equals(other: Any?): Boolean {
+    if (this === other) return true
+    if (other !is Matrix2D) return false
+    return normalizeZero(m00) == normalizeZero(other.m00) &&
+      normalizeZero(m01) == normalizeZero(other.m01) &&
+      normalizeZero(m02) == normalizeZero(other.m02) &&
+      normalizeZero(m10) == normalizeZero(other.m10) &&
+      normalizeZero(m11) == normalizeZero(other.m11) &&
+      normalizeZero(m12) == normalizeZero(other.m12)
+  }
+
+  override fun hashCode(): Int {
+    var result = normalizeZero(m00).hashCode()
+    result = 31 * result + normalizeZero(m01).hashCode()
+    result = 31 * result + normalizeZero(m02).hashCode()
+    result = 31 * result + normalizeZero(m10).hashCode()
+    result = 31 * result + normalizeZero(m11).hashCode()
+    result = 31 * result + normalizeZero(m12).hashCode()
+    return result
+  }
 
   public companion object {
     private const val AXIS_ALIGNED_EPSILON: Float = 1e-5f

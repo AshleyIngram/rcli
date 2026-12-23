@@ -2,11 +2,10 @@ package codes.ingram.rcli.core.paint
 
 import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.operations.paint.PaintBundle
-import androidx.compose.remote.core.operations.paint.PaintChangeAdapter
 import androidx.compose.remote.core.operations.paint.PaintChanges
 
 /**
- * Stateful [PaintChangeAdapter] maintaining an immutable [PaintState] snapshot and a save/restore
+ * Stateful `PaintChangeAdapter` maintaining an immutable [PaintState] snapshot and a save/restore
  * stack for RemoteCompose `PaintContext` implementations.
  *
  * Non-finite and out-of-range float inputs are sanitized deterministically so malformed `.rc`
@@ -15,15 +14,17 @@ import androidx.compose.remote.core.operations.paint.PaintChanges
  *   ignored.
  * - [setTextSize], [setStrokeWidth], [setStrokeMiter]: finite non-negative values update the field;
  *   negative or non-finite values are ignored.
+ * - [setTypeFace]: unresolved named font IDs (`fontType == null`) are safely ignored without
+ *   overwriting [current]'s `typeface`.
  * - [setShaderMatrix]: stored verbatim because RemoteCompose encodes matrix IDs as `NaN` payloads.
  * - Gradient setters: empty color arrays, mismatched/non-finite stops, or non-finite/negative
- *   geometry arguments are ignored.
+ *   geometry arguments are ignored; `-0.0f` values in coordinates and stops are normalized.
  *
  * All array inputs are defensively copied into immutable lists so subsequent caller mutations never
  * affect [current] or saved stack entries.
  */
 @Suppress("TooManyFunctions") // Subclass of upstream 26-method PaintChangeAdapter / PaintChanges
-public class PaintStateStack : PaintChangeAdapter() {
+public class PaintStateStack : NullSafePaintChangeAdapter() {
   private val saved: ArrayDeque<PaintState> = ArrayDeque()
 
   /** Active immutable paint state at the top of the stack. */
@@ -178,7 +179,7 @@ public class PaintStateStack : PaintChangeAdapter() {
         gradient =
           GradientSpec.Linear(
             colors = colorsArray.toList(),
-            stops = stopsArray?.toList(),
+            stops = stopsArray?.map(::normalizeZero),
             startX = normalizeZero(startX),
             startY = normalizeZero(startY),
             endX = normalizeZero(endX),
@@ -203,7 +204,7 @@ public class PaintStateStack : PaintChangeAdapter() {
         gradient =
           GradientSpec.Radial(
             colors = colorsArray.toList(),
-            stops = stopsArray?.toList(),
+            stops = stopsArray?.map(::normalizeZero),
             centerX = normalizeZero(centerX),
             centerY = normalizeZero(centerY),
             radius = normalizeZero(radius),
@@ -232,7 +233,7 @@ public class PaintStateStack : PaintChangeAdapter() {
         gradient =
           GradientSpec.TwoPointRadial(
             colors = colorsArray.toList(),
-            stops = stopsArray?.toList(),
+            stops = stopsArray?.map(::normalizeZero),
             startX = normalizeZero(startX),
             startY = normalizeZero(startY),
             startRadius = normalizeZero(startRadius),
@@ -260,7 +261,7 @@ public class PaintStateStack : PaintChangeAdapter() {
         gradient =
           GradientSpec.Sweep(
             colors = colorsArray.toList(),
-            stops = stopsArray?.toList(),
+            stops = stopsArray?.map(::normalizeZero),
             centerX = normalizeZero(centerX),
             centerY = normalizeZero(centerY),
           ),
@@ -278,7 +279,8 @@ public class PaintStateStack : PaintChangeAdapter() {
       )
   }
 
-  override fun setTypeFace(fontType: String, weight: Int, italic: Boolean) {
+  override fun onSetTypeFace(fontType: String?, weight: Int, italic: Boolean) {
+    if (fontType == null) return
     current =
       current.copy(
         typeface = TypefaceSpec.Named(familyName = fontType, weight = weight, italic = italic),
@@ -297,15 +299,15 @@ public class PaintStateStack : PaintChangeAdapter() {
     current = current.copy(shaderMatrix = matrixId)
   }
 
-  override fun setFontVariationAxes(tags: Array<out String>?, values: FloatArray) {
-    if (tags == null) {
+  override fun onSetFontVariationAxes(tags: Array<out String?>?, values: FloatArray?) {
+    if (tags == null || values == null) {
       current = current.copy(fontVariationAxes = emptyList())
       return
     }
     val count = minOf(tags.size, values.size)
     val axes = ArrayList<FontVariationAxis>(count)
     for (i in 0 until count) {
-      val tag = (tags as Array<*>)[i] as? String ?: continue
+      val tag = tags[i] ?: continue
       val value = values[i]
       if (value.isFinite()) {
         axes.add(FontVariationAxis(tag = tag, value = normalizeZero(value)))

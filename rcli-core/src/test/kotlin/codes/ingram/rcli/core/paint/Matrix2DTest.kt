@@ -183,4 +183,43 @@ class Matrix2DTest {
     assertThat(stack.current).isEqualTo(Matrix2D.IDENTITY)
     assertFailsWith<IllegalStateException> { stack.restore() }
   }
+
+  @Test
+  fun equalsAndHashCode_negativeZeroEntries_matchesPositiveZeroAndPreservesIdentityLaw() {
+    val negZeroIdentity = Matrix2D(1f, -0.0f, 0f, 0f, 1f, 0f)
+    assertThat(negZeroIdentity).isEqualTo(Matrix2D.IDENTITY)
+    assertThat(negZeroIdentity.hashCode()).isEqualTo(Matrix2D.IDENTITY.hashCode())
+    assertThat(setOf(negZeroIdentity, Matrix2D.IDENTITY)).hasSize(1)
+
+    val copiedNegZero = Matrix2D.IDENTITY.copy(m02 = -0.0f)
+    assertThat(copiedNegZero).isEqualTo(Matrix2D.IDENTITY)
+    assertThat(copiedNegZero.hashCode()).isEqualTo(Matrix2D.IDENTITY.hashCode())
+
+    // All six matrix slots must treat -0.0f and +0.0f identically in equals and hashCode.
+    val allZero = Matrix2D(0f, 0f, 0f, 0f, 0f, 0f)
+    val slotVariants =
+      listOf(
+        Matrix2D(-0.0f, 0f, 0f, 0f, 0f, 0f),
+        Matrix2D(0f, -0.0f, 0f, 0f, 0f, 0f),
+        Matrix2D(0f, 0f, -0.0f, 0f, 0f, 0f),
+        Matrix2D(0f, 0f, 0f, -0.0f, 0f, 0f),
+        Matrix2D(0f, 0f, 0f, 0f, -0.0f, 0f),
+        Matrix2D(0f, 0f, 0f, 0f, 0f, -0.0f),
+      )
+    for (variant in slotVariants) {
+      assertThat(variant).isEqualTo(allZero)
+      assertThat(variant.hashCode()).isEqualTo(allZero.hashCode())
+      assertThat(setOf(variant, allZero)).hasSize(1)
+    }
+
+    // Algebraic identity laws hold when operands contain -0.0f.
+    assertThat(negZeroIdentity.concat(Matrix2D.IDENTITY)).isEqualTo(negZeroIdentity)
+    assertThat(Matrix2D.IDENTITY.concat(negZeroIdentity)).isEqualTo(negZeroIdentity)
+    assertThat(negZeroIdentity.translate(0f, 0f)).isEqualTo(negZeroIdentity)
+
+    // Negative control: distinct non-zero entry must remain unequal.
+    val shifted = Matrix2D.IDENTITY.copy(m02 = 1f)
+    assertThat(shifted).isNotEqualTo(Matrix2D.IDENTITY)
+    assertThat(setOf(shifted, Matrix2D.IDENTITY)).hasSize(2)
+  }
 }
