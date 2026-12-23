@@ -172,4 +172,31 @@ class BrailleCanvasTest {
     assertThat(grid[2, 0].grapheme).isEqualTo("\u2801")
     assertThat(grid[2, 0].bg).isEqualTo(bg)
   }
+
+  @Test
+  fun compositeOnto_wideCharBothColumns_preservesBackgroundOnContinuation() {
+    val blue = TerminalColor.Rgb.of(30, 80, 220)
+    val green = TerminalColor.Rgb.of(40, 190, 90)
+    val red = TerminalColor.Rgb.of(220, 40, 40)
+    val grid = CellGrid(columns = 6, rows = 1)
+    grid[1, 0] = Cell(grapheme = "漢", bg = blue, displayWidth = 2)
+    grid[3, 0] = Cell(grapheme = "字", bg = green, displayWidth = 2)
+
+    val canvas = BrailleCanvas(columns = 6, rows = 1)
+    for (col in 1..4) canvas.setDot(col * 2, 0, red)
+    canvas.compositeOnto(grid, originCol = 0, originRow = 0, preserveBackground = true)
+
+    assertThat(grid[1, 0].bg).isEqualTo(blue)
+    assertThat(grid[2, 0].bg).isEqualTo(blue)
+    assertThat(grid[3, 0].bg).isEqualTo(green)
+    assertThat(grid[4, 0].bg).isEqualTo(green)
+    for (col in 1..4) assertThat(grid[col, 0].grapheme).isEqualTo("\u2801")
+
+    // Negative control: preserveBackground = false resets both leader and continuation to Default.
+    val resetGrid = CellGrid(columns = 4, rows = 1)
+    resetGrid[1, 0] = Cell(grapheme = "漢", bg = blue, displayWidth = 2)
+    canvas.compositeOnto(resetGrid, originCol = 0, originRow = 0, preserveBackground = false)
+    assertThat(resetGrid[1, 0].bg).isEqualTo(TerminalColor.Default)
+    assertThat(resetGrid[2, 0].bg).isEqualTo(TerminalColor.Default)
+  }
 }

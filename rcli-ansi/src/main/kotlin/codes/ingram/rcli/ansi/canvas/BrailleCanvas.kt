@@ -4,6 +4,9 @@ import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellAttrs
 import codes.ingram.rcli.core.surface.CellGrid
 import codes.ingram.rcli.core.surface.TerminalColor
+import java.math.BigDecimal
+import java.math.MathContext
+import java.math.RoundingMode
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
@@ -171,10 +174,10 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
     val arc = Arc(startAngleDeg.toDouble(), sweepAngleDeg.toDouble())
     renderEllipse(e, filled = false, arc = arc, color = color)
     if (e.rx > 0.0 && e.ry > 0.0) {
-      val sRad = Math.toRadians(arc.startDeg)
-      val eRad = Math.toRadians(arc.startDeg + arc.sweepDeg)
-      drawClippedLine(e.cx, e.cy, e.cx + e.rx * cos(sRad), e.cy + e.ry * sin(sRad), color)
-      drawClippedLine(e.cx, e.cy, e.cx + e.rx * cos(eRad), e.cy + e.ry * sin(eRad), color)
+      val sTrig = trigDeg(arc.startDeg)
+      val eTrig = trigDeg(arc.startDeg + arc.sweepDeg)
+      drawClippedLine(e.cx, e.cy, e.cx + e.rx * sTrig[0], e.cy + e.ry * sTrig[1], color)
+      drawClippedLine(e.cx, e.cy, e.cx + e.rx * eTrig[0], e.cy + e.ry * eTrig[1], color)
     }
   }
 
@@ -212,7 +215,7 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
     color: TerminalColor? = null,
   ) {
     require(count in 0..minOf(xs.size, ys.size)) { "count $count out of bounds" }
-    if (count == 0 || pixelWidth == 0 || pixelHeight == 0) return
+    if (count == 0 || isEmpty) return
     if (count == 1) {
       if (allFinite(xs[0], ys[0])) setDotDouble(xs[0].toDouble(), ys[0].toDouble(), color)
       return
@@ -229,7 +232,7 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
     color: TerminalColor? = null,
   ) {
     require(count in 0..minOf(xs.size, ys.size)) { "count $count out of bounds" }
-    if (count < 3 || pixelWidth == 0 || pixelHeight == 0) return
+    if (count < 3 || isEmpty) return
     var minY = Double.POSITIVE_INFINITY
     var maxY = Double.NEGATIVE_INFINITY
     for (i in 0 until count) {
@@ -254,22 +257,48 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
     attrs: CellAttrs = CellAttrs.NONE,
     preserveBackground: Boolean = true,
   ) {
-    val rStart = max(0L, -originRow.toLong())
-    val rEnd = min(rows.toLong(), grid.rows.toLong() - originRow.toLong())
-    val cStart = max(0L, -originCol.toLong())
-    val cEnd = min(columns.toLong(), grid.columns.toLong() - originCol.toLong())
+    val clip = grid.currentClip
+    if (clip.isEmpty || isEmpty) return
+    val rStart = max(0L, clip.top.toLong() - originRow.toLong())
+    val rEnd = min(rows.toLong(), clip.bottom.toLong() - originRow.toLong())
+    val cStart = max(0L, clip.left.toLong() - originCol.toLong())
+    val cEnd = min(columns.toLong(), clip.right.toLong() - originCol.toLong())
     if (rStart >= rEnd || cStart >= cEnd) return
+    val colRange = cStart.toInt() until cEnd.toInt()
+    val paint = CompositePaint(defaultFg, attrs, preserveBackground)
     for (row in rStart.toInt() until rEnd.toInt()) {
-      val dstRow = originRow + row
-      val rowOffset = row * columns
-      for (col in cStart.toInt() until cEnd.toInt()) {
-        val bits = masks[rowOffset + col].toInt() and 0xFF
-        if (bits == 0) continue
-        val dstCol = originCol + col
-        val bg = if (preserveBackground) grid[dstCol, dstRow].bg else TerminalColor.Default
-        val fg = colors[rowOffset + col] ?: defaultFg
-        grid[dstCol, dstRow] = Cell((BRAILLE_BASE + bits).toChar().toString(), fg, bg, attrs)
+      compositeRow(grid, row, originRow + row, originCol, colRange, paint)
+    }
+  }
+
+  private fun compositeRow(
+    grid: CellGrid,
+    srcRow: Int,
+    dstRow: Int,
+    originCol: Int,
+    colRange: IntRange,
+    paint: CompositePaint,
+  ) {
+    val rowOffset = srcRow * columns
+    var savedContCol = -1
+    var savedContBg: TerminalColor = TerminalColor.Default
+    for (col in colRange) {
+      val bits = masks[rowOffset + col].toInt() and 0xFF
+      if (bits == 0) continue
+      val dstCol = originCol + col
+      val existing = grid[dstCol, dstRow]
+      val bg =
+        when {
+          !paint.preserveBackground -> TerminalColor.Default
+          dstCol == savedContCol -> savedContBg
+          else -> existing.bg
+        }
+      if (paint.preserveBackground && existing.displayWidth == 2 && dstCol + 1 < grid.columns) {
+        savedContCol = dstCol + 1
+        savedContBg = grid[dstCol + 1, dstRow].bg
       }
+      val fg = colors[rowOffset + col] ?: paint.defaultFg
+      grid[dstCol, dstRow] = Cell((BRAILLE_BASE + bits).toChar().toString(), fg, bg, paint.attrs)
     }
   }
 
@@ -283,7 +312,12 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
       drawClippedLine(e.x0, e.y0, e.x1, e.y1, color)
       return
     }
-    if (filled) fillEllipse(e, arc, color) else outlineEllipse(e, arc, color)
+    if (filled) {
+      fillEllipse(e, arc, color)
+      outlineEllipse(e, arc, color)
+    } else {
+      outlineEllipse(e, arc, color)
+    }
   }
 
   private fun fillEllipse(e: Ellipse, arc: Arc?, color: TerminalColor?) {
@@ -302,10 +336,10 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
 
   private fun outlineEllipse(e: Ellipse, arc: Arc?, color: TerminalColor?) {
     if (arc != null) {
-      val sRad = Math.toRadians(arc.startDeg)
-      val eRad = Math.toRadians(arc.startDeg + arc.sweepDeg)
-      setDotDouble(e.cx + e.rx * cos(sRad), e.cy + e.ry * sin(sRad), color)
-      setDotDouble(e.cx + e.rx * cos(eRad), e.cy + e.ry * sin(eRad), color)
+      val sTrig = trigDeg(arc.startDeg)
+      val eTrig = trigDeg(arc.startDeg + arc.sweepDeg)
+      setDotDouble(e.cx + e.rx * sTrig[0], e.cy + e.ry * sTrig[1], color)
+      setDotDouble(e.cx + e.rx * eTrig[0], e.cy + e.ry * eTrig[1], color)
     }
     val yEnd = min((pixelHeight - 1).toDouble(), ceil(e.y1)).toInt()
     for (py in max(0.0, floor(e.y0)).toInt()..yEnd) {
@@ -345,8 +379,7 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
       val yj = ys[prev].toDouble()
       if ((yi <= scanY) != (yj <= scanY)) {
         buf[n++] =
-          xs[curr].toDouble() +
-            (scanY - yi) * (xs[prev].toDouble() - xs[curr].toDouble()) / (yj - yi)
+          scanlineCrossingX(scanY, xs[curr].toDouble(), yi, xs[prev].toDouble(), yj, pixelWidth)
       }
       prev = curr
     }
@@ -413,11 +446,20 @@ private const val MAX_CELLS = 1_000_000L
 private const val FULL_CIRCLE_DEG = 360f
 private const val EPS = 1e-9
 private const val ANGLE_EPS = 1e-6
+private const val LARGE_COORD_THRESHOLD = 1e12
 private const val CLIP_LEFT = 1
 private const val CLIP_RIGHT = 2
 private const val CLIP_BOTTOM = 4
 private const val CLIP_TOP = 8
+private val HIGH_PRECISION_MC = MathContext(64, RoundingMode.HALF_EVEN)
+private val SQRT_HALF = sqrt(0.5)
 private val DOT_BITS = intArrayOf(0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80)
+
+private class CompositePaint(
+  val defaultFg: TerminalColor,
+  val attrs: CellAttrs,
+  val preserveBackground: Boolean,
+)
 
 private class Arc(val startDeg: Double, val sweepDeg: Double)
 
@@ -437,6 +479,28 @@ private class Ellipse(val x0: Double, val y0: Double, val x1: Double, val y1: Do
 
 private fun allFinite(vararg values: Float): Boolean = values.all { it.isFinite() }
 
+private fun trigDeg(deg: Double): DoubleArray {
+  val norm = ((deg % 360.0) + 360.0) % 360.0
+  val q = floor((norm + 45.0) / 90.0).toInt()
+  val rem = norm - q * 90.0
+  val c: Double
+  val s: Double
+  if (abs(rem) == 45.0) {
+    c = SQRT_HALF
+    s = if (rem > 0.0) SQRT_HALF else -SQRT_HALF
+  } else {
+    val rad = Math.toRadians(rem)
+    c = cos(rad)
+    s = sin(rad)
+  }
+  return when (q and 3) {
+    0 -> doubleArrayOf(c, s)
+    1 -> doubleArrayOf(-s, c)
+    2 -> doubleArrayOf(-c, -s)
+    else -> doubleArrayOf(s, -c)
+  }
+}
+
 private fun isPointInArc(e: Ellipse, x: Double, y: Double, arc: Arc): Boolean {
   val nx = (x - e.cx) / e.rx
   val ny = (y - e.cy) / e.ry
@@ -447,6 +511,34 @@ private fun isPointInArc(e: Ellipse, x: Double, y: Double, arc: Arc): Boolean {
   return delta <= abs(arc.sweepDeg) + ANGLE_EPS || delta >= 360.0 - ANGLE_EPS
 }
 
+private fun scanlineCrossingX(
+  scanY: Double,
+  xi: Double,
+  yi: Double,
+  xj: Double,
+  yj: Double,
+  pixelWidth: Int,
+): Double {
+  if (max(max(abs(xi), abs(yi)), max(abs(xj), abs(yj))) <= LARGE_COORD_THRESHOLD) {
+    return xi + (scanY - yi) * (xj - xi) / (yj - yi)
+  }
+  val bXi = BigDecimal.valueOf(xi)
+  val bYi = BigDecimal.valueOf(yi)
+  val num =
+    BigDecimal.valueOf(scanY)
+      .subtract(bYi, HIGH_PRECISION_MC)
+      .multiply(BigDecimal.valueOf(xj).subtract(bXi, HIGH_PRECISION_MC), HIGH_PRECISION_MC)
+  val den = BigDecimal.valueOf(yj).subtract(bYi, HIGH_PRECISION_MC)
+  val crossing = bXi.add(num.divide(den, HIGH_PRECISION_MC), HIGH_PRECISION_MC)
+  val lo = BigDecimal.valueOf(-1.0)
+  val hi = BigDecimal.valueOf(pixelWidth.toDouble() + 1.0)
+  return when {
+    crossing < lo -> -1.0
+    crossing > hi -> pixelWidth.toDouble() + 1.0
+    else -> crossing.toDouble()
+  }
+}
+
 private fun outCode(x: Double, y: Double, maxX: Double, maxY: Double): Int {
   var code = 0
   if (x < 0.0) code = code or CLIP_LEFT else if (x > maxX) code = code or CLIP_RIGHT
@@ -455,6 +547,9 @@ private fun outCode(x: Double, y: Double, maxX: Double, maxY: Double): Int {
 }
 
 private fun clipSegment(seg: DoubleArray, maxX: Double, maxY: Double): Boolean {
+  if (max(max(abs(seg[0]), abs(seg[1])), max(abs(seg[2]), abs(seg[3]))) > LARGE_COORD_THRESHOLD) {
+    return clipSegmentHighPrecision(seg, maxX, maxY)
+  }
   var c0 = outCode(seg[0], seg[1], maxX, maxY)
   var c1 = outCode(seg[2], seg[3], maxX, maxY)
   var remaining = 8
@@ -474,6 +569,55 @@ private fun clipSegment(seg: DoubleArray, maxX: Double, maxY: Double): Boolean {
     }
   }
   return false
+}
+
+private fun clipSegmentHighPrecision(seg: DoubleArray, maxX: Double, maxY: Double): Boolean {
+  val x0 = BigDecimal.valueOf(seg[0])
+  val y0 = BigDecimal.valueOf(seg[1])
+  val dx = BigDecimal.valueOf(seg[2]).subtract(x0, HIGH_PRECISION_MC)
+  val dy = BigDecimal.valueOf(seg[3]).subtract(y0, HIGH_PRECISION_MC)
+  val range = arrayOf(BigDecimal.ZERO, BigDecimal.ONE)
+  val inside =
+    clipEdgeHighPrecision(dx.negate(), x0, range) &&
+      clipEdgeHighPrecision(dx, BigDecimal.valueOf(maxX).subtract(x0, HIGH_PRECISION_MC), range) &&
+      clipEdgeHighPrecision(dy.negate(), y0, range) &&
+      clipEdgeHighPrecision(dy, BigDecimal.valueOf(maxY).subtract(y0, HIGH_PRECISION_MC), range)
+  if (!inside) return false
+  val nx0 = x0.add(dx.multiply(range[0], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
+  val ny0 = y0.add(dy.multiply(range[0], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
+  val nx1 = x0.add(dx.multiply(range[1], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
+  val ny1 = y0.add(dy.multiply(range[1], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
+  if (!doubleArrayOf(nx0, ny0, nx1, ny1).all { it.isFinite() }) return false
+  seg[0] = nx0
+  seg[1] = ny0
+  seg[2] = nx1
+  seg[3] = ny1
+  return true
+}
+
+private fun clipEdgeHighPrecision(
+  p: BigDecimal,
+  q: BigDecimal,
+  range: Array<BigDecimal>,
+): Boolean {
+  val sign = p.signum()
+  if (sign == 0) return q.signum() >= 0
+  val r = q.divide(p, HIGH_PRECISION_MC)
+  return if (sign < 0) {
+    if (r > range[1]) {
+      false
+    } else {
+      if (r > range[0]) range[0] = r
+      true
+    }
+  } else {
+    if (r < range[0]) {
+      false
+    } else {
+      if (r < range[1]) range[1] = r
+      true
+    }
+  }
 }
 
 private fun intersectClipEdge(

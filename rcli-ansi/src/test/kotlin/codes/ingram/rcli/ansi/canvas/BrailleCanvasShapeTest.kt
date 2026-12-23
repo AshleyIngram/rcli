@@ -191,6 +191,119 @@ class BrailleCanvasShapeTest {
     canvas.fillPolygon(floatArrayOf(1f, Float.NaN, 5f), floatArrayOf(1f, 5f, 10f))
     assertThat(countSetDots(canvas)).isEqualTo(0)
   }
+
+  @Test
+  fun drawLine_extremeDiagonalCoordinates_preservesSymmetryAndAccuracy() {
+    val canvas = BrailleCanvas(columns = 8, rows = 4)
+    val cases =
+      listOf(
+        floatArrayOf(-1e20f, -1e20f, 1e20f, 1e20f),
+        floatArrayOf(1e20f, 1e20f, -1e20f, -1e20f),
+        floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE),
+      )
+    for (c in cases) {
+      canvas.clear()
+      canvas.drawLine(c[0], c[1], c[2], c[3])
+      assertThat(countSetDots(canvas)).isEqualTo(16)
+      for (i in 0..15) assertThat(canvas.getDot(i, i)).isTrue()
+      assertThat(canvas.getDot(0, 15)).isFalse()
+    }
+
+    // y = -x intersects [0..15]^2 only at (0, 0) in both directions.
+    canvas.clear()
+    canvas.drawLine(-1e20f, 1e20f, 1e20f, -1e20f)
+    assertThat(countSetDots(canvas)).isEqualTo(1)
+    assertThat(canvas.getDot(0, 0)).isTrue()
+    assertThat(canvas.getDot(0, 15)).isFalse()
+
+    // Shallow diagonal y ~= 0.1x (Float32 1e19f/1e20f < 0.1 => y(15) = 1.49999997 -> 1) is
+    // accurate and symmetric across directions.
+    val fwd = BrailleCanvas(columns = 8, rows = 4)
+    fwd.drawLine(-1e20f, -1e19f, 1e20f, 1e19f)
+    canvas.clear()
+    canvas.drawLine(1e20f, 1e19f, -1e20f, -1e19f)
+    assertThat(canvas.getDot(0, 0)).isTrue()
+    assertThat(canvas.getDot(15, 1)).isTrue()
+    assertThat(canvas.getDot(0, 15)).isFalse()
+    assertContainsAllDots(superset = canvas, subset = fwd)
+    assertContainsAllDots(superset = fwd, subset = canvas)
+
+    // Huge sector 225-degree radial spoke along y = x remains visible.
+    canvas.clear()
+    canvas.drawSector(-1e20f, -1e20f, 3e20f, 3e20f, startAngleDeg = 225f, sweepAngleDeg = 10f)
+    for (i in 0..15) assertThat(canvas.getDot(i, i)).isTrue()
+    assertThat(canvas.getDot(0, 15)).isFalse()
+  }
+
+  @Test
+  fun drawOval_thinOnePixelFilled_coversFullSpanLikeOutline() {
+    val shapes =
+      listOf(
+        floatArrayOf(4f, 10f, 24f, 11f),
+        floatArrayOf(4f, 10f, 24f, 10.5f),
+        floatArrayOf(4f, 10f, 24f, 12f),
+        floatArrayOf(10f, 4f, 11f, 24f),
+        floatArrayOf(10f, 4f, 10.5f, 24f),
+      )
+    val outline = BrailleCanvas(columns = 16, rows = 8)
+    val filled = BrailleCanvas(columns = 16, rows = 8)
+    for (s in shapes) {
+      outline.clear()
+      filled.clear()
+      outline.drawOval(s[0], s[1], s[2], s[3], filled = false)
+      filled.drawOval(s[0], s[1], s[2], s[3], filled = true)
+      assertThat(countSetDots(filled)).isAtLeast(countSetDots(outline))
+      assertThat(countSetDots(filled)).isAtLeast(20)
+      assertContainsAllDots(superset = filled, subset = outline)
+      // Negative control: points well outside thin oval stay empty.
+      assertThat(filled.getDot(0, 0)).isFalse()
+      assertThat(filled.getDot(30, 30)).isFalse()
+    }
+  }
+
+  @Test
+  fun fillPolygon_extremeDiagonalTriangle_clipsHalfPlaneAccurately() {
+    val canvas = BrailleCanvas(columns = 8, rows = 4)
+    val xs = floatArrayOf(-1e20f, 1e20f, 1e20f)
+    val ys = floatArrayOf(-1e20f, 1e20f, -1e20f)
+    canvas.fillPolygon(xs, ys)
+    assertThat(canvas.getDot(12, 3)).isTrue()
+    assertThat(canvas.getDot(8, 7)).isTrue()
+    // Negative control: strictly below diagonal (x < y) must remain empty.
+    assertThat(canvas.getDot(3, 12)).isFalse()
+    assertThat(canvas.getDot(7, 8)).isFalse()
+
+    assertFailsWith<IllegalArgumentException> { canvas.fillPolygon(xs, ys, count = -1) }
+    assertFailsWith<IllegalArgumentException> { canvas.fillPolygon(xs, ys, count = 4) }
+  }
+
+  @Test
+  fun drawArc_wrapAroundAndLargeStartAngles_matchesNormalizedQuadrant() {
+    val canvas = BrailleCanvas(columns = 12, rows = 6)
+    // Wrap across 360 -> 0 covers 3 o'clock (20, 12) and excludes 9 o'clock (4, 12).
+    canvas.drawArc(4f, 4f, 20f, 20f, startAngleDeg = 315f, sweepAngleDeg = 90f)
+    assertThat(canvas.getDot(20, 12)).isTrue()
+    assertThat(canvas.getDot(4, 12)).isFalse()
+
+    // Negative start angle -45 deg matches 315 deg; 720 deg matches 0 deg.
+    canvas.clear()
+    canvas.drawArc(4f, 4f, 20f, 20f, startAngleDeg = -45f, sweepAngleDeg = 90f)
+    assertThat(canvas.getDot(20, 12)).isTrue()
+    assertThat(canvas.getDot(4, 12)).isFalse()
+
+    canvas.clear()
+    canvas.drawArc(4f, 4f, 20f, 20f, startAngleDeg = 720f, sweepAngleDeg = 90f)
+    assertThat(canvas.getDot(20, 12)).isTrue()
+    assertThat(canvas.getDot(12, 20)).isTrue()
+    assertThat(canvas.getDot(12, 4)).isFalse()
+
+    // Negative sweep fillSector fills Q4 (above 3 o'clock) and leaves Q1 empty.
+    canvas.clear()
+    canvas.fillSector(4f, 4f, 20f, 20f, startAngleDeg = 0f, sweepAngleDeg = -90f)
+    assertThat(canvas.getDot(15, 9)).isTrue()
+    assertThat(canvas.getDot(15, 15)).isFalse()
+    assertThat(canvas.getDot(9, 15)).isFalse()
+  }
 }
 
 private fun countSetDots(canvas: BrailleCanvas): Int {
@@ -201,4 +314,12 @@ private fun countSetDots(canvas: BrailleCanvas): Int {
     }
   }
   return count
+}
+
+private fun assertContainsAllDots(superset: BrailleCanvas, subset: BrailleCanvas) {
+  for (y in 0 until subset.pixelHeight) {
+    for (x in 0 until subset.pixelWidth) {
+      if (subset.getDot(x, y)) assertThat(superset.getDot(x, y)).isTrue()
+    }
+  }
 }
