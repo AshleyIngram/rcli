@@ -4,7 +4,12 @@ import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.surface.UnderlineStyle
 
 /** Lightweight virtual VT100/xterm screen used in tests to replay and verify emitted ANSI bytes. */
-internal class VirtualVt100Screen(val columns: Int, val rows: Int) {
+internal class VirtualVt100Screen(val columns: Int, val rows: Int, initialRow: Int = 0) {
+  init {
+    require(columns > 0 && rows > 0) { "Virtual screen must be positive, was ${columns}x$rows" }
+    require(initialRow in 0 until rows) { "initialRow must be in 0 until $rows, was $initialRow" }
+  }
+
   data class ScreenCell(
     val grapheme: String = " ",
     val isContinuation: Boolean = false,
@@ -23,7 +28,10 @@ internal class VirtualVt100Screen(val columns: Int, val rows: Int) {
   var cursorCol: Int = 0
     private set
 
-  var cursorRow: Int = 0
+  var cursorRow: Int = initialRow
+    private set
+
+  var pendingWrap: Boolean = false
     private set
 
   var fg: QuantizedColor = QuantizedColor.Default
@@ -59,10 +67,12 @@ internal class VirtualVt100Screen(val columns: Int, val rows: Int) {
         '\u001b' -> i = parseEscape(ansiStream, i)
         '\r' -> {
           cursorCol = 0
+          pendingWrap = false
           i++
         }
         '\n' -> {
-          cursorRow = (cursorRow + 1).coerceAtMost(rows - 1)
+          pendingWrap = false
+          advanceLine()
           i++
         }
         else -> {
@@ -87,6 +97,11 @@ internal class VirtualVt100Screen(val columns: Int, val rows: Int) {
   }
 
   private fun writeGrapheme(grapheme: String, width: Int) {
+    if (pendingWrap) {
+      pendingWrap = false
+      cursorCol = 0
+      advanceLine()
+    }
     require(cursorRow in 0 until rows && cursorCol in 0 until columns) {
       "Cursor ($cursorCol, $cursorRow) out of bounds for ${columns}x$rows virtual screen"
     }
@@ -106,7 +121,33 @@ internal class VirtualVt100Screen(val columns: Int, val rows: Int) {
       grid[cursorRow * columns + cursorCol + 1] =
         ScreenCell(grapheme = "", isContinuation = true, bg = bg)
     }
-    cursorCol += width
+    if (cursorCol + width >= columns) {
+      cursorCol = columns - 1
+      pendingWrap = true
+    } else {
+      cursorCol += width
+    }
+  }
+
+  private fun advanceLine() {
+    if (cursorRow < rows - 1) {
+      cursorRow++
+    } else {
+      scrollUpOneRow()
+    }
+  }
+
+  private fun scrollUpOneRow() {
+    for (r in 0 until rows - 1) {
+      for (c in 0 until columns) {
+        grid[r * columns + c] = grid[(r + 1) * columns + c]
+      }
+    }
+    val blank = ScreenCell(grapheme = " ", bg = bg)
+    val lastRowOffset = (rows - 1) * columns
+    for (c in 0 until columns) {
+      grid[lastRowOffset + c] = blank
+    }
   }
 
   private fun parseEscape(stream: String, escIndex: Int): Int {
@@ -121,13 +162,28 @@ internal class VirtualVt100Screen(val columns: Int, val rows: Int) {
   }
 
   private fun applyCsiCommand(finalByte: Char, params: String) {
-    val count = params.toIntOrNull() ?: 1
+    val count = (params.toIntOrNull() ?: 1).coerceAtLeast(1)
     when (finalByte) {
-      'H' -> applyCup(params)
-      'A' -> cursorRow = (cursorRow - count).coerceAtLeast(0)
-      'B' -> cursorRow = (cursorRow + count).coerceAtMost(rows - 1)
-      'C' -> cursorCol += count
-      'D' -> cursorCol = (cursorCol - count).coerceAtLeast(0)
+      'H' -> {
+        pendingWrap = false
+        applyCup(params)
+      }
+      'A' -> {
+        pendingWrap = false
+        cursorRow = (cursorRow - count).coerceAtLeast(0)
+      }
+      'B' -> {
+        pendingWrap = false
+        cursorRow = (cursorRow + count).coerceAtMost(rows - 1)
+      }
+      'C' -> {
+        pendingWrap = false
+        cursorCol = (cursorCol + count).coerceAtMost(columns - 1)
+      }
+      'D' -> {
+        pendingWrap = false
+        cursorCol = (cursorCol - count).coerceAtLeast(0)
+      }
       'm' -> applySgr(params)
       else -> error("Unsupported CSI final byte '$finalByte' in '$params$finalByte'")
     }
@@ -135,8 +191,8 @@ internal class VirtualVt100Screen(val columns: Int, val rows: Int) {
 
   private fun applyCup(params: String) {
     val parts = params.split(';')
-    cursorRow = (parts.getOrNull(0)?.toIntOrNull() ?: 1) - 1
-    cursorCol = (parts.getOrNull(1)?.toIntOrNull() ?: 1) - 1
+    cursorRow = ((parts.getOrNull(0)?.toIntOrNull() ?: 1) - 1).coerceIn(0, rows - 1)
+    cursorCol = ((parts.getOrNull(1)?.toIntOrNull() ?: 1) - 1).coerceIn(0, columns - 1)
   }
 
   private fun applySgr(params: String) {

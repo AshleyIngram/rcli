@@ -103,19 +103,21 @@ class AnsiDiffEmitterModeTest {
 
   @Test
   fun emitFull_controlCharactersInGrapheme_sanitizesWithoutEscapeInjection() {
-    val grid = CellGrid(6, 1)
+    val grid = CellGrid(8, 1)
     grid[0, 0] = Cell("\u001b[31m")
     grid[1, 0] = Cell("\n")
     grid[2, 0] = Cell("\r")
     grid[3, 0] = Cell("\u009b")
     grid[4, 0] = Cell("\u0007!", displayWidth = 2)
+    grid[6, 0] = Cell("\u007f")
+    grid[7, 0] = Cell("A\u001b[31m")
 
     val output = AnsiDiffEmitter().emitFull(grid.snapshot())
-    assertThat(output).isEqualTo("\u001b[1;1H      ")
+    assertThat(output).isEqualTo("\u001b[1;1H        ")
 
-    val screen = VirtualVt100Screen(6, 1)
+    val screen = VirtualVt100Screen(8, 1)
     screen.feed(output)
-    for (col in 0 until 6) {
+    for (col in 0 until 8) {
       assertThat(screen[col, 0].grapheme).isEqualTo(" ")
       assertThat(screen[col, 0].fg).isEqualTo(QuantizedColor.Default)
     }
@@ -218,6 +220,128 @@ class AnsiDiffEmitterModeTest {
     screen.feed(diff)
     assertScreenMatchesSnapshot(screen, f1, emitter)
     assertThat(screen.cursorRow to screen.cursorCol).isEqualTo(1 to 0)
+  }
+
+  @Test
+  fun emitDiff_inlineRightEdgeNarrowAndWide_alignsExactlyOnExactAndWiderScreens() {
+    val originCol = 2
+    val cols = 6
+    val grid = CellGrid(cols, 3)
+    val emitter = AnsiDiffEmitter(originCol = originCol, inlineMode = true)
+    val exactScreen = VirtualVt100Screen(originCol + cols, 3)
+    val widerScreen = VirtualVt100Screen(originCol + cols + 6, 3)
+
+    val f0 = grid.snapshot()
+    val out0 = emitter.emitFull(f0)
+    assertNoAbsoluteCup(out0)
+    for (screen in listOf(exactScreen, widerScreen)) {
+      screen.feed(out0)
+      assertScreenMatchesSnapshot(screen, f0, emitter, offsetCol = originCol)
+      assertThat(screen.cursorRow to screen.cursorCol).isEqualTo(2 to 0)
+      assertThat(screen.pendingWrap).isFalse()
+    }
+
+    // Narrow right-edge write at (cols - 1, 0) followed by col = 1 and col = cols - 1 on later
+    // rows.
+    grid[cols - 1, 0] = Cell("!")
+    grid[1, 1] = Cell("A")
+    grid[cols - 1, 1] = Cell("B")
+    grid[cols - 1, 2] = Cell("C")
+    val f1 = grid.snapshot()
+    val out1 = emitter.emitDiff(f0, f1)
+    assertNoAbsoluteCup(out1)
+    assertThat(out1).doesNotContain("D")
+    for (screen in listOf(exactScreen, widerScreen)) {
+      screen.feed(out1)
+      assertScreenMatchesSnapshot(screen, f1, emitter, offsetCol = originCol)
+      assertThat(screen.cursorRow to screen.cursorCol).isEqualTo(2 to 0)
+      assertThat(screen.pendingWrap).isFalse()
+    }
+
+    // Wide right-edge write at (cols - 2, 0) followed by cols - 2 on row 1 and col = 1 on row 2.
+    grid[cols - 2, 0] = Cell("中", displayWidth = 2)
+    grid[cols - 2, 1] = Cell("M")
+    grid[1, 2] = Cell("L")
+    val f2 = grid.snapshot()
+    val out2 = emitter.emitDiff(f1, f2)
+    assertNoAbsoluteCup(out2)
+    for (screen in listOf(exactScreen, widerScreen)) {
+      screen.feed(out2)
+      assertScreenMatchesSnapshot(screen, f2, emitter, offsetCol = originCol)
+      assertThat(screen.cursorRow to screen.cursorCol).isEqualTo(2 to 0)
+      assertThat(screen.pendingWrap).isFalse()
+    }
+  }
+
+  @Test
+  fun emitFull_inlineStyledRowEnd_resetsSgrBeforeNewlinePreventingBceBleed() {
+    val originCol = 2
+    val cols = 4
+    val grid = CellGrid(cols, 3)
+    grid[cols - 1, 0] = Cell("X", bg = TerminalColor.Rgb.of(255, 0, 0))
+    grid[cols - 1, 1] = Cell("R", attrs = CellAttrs(reverse = true))
+    grid[0, 2] = Cell("Y")
+    val snap = grid.snapshot()
+
+    val emitter = AnsiDiffEmitter(originCol = originCol, inlineMode = true)
+    val output = emitter.emitFull(snap)
+    assertNoAbsoluteCup(output)
+    assertThat(output).contains("X\u001b[0m\r\n")
+    assertThat(output).contains("R\u001b[0m\r\n")
+
+    // Start at the bottom row of a wider BCE screen so every \r\n scrolls a fresh bottom line.
+    val screen = VirtualVt100Screen(columns = 10, rows = 4, initialRow = 3)
+    screen.feed(output)
+    assertScreenMatchesSnapshot(screen, snap, emitter, offsetCol = originCol, offsetRow = 1)
+    for (row in 1..3) {
+      for (col in listOf(0, 1, 6, 7, 8, 9)) {
+        assertThat(screen[col, row].bg).isEqualTo(QuantizedColor.Default)
+        assertThat(screen[col, row].reverse).isFalse()
+      }
+    }
+
+    // Negative control: default-styled row end emits zero SGR reset before \r\n.
+    val plain = CellGrid(cols, 2)
+    plain[0, 0] = Cell("A")
+    plain[0, 1] = Cell("B")
+    val plainOutput = emitter.emitFull(plain.snapshot())
+    assertThat(plainOutput).doesNotContain("\u001b[0m")
+    assertThat(plainOutput).contains("\r\n")
+  }
+
+  @Test
+  fun emitDiff_inlineSingleRowGrid_updatesWithoutAbsoluteCup() {
+    val grid = CellGrid(5, 1)
+    grid[0, 0] = Cell("H")
+    grid[4, 0] = Cell("!")
+    val f0 = grid.snapshot()
+
+    val emitter = AnsiDiffEmitter(inlineMode = true)
+    val exactScreen = VirtualVt100Screen(5, 1)
+    val widerScreen = VirtualVt100Screen(10, 1)
+
+    val out0 = emitter.emitFull(f0)
+    assertNoAbsoluteCup(out0)
+    assertThat(out0).doesNotContain("\n")
+    for (screen in listOf(exactScreen, widerScreen)) {
+      screen.feed(out0)
+      assertScreenMatchesSnapshot(screen, f0, emitter)
+      assertThat(screen.cursorRow to screen.cursorCol).isEqualTo(0 to 0)
+      assertThat(screen.pendingWrap).isFalse()
+    }
+
+    grid[2, 0] = Cell("X", fg = TerminalColor.Rgb.of(0, 200, 100))
+    grid[4, 0] = Cell("?")
+    val f1 = grid.snapshot()
+    val out1 = emitter.emitDiff(f0, f1)
+    assertNoAbsoluteCup(out1)
+    for (screen in listOf(exactScreen, widerScreen)) {
+      screen.feed(out1)
+      assertScreenMatchesSnapshot(screen, f1, emitter)
+      assertThat(screen.cursorRow to screen.cursorCol).isEqualTo(0 to 0)
+      assertThat(screen.pendingWrap).isFalse()
+    }
+    assertThat(emitter.emitDiff(f1, grid.snapshot())).isEmpty()
   }
 }
 

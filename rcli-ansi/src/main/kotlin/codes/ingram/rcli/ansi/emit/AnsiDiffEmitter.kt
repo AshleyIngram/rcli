@@ -15,7 +15,9 @@ import kotlin.math.abs
  * coupling and concise `CSI 0 m` reset), skips adjacent cursor moves and wide-character
  * continuations, sanitizes ISO control characters in cell graphemes, and supports both absolute
  * `CUP` (`[originCol], [originRow]`) and relative [inlineMode] cursor kinematics (parking at
- * `(rows - 1, 0)` after every non-empty inline frame).
+ * `(rows - 1, 0)` after every non-empty inline frame). [originRow] applies only in absolute `CUP`
+ * mode (`inlineMode = false`) and is ignored when `inlineMode = true`, while [originCol] applies in
+ * both modes.
  */
 class AnsiDiffEmitter(
   val ansiLevel: AnsiLevel = AnsiLevel.TRUECOLOR,
@@ -121,6 +123,10 @@ class AnsiDiffEmitter(
     fun alreadyCovered(row: Int, col: Int): Boolean = lastRow == row && lastEndCol > col
 
     fun newInlineRow(row: Int) {
+      if (activeSgr != DEFAULT_SGR) {
+        sb.append(SGR_RESET)
+        activeSgr = DEFAULT_SGR
+      }
       sb.append("\r\n")
       curRow = row
       curCol = 0L
@@ -167,9 +173,11 @@ class AnsiDiffEmitter(
     }
 
     private fun moveInlineHorizontal(targetCol: Long) {
+      val atRightEdge = curCol >= originCol.toLong() + cols.toLong()
       val move =
         when {
           targetCol == 0L -> "\r"
+          atRightEdge -> "\r$CSI${targetCol}C"
           targetCol > curCol -> "$CSI${targetCol - curCol}C"
           else -> {
             val back = curCol - targetCol
@@ -206,7 +214,9 @@ private data class SgrState(
 private fun appendSgrDelta(sb: StringBuilder, cur: SgrState, target: SgrState) {
   sb.append(CSI)
   var first = true
-  fun sep() = if (first) first = false else Unit.also { sb.append(';') }
+  fun sep() {
+    if (first) first = false else sb.append(';')
+  }
   fun param(code: String) {
     sep()
     sb.append(code)

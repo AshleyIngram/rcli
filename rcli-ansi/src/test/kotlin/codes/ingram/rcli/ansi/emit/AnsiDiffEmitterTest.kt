@@ -229,5 +229,25 @@ class AnsiDiffEmitterTest {
     assertThat(screen[0, 0].isContinuation).isFalse()
     assertThat(screen[1, 0].grapheme).isEqualTo("Y")
     assertThat(screen[2, 0].grapheme).isEqualTo("X")
+
+    // Narrow -> wide overwrite, then overwriting first half clears trailing continuation to space.
+    grid[0, 0] = Cell("中", displayWidth = 2)
+    val snap4 = grid.snapshot()
+    val diff3 = emitter.emitDiff(snap3, snap4)
+    assertThat(diff3).isEqualTo("\u001b[1;1H中")
+    screen.feed(diff3)
+    assertThat(screen[0, 0].grapheme).isEqualTo("中")
+    assertThat(screen[1, 0].isContinuation).isTrue()
+
+    grid[0, 0] = Cell("Z")
+    val snap5 = grid.snapshot()
+    val diff4 = emitter.emitDiff(snap4, snap5)
+    assertThat(diff4).isEqualTo("\u001b[1;1HZ ")
+    screen.feed(diff4)
+    assertThat(screen[0, 0].grapheme).isEqualTo("Z")
+    assertThat(screen[0, 0].isContinuation).isFalse()
+    assertThat(screen[1, 0].grapheme).isEqualTo(" ")
+    assertThat(screen[1, 0].isContinuation).isFalse()
+    assertThat(screen[2, 0].grapheme).isEqualTo("X")
   }
 }
