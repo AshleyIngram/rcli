@@ -116,6 +116,36 @@ class UnicodeTextMeasurerTest {
   }
 
   @Test
+  fun displayWidth_vs15OnWideAndZwj_preservesDoubleWidth() {
+    assertThat(UnicodeTextMeasurer.displayWidth("漢\uFE0E")).isEqualTo(2)
+    assertThat(UnicodeTextMeasurer.displayWidth("\uFF21\uFE0E")).isEqualTo(2)
+    assertThat(UnicodeTextMeasurer.displayWidth("\uD83C\uDFF3\uFE0E\u200D\uD83C\uDF08"))
+      .isEqualTo(2)
+
+    // Negative controls: non-ZWJ emoji with VS15 narrow to text presentation width 1.
+    assertThat(UnicodeTextMeasurer.displayWidth("\u2764\uFE0E")).isEqualTo(1)
+    assertThat(UnicodeTextMeasurer.displayWidth("\u2600\uFE0E")).isEqualTo(1)
+    assertThat(UnicodeTextMeasurer.displayWidth("\uD83D\uDE00\uFE0E")).isEqualTo(1)
+  }
+
+  @Test
+  fun displayWidth_vs16AndKeycapBases_gatesDoubleWidthStrictly() {
+    // ASCII keycap bases with VS16 alone (no U+20E3) stay single-width.
+    assertThat(UnicodeTextMeasurer.displayWidth("1\uFE0F")).isEqualTo(1)
+    assertThat(UnicodeTextMeasurer.displayWidth("#\uFE0F")).isEqualTo(1)
+    assertThat(UnicodeTextMeasurer.displayWidth("*\uFE0F")).isEqualTo(1)
+    // Non-keycap base + U+20E3 stays single-width.
+    assertThat(UnicodeTextMeasurer.displayWidth("a\u20E3")).isEqualTo(1)
+
+    // Positive controls: true Extended_Pictographic + VS16 and valid keycaps remain double-width.
+    assertThat(UnicodeTextMeasurer.displayWidth("\u2764\uFE0F")).isEqualTo(2)
+    assertThat(UnicodeTextMeasurer.displayWidth("\u2600\uFE0F")).isEqualTo(2)
+    assertThat(UnicodeTextMeasurer.displayWidth("1\uFE0F\u20E3")).isEqualTo(2)
+    assertThat(UnicodeTextMeasurer.displayWidth("#\uFE0F\u20E3")).isEqualTo(2)
+    assertThat(UnicodeTextMeasurer.displayWidth("*\uFE0F\u20E3")).isEqualTo(2)
+  }
+
+  @Test
   fun displayWidth_controlAndIgnorableChars_returnsZeroWidth() {
     val invisible = "\u0000\t\r\n\u001B\u007F\u200B\u200C\u200D\uFEFF\u200E\u00AD"
     assertThat(UnicodeTextMeasurer.displayWidth(invisible)).isEqualTo(0)

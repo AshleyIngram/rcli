@@ -3,8 +3,12 @@ package codes.ingram.rcli.ansi.text
 import androidx.compose.remote.core.RcPlatformServices
 import androidx.compose.remote.core.operations.layout.managers.CoreText
 import codes.ingram.rcli.core.surface.TerminalMetrics
+import com.ibm.icu.lang.UCharacter
 import com.ibm.icu.text.Bidi
 import kotlin.math.floor
+
+internal fun saturatingMultiply(count: Int, unitPx: Float): Float =
+  (count.toDouble() * unitPx.toDouble()).coerceAtMost(Float.MAX_VALUE.toDouble()).toFloat()
 
 /**
  * A single extended Unicode grapheme cluster paired with its terminal cell display width (`0`, `1`,
@@ -102,7 +106,7 @@ class TerminalTextLayout(
 
   override fun getWidth(): Float = widthPx
 
-  override fun getHeight(): Float = lines.size * lineHeightPx
+  override fun getHeight(): Float = saturatingMultiply(lines.size, lineHeightPx)
 
   override fun getVisibleLineCount(): Int = visibleLineCount
 
@@ -110,7 +114,15 @@ class TerminalTextLayout(
 }
 
 internal object TextLayoutEngine {
-  private val ELLIPSIS_CLUSTER = GraphemeCluster("\u2026", 1)
+  private data class LogicalLine(val graphemes: List<GraphemeCluster>, val paraLevel: Byte)
+
+  private data class WrappedLines(val lines: List<LogicalLine>, val isTruncated: Boolean)
+
+  private data class VisualLine(
+    val graphemes: List<GraphemeCluster>,
+    val width: Int,
+    val isRtl: Boolean,
+  )
 
   fun layout(
     sliced: String,
@@ -135,12 +147,13 @@ internal object TextLayoutEngine {
 
     val maxCols = resolveMaxColumns(options.maxWidthPx, metrics.cellPixelWidth)
     val paragraphs = sliced.replace("\r\n", "\n").split('\n')
-    val (logicalLines, isTruncated) = buildLogicalLines(paragraphs, maxCols, options, defaultRtl)
-    val visualLines = logicalLines.map { (clusters, paraLevel) ->
-      val reordered = reorderLineVisually(clusters, paraLevel)
-      Triple(reordered, reordered.sumOf { it.displayWidth }, paraLevel == Bidi.RTL)
-    }
-    val layoutWidthCells = visualLines.maxOfOrNull { it.second } ?: 0
+    val wrapped = buildLogicalLines(paragraphs, maxCols, options, defaultRtl)
+    val visualLines =
+      wrapped.lines.map { (clusters, paraLevel) ->
+        val reordered = BidiReorderer.reorderLineVisually(clusters, paraLevel)
+        VisualLine(reordered, reordered.sumOf { it.displayWidth }, paraLevel == Bidi.RTL)
+      }
+    val layoutWidthCells = visualLines.maxOfOrNull { it.width } ?: 0
     val laidOutLines = visualLines.map { (clusters, width, isRtl) ->
       val slack = (layoutWidthCells - width).coerceAtLeast(0)
       val xOffset =
@@ -162,29 +175,32 @@ internal object TextLayoutEngine {
       )
     return TerminalTextLayout(
       lines = laidOutLines,
-      widthPx = layoutWidthCells * metrics.cellPixelWidth,
+      widthPx = saturatingMultiply(layoutWidthCells, metrics.cellPixelWidth),
       lineHeightPx = lineHeightPx,
       visibleLineCount = visibleCount,
       alignment = options.alignment,
-      isTruncated = isTruncated,
+      isTruncated = wrapped.isTruncated,
       decoration = decoration,
     )
   }
 
   private fun resolveMaxColumns(maxWidthPx: Float, cellPixelWidth: Float): Int {
     if (maxWidthPx.isNaN() || maxWidthPx <= 0f) return 0
-    if (maxWidthPx.isInfinite() || maxWidthPx >= Float.MAX_VALUE / 2f) return Int.MAX_VALUE
-    return floor(maxWidthPx.toDouble() / cellPixelWidth.toDouble())
-      .coerceIn(0.0, Int.MAX_VALUE.toDouble())
-      .toInt()
+    if (maxWidthPx.isInfinite()) return Int.MAX_VALUE
+    val cols =
+      floor(maxWidthPx.toDouble() / cellPixelWidth.toDouble())
+        .coerceIn(0.0, Int.MAX_VALUE.toDouble())
+        .toInt()
+    return if (cols < Int.MAX_VALUE && (cols + 1) * cellPixelWidth <= maxWidthPx) cols + 1 else cols
   }
 
   private fun resolveLineHeightPx(metrics: TerminalMetrics, multiplier: Float, add: Float): Float {
     val base = metrics.cellPixelHeight
     val safeMult = if (multiplier.isFinite() && multiplier > 0f) multiplier else 1f
     val safeAdd = if (add.isFinite()) add else 0f
-    val computed = base * safeMult + safeAdd
-    return if (computed.isFinite()) maxOf(base, computed) else base
+    return (base.toDouble() * safeMult.toDouble() + safeAdd.toDouble())
+      .coerceIn(base.toDouble(), Float.MAX_VALUE.toDouble())
+      .toFloat()
   }
 
   private fun resolveVisibleLineCount(
@@ -195,15 +211,105 @@ internal object TextLayoutEngine {
   ): Int {
     val clamped = minOf(lineCount, maxLines.coerceAtLeast(0))
     if (clamped == 0 || maxHeightPx.isNaN() || maxHeightPx <= 0f) return 0
-    if (maxHeightPx.isInfinite() || maxHeightPx >= Float.MAX_VALUE / 2f) return clamped
+    if (maxHeightPx.isInfinite()) return clamped
     val fitByHeight =
       floor(maxHeightPx.toDouble() / lineHeightPx.toDouble())
         .coerceIn(0.0, clamped.toDouble())
         .toInt()
-    return minOf(clamped, fitByHeight)
+    val adjusted =
+      if (fitByHeight < clamped && (fitByHeight + 1) * lineHeightPx <= maxHeightPx) {
+        fitByHeight + 1
+      } else {
+        fitByHeight
+      }
+    return minOf(clamped, adjusted)
   }
 
-  private fun resolveParagraphDirection(paragraph: String, defaultRtl: Boolean): Byte {
+  private fun buildLogicalLines(
+    paragraphs: List<String>,
+    maxCols: Int,
+    options: TextLayoutOptions,
+    defaultRtl: Boolean,
+  ): WrappedLines {
+    if (options.maxLines == 1) {
+      return layoutSingleLine(paragraphs, maxCols, options.overflow, defaultRtl)
+    }
+    val allLines = mutableListOf<LogicalLine>()
+    var wrapTruncated = false
+    for (paragraph in paragraphs) {
+      val paraLevel = BidiReorderer.resolveParagraphDirection(paragraph, defaultRtl)
+      val wrapped =
+        LineWrapper.wrapParagraph(
+          UnicodeTextMeasurer.graphemes(paragraph),
+          maxCols,
+          options.overflow,
+        )
+      wrapTruncated = wrapTruncated || wrapped.isTruncated
+      wrapped.lines.forEach { allLines.add(LogicalLine(it, paraLevel)) }
+    }
+    if (allLines.size <= options.maxLines) return WrappedLines(allLines, wrapTruncated)
+    return truncateExcessLines(allLines, options.maxLines, maxCols, options.overflow)
+  }
+
+  private fun truncateExcessLines(
+    allLines: List<LogicalLine>,
+    maxLines: Int,
+    maxCols: Int,
+    overflow: Int,
+  ): WrappedLines {
+    if (overflow == CoreText.OVERFLOW_START_ELLIPSIS) {
+      val tail = allLines.takeLast(maxLines).toMutableList()
+      tail[0] =
+        LogicalLine(
+          LineWrapper.applyOverflow(tail[0].graphemes, maxCols, overflow),
+          tail[0].paraLevel,
+        )
+      return WrappedLines(tail, isTruncated = true)
+    }
+    val kept = allLines.take(maxLines).toMutableList()
+    if (overflow == CoreText.OVERFLOW_ELLIPSIS || overflow == CoreText.OVERFLOW_MIDDLE_ELLIPSIS) {
+      val last = kept.last()
+      kept[kept.lastIndex] =
+        LogicalLine(
+          LineWrapper.applyOverflow(last.graphemes, maxCols, overflow),
+          last.paraLevel,
+        )
+    }
+    return WrappedLines(kept, isTruncated = true)
+  }
+
+  private fun layoutSingleLine(
+    paragraphs: List<String>,
+    maxCols: Int,
+    overflow: Int,
+    defaultRtl: Boolean,
+  ): WrappedLines {
+    val hasMore = paragraphs.size > 1
+    val target =
+      if (hasMore && overflow == CoreText.OVERFLOW_START_ELLIPSIS) paragraphs.last()
+      else paragraphs.first()
+    val paraLevel = BidiReorderer.resolveParagraphDirection(target, defaultRtl)
+    val clusters = UnicodeTextMeasurer.graphemes(target)
+    if (maxCols == 0 && overflow != CoreText.OVERFLOW_VISIBLE) {
+      return WrappedLines(
+        lines = listOf(LogicalLine(emptyList(), paraLevel)),
+        isTruncated = hasMore || clusters.any { it.displayWidth > 0 },
+      )
+    }
+    val exceedsWidth = maxCols != Int.MAX_VALUE && clusters.sumOf { it.displayWidth } > maxCols
+    if (!hasMore && !exceedsWidth) {
+      return WrappedLines(listOf(LogicalLine(clusters, paraLevel)), isTruncated = false)
+    }
+    if (overflow == CoreText.OVERFLOW_VISIBLE) {
+      return WrappedLines(listOf(LogicalLine(clusters, paraLevel)), isTruncated = hasMore)
+    }
+    val overflowed = LineWrapper.applyOverflow(clusters, maxCols, overflow)
+    return WrappedLines(listOf(LogicalLine(overflowed, paraLevel)), isTruncated = true)
+  }
+}
+
+private object BidiReorderer {
+  fun resolveParagraphDirection(paragraph: String, defaultRtl: Boolean): Byte {
     if (paragraph.isEmpty()) return if (defaultRtl) Bidi.RTL else Bidi.LTR
     val bidi = Bidi()
     bidi.reorderingMode = Bidi.REORDER_DEFAULT.toInt()
@@ -215,104 +321,11 @@ internal object TextLayoutEngine {
     return if (bidi.baseIsLeftToRight()) Bidi.LTR else Bidi.RTL
   }
 
-  private fun buildLogicalLines(
-    paragraphs: List<String>,
-    maxCols: Int,
-    options: TextLayoutOptions,
-    defaultRtl: Boolean,
-  ): Pair<List<Pair<List<GraphemeCluster>, Byte>>, Boolean> {
-    if (options.maxLines == 1) {
-      return layoutSingleLine(paragraphs, maxCols, options.overflow, defaultRtl)
-    }
-    val allLines = mutableListOf<Pair<List<GraphemeCluster>, Byte>>()
-    var wrapTruncated = false
-    for (paragraph in paragraphs) {
-      val paraLevel = resolveParagraphDirection(paragraph, defaultRtl)
-      val (wrapped, truncated) =
-        LineWrapper.wrapParagraph(
-          UnicodeTextMeasurer.graphemes(paragraph),
-          maxCols,
-          options.overflow,
-        )
-      wrapTruncated = wrapTruncated || truncated
-      wrapped.forEach { allLines.add(it to paraLevel) }
-    }
-    if (allLines.size <= options.maxLines) {
-      val isEllipsis =
-        options.overflow == CoreText.OVERFLOW_ELLIPSIS ||
-          options.overflow == CoreText.OVERFLOW_START_ELLIPSIS ||
-          options.overflow == CoreText.OVERFLOW_MIDDLE_ELLIPSIS
-      val needsNarrowEllipsis = wrapTruncated && maxCols >= 1 && allLines.last().first.isEmpty()
-      if (needsNarrowEllipsis && isEllipsis) {
-        allLines[allLines.lastIndex] = listOf(ELLIPSIS_CLUSTER) to allLines.last().second
-      }
-      return allLines to wrapTruncated
-    }
-    return truncateExcessLines(allLines, options.maxLines, maxCols, options.overflow)
-  }
-
-  private fun truncateExcessLines(
-    allLines: List<Pair<List<GraphemeCluster>, Byte>>,
-    maxLines: Int,
-    maxCols: Int,
-    overflow: Int,
-  ): Pair<List<Pair<List<GraphemeCluster>, Byte>>, Boolean> {
-    if (overflow == CoreText.OVERFLOW_START_ELLIPSIS) {
-      val tail = allLines.takeLast(maxLines).toMutableList()
-      tail[0] = applyOverflowToLine(tail[0].first, maxCols, overflow) to tail[0].second
-      return tail to true
-    }
-    val kept = allLines.take(maxLines).toMutableList()
-    if (overflow == CoreText.OVERFLOW_ELLIPSIS || overflow == CoreText.OVERFLOW_MIDDLE_ELLIPSIS) {
-      val last = kept.last()
-      kept[kept.lastIndex] = applyOverflowToLine(last.first, maxCols, overflow) to last.second
-    }
-    return kept to true
-  }
-
-  private fun layoutSingleLine(
-    paragraphs: List<String>,
-    maxCols: Int,
-    overflow: Int,
-    defaultRtl: Boolean,
-  ): Pair<List<Pair<List<GraphemeCluster>, Byte>>, Boolean> {
-    val hasMore = paragraphs.size > 1
-    val target =
-      if (hasMore && overflow == CoreText.OVERFLOW_START_ELLIPSIS) paragraphs.last()
-      else paragraphs.first()
-    val paraLevel = resolveParagraphDirection(target, defaultRtl)
-    val clusters = UnicodeTextMeasurer.graphemes(target)
-    val exceedsWidth = maxCols != Int.MAX_VALUE && clusters.sumOf { it.displayWidth } > maxCols
-    if (!hasMore && !exceedsWidth) return listOf(clusters to paraLevel) to false
-    if (overflow == CoreText.OVERFLOW_VISIBLE) return listOf(clusters to paraLevel) to hasMore
-    return listOf(applyOverflowToLine(clusters, maxCols, overflow) to paraLevel) to true
-  }
-
-  private fun applyOverflowToLine(
-    graphemes: List<GraphemeCluster>,
-    maxCols: Int,
-    overflow: Int,
-  ): List<GraphemeCluster> {
-    if (overflow == CoreText.OVERFLOW_VISIBLE) return graphemes
-    if (maxCols <= 0) return emptyList()
-    if (overflow == CoreText.OVERFLOW_CLIP) return LineWrapper.takePrefix(graphemes, maxCols)
-    if (maxCols == 1) return listOf(ELLIPSIS_CLUSTER)
-    val budget = if (maxCols == Int.MAX_VALUE) Int.MAX_VALUE else maxCols - 1
-    return when (overflow) {
-      CoreText.OVERFLOW_ELLIPSIS -> LineWrapper.takePrefix(graphemes, budget) + ELLIPSIS_CLUSTER
-      CoreText.OVERFLOW_START_ELLIPSIS ->
-        listOf(ELLIPSIS_CLUSTER) + LineWrapper.takeSuffix(graphemes, budget)
-      CoreText.OVERFLOW_MIDDLE_ELLIPSIS ->
-        LineWrapper.ellipsizeMiddle(graphemes, maxCols, ELLIPSIS_CLUSTER)
-      else -> LineWrapper.takePrefix(graphemes, maxCols)
-    }
-  }
-
-  private fun reorderLineVisually(
+  fun reorderLineVisually(
     graphemes: List<GraphemeCluster>,
     paraLevel: Byte,
   ): List<GraphemeCluster> {
-    if (graphemes.size <= 1) return graphemes
+    if (graphemes.isEmpty()) return graphemes
     val lineText = StringBuilder()
     val startOffsets = IntArray(graphemes.size)
     for (index in graphemes.indices) {
@@ -327,12 +340,38 @@ internal object TextLayoutEngine {
     val visual = ArrayList<GraphemeCluster>(graphemes.size)
     for (runIndex in 0 until bidi.countRuns()) {
       val run = bidi.getVisualRun(runIndex)
-      val runClusters =
-        graphemes.indices.mapNotNull { i ->
-          if (startOffsets[i] in run.start until run.limit) graphemes[i] else null
-        }
-      visual.addAll(if (run.isOddRun) runClusters.asReversed() else runClusters)
+      val fromIdx = lowerBound(startOffsets, run.start)
+      val toIdx = lowerBound(startOffsets, run.limit)
+      if (run.isOddRun) {
+        for (i in toIdx - 1 downTo fromIdx) visual.add(mirrorCluster(graphemes[i]))
+      } else {
+        for (i in fromIdx until toIdx) visual.add(graphemes[i])
+      }
     }
     return visual
+  }
+
+  private fun lowerBound(offsets: IntArray, target: Int): Int {
+    var low = 0
+    var high = offsets.size
+    while (low < high) {
+      val mid = (low + high) ushr 1
+      if (offsets[mid] < target) low = mid + 1 else high = mid
+    }
+    return low
+  }
+
+  private fun mirrorCluster(cluster: GraphemeCluster): GraphemeCluster {
+    if (cluster.text.isEmpty()) return cluster
+    val baseCp = UCharacter.codePointAt(cluster.text, 0)
+    if (!UCharacter.isMirrored(baseCp)) return cluster
+    val mirrored = UCharacter.getMirror(baseCp)
+    if (mirrored == baseCp) return cluster
+    val baseLen = Character.charCount(baseCp)
+    val mirroredBase = String(Character.toChars(mirrored))
+    val mirroredText =
+      if (baseLen == cluster.text.length) mirroredBase
+      else mirroredBase + cluster.text.substring(baseLen)
+    return cluster.copy(text = mirroredText)
   }
 }

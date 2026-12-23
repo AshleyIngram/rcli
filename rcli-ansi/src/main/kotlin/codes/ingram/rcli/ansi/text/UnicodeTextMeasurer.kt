@@ -6,6 +6,7 @@ import com.ibm.icu.lang.UCharacter
 import com.ibm.icu.lang.UCharacterCategory
 import com.ibm.icu.lang.UProperty
 import com.ibm.icu.text.BreakIterator
+import com.ibm.icu.util.ULocale
 
 /**
  * Thread-safe Unicode grapheme segmentation, terminal display width measurement, and complex text
@@ -19,13 +20,11 @@ object UnicodeTextMeasurer {
   private const val VARIATION_SELECTOR_EMOJI = 0xFE0F
   private const val COMBINING_ENCLOSING_KEYCAP = 0x20E3
   private const val ZERO_WIDTH_JOINER = 0x200D
-  private const val REGIONAL_INDICATOR_START = 0x1F1E6
-  private const val REGIONAL_INDICATOR_END = 0x1F1FF
 
   /** Segments [text] into extended Unicode grapheme clusters with terminal display widths. */
   fun graphemes(text: String): List<GraphemeCluster> {
     if (text.isEmpty()) return emptyList()
-    val iterator = BreakIterator.getCharacterInstance()
+    val iterator = BreakIterator.getCharacterInstance(ULocale.ROOT)
     iterator.setText(text)
     val result = mutableListOf<GraphemeCluster>()
     var start = iterator.first()
@@ -67,7 +66,7 @@ object UnicodeTextMeasurer {
     val widthCells = displayWidth(sliceText(text, start, end))
     outBounds[0] = 0f
     outBounds[1] = -metrics.cellPixelHeight
-    outBounds[2] = widthCells * metrics.cellPixelWidth
+    outBounds[2] = saturatingMultiply(widthCells, metrics.cellPixelWidth)
     outBounds[3] = 0f
   }
 
@@ -105,31 +104,28 @@ object UnicodeTextMeasurer {
         offset += Character.charCount(cp)
       }
     }
-    val baseCp = codePoints.firstOrNull { !isZeroWidthCodePoint(it) }
-    val isRegionalFlag =
-      codePoints.count { it in REGIONAL_INDICATOR_START..REGIONAL_INDICATOR_END } >= 2
+    val baseCp = codePoints.firstOrNull { !isZeroWidthCodePoint(it) } ?: return 0
+    val hasExtPict = codePoints.any {
+      UCharacter.hasBinaryProperty(it, UProperty.EXTENDED_PICTOGRAPHIC)
+    }
+    val hasZwjEmoji = ZERO_WIDTH_JOINER in codePoints && hasExtPict
     return when {
-      baseCp == null -> 0
-      VARIATION_SELECTOR_TEXT in codePoints -> 1
-      COMBINING_ENCLOSING_KEYCAP in codePoints || isRegionalFlag -> 2
-      isEmojiWideCluster(codePoints) || isWideEastAsian(baseCp) -> 2
+      VARIATION_SELECTOR_TEXT in codePoints && hasExtPict && !hasZwjEmoji -> 1
+      COMBINING_ENCLOSING_KEYCAP in codePoints && isKeycapBase(baseCp) -> 2
+      hasZwjEmoji || isEmojiWideCluster(codePoints, hasExtPict) || isWideEastAsian(baseCp) -> 2
       else -> 1
     }
   }
 
-  private fun isEmojiWideCluster(codePoints: List<Int>): Boolean {
+  private fun isEmojiWideCluster(codePoints: List<Int>, hasExtPict: Boolean): Boolean {
     if (codePoints.any { UCharacter.hasBinaryProperty(it, UProperty.EMOJI_PRESENTATION) }) {
       return true
     }
-    val hasExtPict = codePoints.any {
-      UCharacter.hasBinaryProperty(it, UProperty.EXTENDED_PICTOGRAPHIC)
-    }
-    val hasEmoji =
-      hasExtPict || codePoints.any { UCharacter.hasBinaryProperty(it, UProperty.EMOJI) }
-    val emojiSelectorWide = VARIATION_SELECTOR_EMOJI in codePoints && hasEmoji
-    val zwjWide = ZERO_WIDTH_JOINER in codePoints && hasExtPict
-    return emojiSelectorWide || zwjWide
+    return VARIATION_SELECTOR_EMOJI in codePoints && hasExtPict
   }
+
+  private fun isKeycapBase(codePoint: Int): Boolean =
+    codePoint == '#'.code || codePoint == '*'.code || codePoint in '0'.code..'9'.code
 
   private fun isWideEastAsian(codePoint: Int): Boolean {
     val eaw = UCharacter.getIntPropertyValue(codePoint, UProperty.EAST_ASIAN_WIDTH)
@@ -149,22 +145,57 @@ object UnicodeTextMeasurer {
   }
 }
 
+internal data class WrappedParagraph(
+  val lines: List<List<GraphemeCluster>>,
+  val isTruncated: Boolean,
+)
+
 internal object LineWrapper {
+  val ELLIPSIS_CLUSTER = GraphemeCluster("\u2026", 1)
+
+  fun isEllipsisOverflow(overflow: Int): Boolean =
+    overflow == CoreText.OVERFLOW_ELLIPSIS ||
+      overflow == CoreText.OVERFLOW_START_ELLIPSIS ||
+      overflow == CoreText.OVERFLOW_MIDDLE_ELLIPSIS
+
   fun wrapParagraph(
     clusters: List<GraphemeCluster>,
     maxCols: Int,
     overflow: Int,
-  ): Pair<List<List<GraphemeCluster>>, Boolean> {
-    if (clusters.isEmpty() || maxCols == Int.MAX_VALUE) return listOf(clusters) to false
+  ): WrappedParagraph {
+    if (clusters.isEmpty() || maxCols == Int.MAX_VALUE) {
+      return WrappedParagraph(listOf(clusters), isTruncated = false)
+    }
     if (maxCols == 0) {
-      return if (overflow == CoreText.OVERFLOW_VISIBLE) listOf(clusters) to false
-      else listOf(emptyList<GraphemeCluster>()) to clusters.any { it.displayWidth > 0 }
+      return if (overflow == CoreText.OVERFLOW_VISIBLE) {
+        WrappedParagraph(listOf(clusters), isTruncated = false)
+      } else {
+        WrappedParagraph(listOf(emptyList()), isTruncated = clusters.any { it.displayWidth > 0 })
+      }
     }
     val accumulator = ParagraphAccumulator(maxCols, overflow)
     for ((tokenClusters, isSpace) in tokenizeByWhitespace(clusters)) {
       if (isSpace) accumulator.addSpace(tokenClusters) else accumulator.addWord(tokenClusters)
     }
     return accumulator.finish()
+  }
+
+  fun applyOverflow(
+    graphemes: List<GraphemeCluster>,
+    maxCols: Int,
+    overflow: Int,
+  ): List<GraphemeCluster> {
+    if (overflow == CoreText.OVERFLOW_VISIBLE) return graphemes
+    if (maxCols <= 0) return emptyList()
+    if (overflow == CoreText.OVERFLOW_CLIP) return takePrefix(graphemes, maxCols)
+    if (maxCols == 1) return listOf(ELLIPSIS_CLUSTER)
+    val budget = if (maxCols == Int.MAX_VALUE) Int.MAX_VALUE else maxCols - 1
+    return when (overflow) {
+      CoreText.OVERFLOW_ELLIPSIS -> takePrefix(graphemes, budget) + ELLIPSIS_CLUSTER
+      CoreText.OVERFLOW_START_ELLIPSIS -> listOf(ELLIPSIS_CLUSTER) + takeSuffix(graphemes, budget)
+      CoreText.OVERFLOW_MIDDLE_ELLIPSIS -> ellipsizeMiddle(graphemes, maxCols, ELLIPSIS_CLUSTER)
+      else -> takePrefix(graphemes, maxCols)
+    }
   }
 
   fun takePrefix(graphemes: List<GraphemeCluster>, maxCols: Int): List<GraphemeCluster> {
@@ -201,11 +232,11 @@ internal object LineWrapper {
     maxCols: Int,
     ellipsis: GraphemeCluster,
   ): List<GraphemeCluster> {
-    if (maxCols == Int.MAX_VALUE) {
-      val mid = graphemes.size / 2
-      return graphemes.take(mid) + ellipsis + graphemes.drop(mid)
+    if (maxCols == Int.MAX_VALUE) return graphemes + ellipsis
+    if (graphemes.sumOf { it.displayWidth } <= maxCols) {
+      return takePrefix(graphemes, maxCols - ellipsis.displayWidth) + ellipsis
     }
-    val remaining = maxCols - 1
+    val remaining = maxCols - ellipsis.displayWidth
     val prefix = takePrefix(graphemes, (remaining + 1) / 2)
     val suffix = takeSuffix(graphemes, remaining - prefix.sumOf { it.displayWidth }, prefix.size)
     return prefix + ellipsis + suffix
@@ -244,12 +275,14 @@ internal object LineWrapper {
     private val maxCols: Int,
     private val overflow: Int,
   ) {
+    private val isEllipsis = isEllipsisOverflow(overflow)
     private val lines = mutableListOf<List<GraphemeCluster>>()
     private var line = mutableListOf<GraphemeCluster>()
     private var lineWidth = 0
     private var pendingSpace = mutableListOf<GraphemeCluster>()
     private var pendingWidth = 0
     private var truncated = false
+    private var wideEllipsisEmitted = false
 
     fun addSpace(clusters: List<GraphemeCluster>) {
       pendingSpace.addAll(clusters)
@@ -264,6 +297,7 @@ internal object LineWrapper {
         lineWidth += pendingWidth + wordWidth
         pendingSpace = mutableListOf()
         pendingWidth = 0
+        wideEllipsisEmitted = false
         return
       }
       flushCurrentLine()
@@ -272,38 +306,56 @@ internal object LineWrapper {
       if (wordWidth <= maxCols) {
         line.addAll(clusters)
         lineWidth = wordWidth
+        wideEllipsisEmitted = false
       } else {
         appendOversizedWord(clusters)
       }
     }
 
-    fun finish(): Pair<List<List<GraphemeCluster>>, Boolean> {
+    fun finish(): WrappedParagraph {
       if (line.isNotEmpty()) {
+        if (pendingSpace.isNotEmpty() && lineWidth + pendingWidth <= maxCols) {
+          line.addAll(pendingSpace)
+        }
         lines.add(line)
       } else if (pendingSpace.isNotEmpty() && lines.isEmpty()) {
-        val kept =
-          if (overflow == CoreText.OVERFLOW_VISIBLE) pendingSpace
-          else takePrefix(pendingSpace, maxCols)
-        truncated = truncated || kept.size < pendingSpace.size
-        lines.add(kept)
+        if (overflow != CoreText.OVERFLOW_VISIBLE && pendingWidth > maxCols) {
+          truncated = true
+          lines.add(applyOverflow(pendingSpace, maxCols, overflow))
+        } else {
+          lines.add(pendingSpace)
+        }
       }
-      return lines.ifEmpty { listOf(emptyList()) } to truncated
+      return WrappedParagraph(lines.ifEmpty { listOf(emptyList()) }, truncated)
     }
 
     private fun appendOversizedWord(graphemes: List<GraphemeCluster>) {
       for (grapheme in graphemes) {
         if (grapheme.displayWidth > maxCols) {
-          if (overflow == CoreText.OVERFLOW_VISIBLE) {
-            flushCurrentLine()
-            lines.add(listOf(grapheme))
-          } else {
-            truncated = true
-          }
+          handleUnrenderableCluster(grapheme)
           continue
         }
         if (lineWidth + grapheme.displayWidth > maxCols) flushCurrentLine()
         line.add(grapheme)
         lineWidth += grapheme.displayWidth
+        if (grapheme.displayWidth > 0) wideEllipsisEmitted = false
+      }
+    }
+
+    private fun handleUnrenderableCluster(grapheme: GraphemeCluster) {
+      if (overflow == CoreText.OVERFLOW_VISIBLE) {
+        flushCurrentLine()
+        lines.add(listOf(grapheme))
+        wideEllipsisEmitted = false
+        return
+      }
+      truncated = true
+      if (isEllipsis && maxCols >= 1) {
+        flushCurrentLine()
+        if (!wideEllipsisEmitted) {
+          lines.add(listOf(ELLIPSIS_CLUSTER))
+          wideEllipsisEmitted = true
+        }
       }
     }
 
