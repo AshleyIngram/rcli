@@ -114,6 +114,19 @@ class FakeRemoteClockTest {
   }
 
   @Test
+  fun nanoTime_extremeTimestampOverflow_throwsArithmeticException() {
+    val clock = FakeRemoteClock(initialEpochMillis = Long.MIN_VALUE + 5L)
+    clock.setMillis(Long.MAX_VALUE - 4L)
+
+    assertFailsWith<ArithmeticException> { clock.nanoTime() }
+
+    // Negative control: normal elapsed delta succeeds without overflow.
+    val validClock = FakeRemoteClock(initialEpochMillis = FakeRemoteClock.DEFAULT_EPOCH_MILLIS)
+    validClock.setMillis(FakeRemoteClock.DEFAULT_EPOCH_MILLIS + 12_345L)
+    assertThat(validClock.nanoTime()).isEqualTo(12_345_000_000L)
+  }
+
+  @Test
   fun setDocument_coreDocumentWithFakeClock_preservesDeterministicClock() {
     val clock = FakeRemoteClock(initialEpochMillis = FakeRemoteClock.DEFAULT_EPOCH_MILLIS)
     val context = ReferenceHeadlessRemoteContext(clock)

@@ -34,7 +34,7 @@ class FakeRemoteClock(
   override fun millis(): Long = currentMillis
 
   override fun nanoTime(): Long =
-    Math.multiplyExact(currentMillis - initialEpochMillis, NANOS_PER_MILLI)
+    Math.multiplyExact(Math.subtractExact(currentMillis, initialEpochMillis), NANOS_PER_MILLI)
 
   override fun getZoneId(): String = zoneId.id
 

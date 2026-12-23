@@ -1,5 +1,6 @@
 package codes.ingram.rcli.conformance.tier1
 
+import androidx.compose.remote.core.operations.Utils
 import java.util.Locale
 
 /** Metadata for a variable registered via `RemoteContext.loadVariableName`. */
@@ -68,7 +69,9 @@ object StateTraceFormatter {
 
   private fun formatNumber(value: Number): String =
     when (value) {
-      is Float -> canonicalFloat(value).toString()
+      is Float ->
+        if (Utils.isNanId(value)) "NaN(id=${Utils.idFromNan(value)})"
+        else canonicalFloat(value).toString()
       is Double -> (if (value == 0.0) 0.0 else value).toString()
       else -> value.toString()
     }
