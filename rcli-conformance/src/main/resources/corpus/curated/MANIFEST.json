@@ -1,0 +1,183 @@
+{
+  "sourceRepo": "https://github.com/androidx/androidx",
+  "sourcePath": "compose/remote/integration-tests/player-view-demos/src/main/res/raw",
+  "commitSha": "13e7013850f615435d01ea600f88d8096bb22da6",
+  "license": "Apache-2.0",
+  "entries": [
+    {
+      "id": "anchored_text",
+      "fileName": "anchored_text.rc",
+      "category": "text",
+      "sizeBytes": 1346,
+      "sha256": "23d1cb44788b29e11ea92df364740b241fa634133e572ff9a1517b02955bb848"
+    },
+    {
+      "id": "c_box",
+      "fileName": "c_box.rc",
+      "category": "layout",
+      "sizeBytes": 128,
+      "sha256": "5e57ef074795cfbfc89777d980d2d008e6bb0acef129a59d042b6a6d481cd2ce"
+    },
+    {
+      "id": "c_collapsible_column",
+      "fileName": "c_collapsible_column.rc",
+      "category": "layout",
+      "sizeBytes": 284,
+      "sha256": "12c35fab4b465eac4bfa50ebfd757dc76b5f7d07a4c12ca94ec804dd0ca7b668"
+    },
+    {
+      "id": "c_collapsible_row",
+      "fileName": "c_collapsible_row.rc",
+      "category": "layout",
+      "sizeBytes": 284,
+      "sha256": "0abe16683d7b86c11343b599ed37b59b0875551fbf66d8eb844a4a5c62ca850e"
+    },
+    {
+      "id": "c_column",
+      "fileName": "c_column.rc",
+      "category": "layout",
+      "sizeBytes": 348,
+      "sha256": "7a94256f02f4f4fa55bc8663a5259d82e2e6908a0ccd82b9c52d73b391917afb"
+    },
+    {
+      "id": "c_fit_box",
+      "fileName": "c_fit_box.rc",
+      "category": "layout",
+      "sizeBytes": 267,
+      "sha256": "e59e0cf02f62268f8ea9dc9f0437f53c79a8fa0299963b00daefd5d0cd34a6a1"
+    },
+    {
+      "id": "c_modifier_background",
+      "fileName": "c_modifier_background.rc",
+      "category": "modifier",
+      "sizeBytes": 247,
+      "sha256": "26a2dcaa74cd09b8673bab459326c6b5869747a413f830b56ea14fd61d2ac764"
+    },
+    {
+      "id": "c_modifier_border",
+      "fileName": "c_modifier_border.rc",
+      "category": "modifier",
+      "sizeBytes": 262,
+      "sha256": "e8f8d24800dafcddf24ba3b4ab603cbbd3fd88e47e9a1ac040bee4d17f9f1447"
+    },
+    {
+      "id": "c_modifier_clip_rect",
+      "fileName": "c_modifier_clip_rect.rc",
+      "category": "modifier",
+      "sizeBytes": 129,
+      "sha256": "4de341956a2d502bea7c4c8076356be5ffb4cddf52fb0b8dc52af58df123172e"
+    },
+    {
+      "id": "c_modifier_clip_rounded_rect",
+      "fileName": "c_modifier_clip_rounded_rect.rc",
+      "category": "modifier",
+      "sizeBytes": 145,
+      "sha256": "46dfc41207e5890829b9b3b4b872e0e5c38e5d91d924f50d4a02b8aad0bb2cf0"
+    },
+    {
+      "id": "c_modifier_horizontal_weight",
+      "fileName": "c_modifier_horizontal_weight.rc",
+      "category": "modifier",
+      "sizeBytes": 247,
+      "sha256": "b7e0614e0b5aec76a6d5d7ad41d609080de7b433b53b549f02bd60f70324b621"
+    },
+    {
+      "id": "c_modifier_padding",
+      "fileName": "c_modifier_padding.rc",
+      "category": "modifier",
+      "sizeBytes": 318,
+      "sha256": "85b568be53f2e454960c35efae031cc9732dff9b0c00d32da692cf24f4901e1f"
+    },
+    {
+      "id": "c_modifier_vertical_scroll",
+      "fileName": "c_modifier_vertical_scroll.rc",
+      "category": "modifier",
+      "sizeBytes": 1372,
+      "sha256": "fb0b9461c54337fa0437b798699aa1eac3331628f79c93b08882ba78b06da67e"
+    },
+    {
+      "id": "c_modifier_visibility",
+      "fileName": "c_modifier_visibility.rc",
+      "category": "modifier",
+      "sizeBytes": 154,
+      "sha256": "8fd223d8ad7b2104dfeab4ec40487413171e16c1af534697082f523a64c02e17"
+    },
+    {
+      "id": "c_row",
+      "fileName": "c_row.rc",
+      "category": "layout",
+      "sizeBytes": 348,
+      "sha256": "de2954b179e6d9b4a44d24979d84901185972a77982e681a3ee3f9bf85cc15d7"
+    },
+    {
+      "id": "c_state_layout",
+      "fileName": "c_state_layout.rc",
+      "category": "layout",
+      "sizeBytes": 268,
+      "sha256": "e57b3a4d3e2407d8b4e14f99188f955bc19985f22d94a29b292197c22873356e"
+    },
+    {
+      "id": "c_text",
+      "fileName": "c_text.rc",
+      "category": "text",
+      "sizeBytes": 265,
+      "sha256": "075f8d5369d23cc7ffe2370e64bb5e0cd6664f3592e210bfa37994ea967c9881"
+    },
+    {
+      "id": "c_text_auto_size",
+      "fileName": "c_text_auto_size.rc",
+      "category": "text",
+      "sizeBytes": 236,
+      "sha256": "8b5669d835f2d1232ac0205f2d9655e3fe122988d40103f13bb40f4dba6ee226"
+    },
+    {
+      "id": "color",
+      "fileName": "color.rc",
+      "category": "expression",
+      "sizeBytes": 880,
+      "sha256": "82f5a5376a26bfc3bb617e84266a12ffabd7472e63a8abe1ebcbc019b5ea9b00"
+    },
+    {
+      "id": "flow_control_checks_flow_control_checks1",
+      "fileName": "flow_control_checks_flow_control_checks1.rc",
+      "category": "expression",
+      "sizeBytes": 1158,
+      "sha256": "e948e94505ee2b474f32644dd16ac7cee61d1227cb4f934b54640c0c7f0a52e4"
+    },
+    {
+      "id": "flow_control_checks_test_conditional",
+      "fileName": "flow_control_checks_test_conditional.rc",
+      "category": "expression",
+      "sizeBytes": 527,
+      "sha256": "6b7598cff1ceafce7d5aecf841afcc38fd93e6da2a6e499f3b3965642e2e7fab"
+    },
+    {
+      "id": "good_pie_chart",
+      "fileName": "good_pie_chart.rc",
+      "category": "canvas",
+      "sizeBytes": 944,
+      "sha256": "0ed0352fefab814df243c9cd28f6ec4865a5138bd4a340e2ff0aeb84cbea3dec"
+    },
+    {
+      "id": "path_procedural_checks_all_path",
+      "fileName": "path_procedural_checks_all_path.rc",
+      "category": "canvas",
+      "sizeBytes": 224,
+      "sha256": "77f9619aee9005770d65d41c63eaa86efe071b89a0d495f97e11c70792ed6c73"
+    },
+    {
+      "id": "pie_chart",
+      "fileName": "pie_chart.rc",
+      "category": "canvas",
+      "sizeBytes": 3936,
+      "sha256": "5cad76efe075608965632a3d7351c1348a4b24e2774ea96723c42436e9f744e9"
+    },
+    {
+      "id": "simple_java_anim",
+      "fileName": "simple_java_anim.rc",
+      "category": "expression",
+      "sizeBytes": 408,
+      "sha256": "8cf0f01e9845df529c5214c9d2d273097f479fb8bc450dd01a5433c9f4999739"
+    }
+  ]
+}
