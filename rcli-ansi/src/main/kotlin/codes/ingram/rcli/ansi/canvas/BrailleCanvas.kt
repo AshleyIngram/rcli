@@ -1,0 +1,495 @@
+package codes.ingram.rcli.ansi.canvas
+
+import codes.ingram.rcli.core.surface.Cell
+import codes.ingram.rcli.core.surface.CellAttrs
+import codes.ingram.rcli.core.surface.CellGrid
+import codes.ingram.rcli.core.surface.TerminalColor
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * 2x4 sub-cell dot canvas encoded as Unicode Braille patterns (`U+2800..U+28FF`).
+ *
+ * Each terminal cell covers 2x4 dots in ISO/TR 11548-1 bit order. Non-finite coordinates (`NaN`,
+ * `±Infinity`) and negative radii are ignored safely.
+ */
+class BrailleCanvas(val columns: Int, val rows: Int) {
+  private val masks: ByteArray
+  private val colors: Array<TerminalColor?>
+
+  init {
+    require(columns in 0..MAX_COLUMNS) { "columns must be in 0..$MAX_COLUMNS, was $columns" }
+    require(rows in 0..MAX_ROWS) { "rows must be in 0..$MAX_ROWS, was $rows" }
+    val totalCells = columns.toLong() * rows.toLong()
+    require(totalCells <= MAX_CELLS) { "canvas ${columns}x$rows exceeds max $MAX_CELLS cells" }
+    masks = ByteArray(totalCells.toInt())
+    colors = arrayOfNulls(totalCells.toInt())
+  }
+
+  /** Horizontal dot resolution (`columns * 2`). */
+  val pixelWidth: Int = columns * DOT_COLS
+
+  /** Vertical dot resolution (`rows * 4`). */
+  val pixelHeight: Int = rows * DOT_ROWS
+
+  private val isEmpty: Boolean = pixelWidth == 0 || pixelHeight == 0
+
+  /**
+   * Sets dot `(x, y)` and optionally updates its cell foreground [color]; ignores out-of-bounds.
+   */
+  fun setDot(x: Int, y: Int, color: TerminalColor? = null) {
+    if (x !in 0 until pixelWidth || y !in 0 until pixelHeight) return
+    val idx = (y / DOT_ROWS) * columns + (x / DOT_COLS)
+    val bit = DOT_BITS[((x % DOT_COLS) shl 2) or (y % DOT_ROWS)]
+    masks[idx] = ((masks[idx].toInt() and 0xFF) or bit).toByte()
+    if (color != null) colors[idx] = color
+  }
+
+  /** Clears dot `(x, y)` and clears the cell color if its mask becomes zero. */
+  fun clearDot(x: Int, y: Int) {
+    if (x !in 0 until pixelWidth || y !in 0 until pixelHeight) return
+    val idx = (y / DOT_ROWS) * columns + (x / DOT_COLS)
+    val bit = DOT_BITS[((x % DOT_COLS) shl 2) or (y % DOT_ROWS)]
+    val next = (masks[idx].toInt() and 0xFF) and bit.inv()
+    masks[idx] = next.toByte()
+    if (next == 0) colors[idx] = null
+  }
+
+  /** Returns `true` if dot `(x, y)` is set, or `false` if unset or out of bounds. */
+  fun getDot(x: Int, y: Int): Boolean {
+    if (x !in 0 until pixelWidth || y !in 0 until pixelHeight) return false
+    val idx = (y / DOT_ROWS) * columns + (x / DOT_COLS)
+    val bit = DOT_BITS[((x % DOT_COLS) shl 2) or (y % DOT_ROWS)]
+    return ((masks[idx].toInt() and 0xFF) and bit) != 0
+  }
+
+  /** Returns the Unicode Braille character (`U+2800..U+28FF`) at cell `(col, row)`. */
+  fun cellChar(col: Int, row: Int): Char {
+    if (col !in 0 until columns || row !in 0 until rows) {
+      throw IndexOutOfBoundsException("($col, $row) out of bounds for ${columns}x$rows canvas")
+    }
+    return (BRAILLE_BASE + (masks[row * columns + col].toInt() and 0xFF)).toChar()
+  }
+
+  /** Clears all dots and cell colors. */
+  fun clear() {
+    masks.fill(0)
+    colors.fill(null)
+  }
+
+  /** Rasterizes a line from `(x0, y0)` to `(x1, y1)` using clipped Bresenham stepping. */
+  fun drawLine(x0: Float, y0: Float, x1: Float, y1: Float, color: TerminalColor? = null) {
+    if (isEmpty || !allFinite(x0, y0, x1, y1)) return
+    drawClippedLine(x0.toDouble(), y0.toDouble(), x1.toDouble(), y1.toDouble(), color)
+  }
+
+  /** Rasterizes a circle centered at `(cx, cy)` with [radius]; negative radii are ignored. */
+  fun drawCircle(
+    cx: Float,
+    cy: Float,
+    radius: Float,
+    filled: Boolean = false,
+    color: TerminalColor? = null,
+  ) {
+    if (isEmpty || !allFinite(cx, cy, radius) || radius < 0f) return
+    val dcx = cx.toDouble()
+    val dcy = cy.toDouble()
+    val dr = radius.toDouble()
+    if (dr == 0.0) setDotDouble(dcx, dcy, color)
+    else renderEllipse(Ellipse.of(dcx - dr, dcy - dr, dcx + dr, dcy + dr), filled, null, color)
+  }
+
+  /** Rasterizes an axis-aligned oval bounded by `[left, right] x [top, bottom]`. */
+  fun drawOval(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    filled: Boolean = false,
+    color: TerminalColor? = null,
+  ) {
+    if (isEmpty || !allFinite(left, top, right, bottom)) return
+    val bounds = Ellipse.of(left.toDouble(), top.toDouble(), right.toDouble(), bottom.toDouble())
+    renderEllipse(bounds, filled, null, color)
+  }
+
+  /** Rasterizes an elliptical arc (`0°` = 3 o'clock, positive [sweepAngleDeg] clockwise). */
+  fun drawArc(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    startAngleDeg: Float,
+    sweepAngleDeg: Float,
+    color: TerminalColor? = null,
+  ) {
+    if (
+      isEmpty ||
+        sweepAngleDeg == 0f ||
+        !allFinite(left, top, right, bottom, startAngleDeg, sweepAngleDeg)
+    )
+      return
+    val e = Ellipse.of(left.toDouble(), top.toDouble(), right.toDouble(), bottom.toDouble())
+    val arc =
+      if (abs(sweepAngleDeg) >= FULL_CIRCLE_DEG) null
+      else Arc(startAngleDeg.toDouble(), sweepAngleDeg.toDouble())
+    renderEllipse(e, filled = false, arc = arc, color = color)
+  }
+
+  /**
+   * Rasterizes an outlined pie-wedge sector (`0°` = 3 o'clock, positive [sweepAngleDeg] clockwise).
+   */
+  fun drawSector(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    startAngleDeg: Float,
+    sweepAngleDeg: Float,
+    color: TerminalColor? = null,
+  ) {
+    if (
+      isEmpty ||
+        sweepAngleDeg == 0f ||
+        !allFinite(left, top, right, bottom, startAngleDeg, sweepAngleDeg)
+    )
+      return
+    val e = Ellipse.of(left.toDouble(), top.toDouble(), right.toDouble(), bottom.toDouble())
+    if (e.isOutside(pixelWidth, pixelHeight)) return
+    if (abs(sweepAngleDeg) >= FULL_CIRCLE_DEG) {
+      renderEllipse(e, filled = false, arc = null, color = color)
+      return
+    }
+    val arc = Arc(startAngleDeg.toDouble(), sweepAngleDeg.toDouble())
+    renderEllipse(e, filled = false, arc = arc, color = color)
+    if (e.rx > 0.0 && e.ry > 0.0) {
+      val sRad = Math.toRadians(arc.startDeg)
+      val eRad = Math.toRadians(arc.startDeg + arc.sweepDeg)
+      drawClippedLine(e.cx, e.cy, e.cx + e.rx * cos(sRad), e.cy + e.ry * sin(sRad), color)
+      drawClippedLine(e.cx, e.cy, e.cx + e.rx * cos(eRad), e.cy + e.ry * sin(eRad), color)
+    }
+  }
+
+  /**
+   * Rasterizes a filled pie-wedge sector (`0°` = 3 o'clock, positive [sweepAngleDeg] clockwise).
+   */
+  fun fillSector(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    startAngleDeg: Float,
+    sweepAngleDeg: Float,
+    color: TerminalColor? = null,
+  ) {
+    if (
+      isEmpty ||
+        sweepAngleDeg == 0f ||
+        !allFinite(left, top, right, bottom, startAngleDeg, sweepAngleDeg)
+    )
+      return
+    val e = Ellipse.of(left.toDouble(), top.toDouble(), right.toDouble(), bottom.toDouble())
+    val arc =
+      if (abs(sweepAngleDeg) >= FULL_CIRCLE_DEG) null
+      else Arc(startAngleDeg.toDouble(), sweepAngleDeg.toDouble())
+    renderEllipse(e, filled = true, arc = arc, color = color)
+  }
+
+  /** Connects [count] consecutive `(xs[i], ys[i])` vertices with lines, closing if [closed]. */
+  fun drawPolyline(
+    xs: FloatArray,
+    ys: FloatArray,
+    count: Int = minOf(xs.size, ys.size),
+    closed: Boolean = false,
+    color: TerminalColor? = null,
+  ) {
+    require(count in 0..minOf(xs.size, ys.size)) { "count $count out of bounds" }
+    if (count == 0 || pixelWidth == 0 || pixelHeight == 0) return
+    if (count == 1) {
+      if (allFinite(xs[0], ys[0])) setDotDouble(xs[0].toDouble(), ys[0].toDouble(), color)
+      return
+    }
+    for (i in 0 until count - 1) drawLine(xs[i], ys[i], xs[i + 1], ys[i + 1], color)
+    if (closed) drawLine(xs[count - 1], ys[count - 1], xs[0], ys[0], color)
+  }
+
+  /** Fills a simple or concave polygon of [count] vertices using scanline even-odd winding. */
+  fun fillPolygon(
+    xs: FloatArray,
+    ys: FloatArray,
+    count: Int = minOf(xs.size, ys.size),
+    color: TerminalColor? = null,
+  ) {
+    require(count in 0..minOf(xs.size, ys.size)) { "count $count out of bounds" }
+    if (count < 3 || pixelWidth == 0 || pixelHeight == 0) return
+    var minY = Double.POSITIVE_INFINITY
+    var maxY = Double.NEGATIVE_INFINITY
+    for (i in 0 until count) {
+      if (!allFinite(xs[i], ys[i])) return
+      minY = min(minY, ys[i].toDouble())
+      maxY = max(maxY, ys[i].toDouble())
+    }
+    val maxYBound = (pixelHeight - 1).toDouble()
+    if (maxY < 0.0 || minY > maxYBound) return
+    val xsBuf = DoubleArray(count)
+    for (py in max(0.0, floor(minY)).toInt()..min(maxYBound, ceil(maxY)).toInt()) {
+      fillScanline(py, xs, ys, count, xsBuf, color)
+    }
+  }
+
+  /** Composites non-empty Braille cells onto [grid] starting at `(originCol, originRow)`. */
+  fun compositeOnto(
+    grid: CellGrid,
+    originCol: Int = 0,
+    originRow: Int = 0,
+    defaultFg: TerminalColor = TerminalColor.Default,
+    attrs: CellAttrs = CellAttrs.NONE,
+    preserveBackground: Boolean = true,
+  ) {
+    val rStart = max(0L, -originRow.toLong())
+    val rEnd = min(rows.toLong(), grid.rows.toLong() - originRow.toLong())
+    val cStart = max(0L, -originCol.toLong())
+    val cEnd = min(columns.toLong(), grid.columns.toLong() - originCol.toLong())
+    if (rStart >= rEnd || cStart >= cEnd) return
+    for (row in rStart.toInt() until rEnd.toInt()) {
+      val dstRow = originRow + row
+      val rowOffset = row * columns
+      for (col in cStart.toInt() until cEnd.toInt()) {
+        val bits = masks[rowOffset + col].toInt() and 0xFF
+        if (bits == 0) continue
+        val dstCol = originCol + col
+        val bg = if (preserveBackground) grid[dstCol, dstRow].bg else TerminalColor.Default
+        val fg = colors[rowOffset + col] ?: defaultFg
+        grid[dstCol, dstRow] = Cell((BRAILLE_BASE + bits).toChar().toString(), fg, bg, attrs)
+      }
+    }
+  }
+
+  private fun renderEllipse(e: Ellipse, filled: Boolean, arc: Arc?, color: TerminalColor?) {
+    if (e.isOutside(pixelWidth, pixelHeight)) return
+    if (e.rx == 0.0 && e.ry == 0.0) {
+      setDotDouble(e.cx, e.cy, color)
+      return
+    }
+    if (e.rx == 0.0 || e.ry == 0.0) {
+      drawClippedLine(e.x0, e.y0, e.x1, e.y1, color)
+      return
+    }
+    if (filled) fillEllipse(e, arc, color) else outlineEllipse(e, arc, color)
+  }
+
+  private fun fillEllipse(e: Ellipse, arc: Arc?, color: TerminalColor?) {
+    val maxX = (pixelWidth - 1).toDouble()
+    for (py in
+      max(0.0, floor(e.y0)).toInt()..min((pixelHeight - 1).toDouble(), ceil(e.y1)).toInt()) {
+      val rem = 1.0 - ((py - e.cy) / e.ry).let { it * it }
+      if (rem < 0.0) continue
+      val span = e.rx * sqrt(rem)
+      for (px in
+        max(0.0, ceil(e.cx - span - EPS)).toInt()..min(maxX, floor(e.cx + span + EPS)).toInt()) {
+        if (arc == null || isPointInArc(e, px.toDouble(), py.toDouble(), arc)) setDot(px, py, color)
+      }
+    }
+  }
+
+  private fun outlineEllipse(e: Ellipse, arc: Arc?, color: TerminalColor?) {
+    if (arc != null) {
+      val sRad = Math.toRadians(arc.startDeg)
+      val eRad = Math.toRadians(arc.startDeg + arc.sweepDeg)
+      setDotDouble(e.cx + e.rx * cos(sRad), e.cy + e.ry * sin(sRad), color)
+      setDotDouble(e.cx + e.rx * cos(eRad), e.cy + e.ry * sin(eRad), color)
+    }
+    val yEnd = min((pixelHeight - 1).toDouble(), ceil(e.y1)).toInt()
+    for (py in max(0.0, floor(e.y0)).toInt()..yEnd) {
+      val rem = 1.0 - ((py - e.cy) / e.ry).let { it * it }
+      if (rem < 0.0) continue
+      val span = e.rx * sqrt(rem)
+      plotArcDot(e, e.cx - span, py.toDouble(), arc, color)
+      plotArcDot(e, e.cx + span, py.toDouble(), arc, color)
+    }
+    val xEnd = min((pixelWidth - 1).toDouble(), ceil(e.x1)).toInt()
+    for (px in max(0.0, floor(e.x0)).toInt()..xEnd) {
+      val rem = 1.0 - ((px - e.cx) / e.rx).let { it * it }
+      if (rem < 0.0) continue
+      val span = e.ry * sqrt(rem)
+      plotArcDot(e, px.toDouble(), e.cy - span, arc, color)
+      plotArcDot(e, px.toDouble(), e.cy + span, arc, color)
+    }
+  }
+
+  private fun plotArcDot(e: Ellipse, x: Double, y: Double, arc: Arc?, color: TerminalColor?) {
+    if (arc == null || isPointInArc(e, x, y, arc)) setDotDouble(x, y, color)
+  }
+
+  private fun fillScanline(
+    py: Int,
+    xs: FloatArray,
+    ys: FloatArray,
+    count: Int,
+    buf: DoubleArray,
+    color: TerminalColor?,
+  ) {
+    val scanY = py.toDouble()
+    var n = 0
+    var prev = count - 1
+    for (curr in 0 until count) {
+      val yi = ys[curr].toDouble()
+      val yj = ys[prev].toDouble()
+      if ((yi <= scanY) != (yj <= scanY)) {
+        buf[n++] =
+          xs[curr].toDouble() +
+            (scanY - yi) * (xs[prev].toDouble() - xs[curr].toDouble()) / (yj - yi)
+      }
+      prev = curr
+    }
+    if (n < 2) return
+    buf.sort(0, n)
+    val maxX = (pixelWidth - 1).toDouble()
+    var idx = 0
+    while (idx + 1 < n) {
+      if (buf[idx + 1] >= 0.0 && buf[idx] <= maxX) {
+        for (px in
+          max(0.0, ceil(buf[idx] - EPS)).toInt()..min(maxX, floor(buf[idx + 1] + EPS)).toInt()) {
+          setDot(px, py, color)
+        }
+      }
+      idx += 2
+    }
+  }
+
+  private fun drawClippedLine(
+    x0: Double,
+    y0: Double,
+    x1: Double,
+    y1: Double,
+    color: TerminalColor?,
+  ) {
+    val seg = doubleArrayOf(x0, y0, x1, y1)
+    if (!clipSegment(seg, (pixelWidth - 1).toDouble(), (pixelHeight - 1).toDouble())) return
+    var x = seg[0].roundToInt().coerceIn(0, pixelWidth - 1)
+    var y = seg[1].roundToInt().coerceIn(0, pixelHeight - 1)
+    val ex = seg[2].roundToInt().coerceIn(0, pixelWidth - 1)
+    val ey = seg[3].roundToInt().coerceIn(0, pixelHeight - 1)
+    val dx = abs(ex - x)
+    val sx = if (x < ex) 1 else -1
+    val dy = -abs(ey - y)
+    val sy = if (y < ey) 1 else -1
+    var err = dx + dy
+    while (true) {
+      setDot(x, y, color)
+      if (x == ex && y == ey) break
+      val e2 = err * 2
+      if (e2 >= dy) {
+        err += dy
+        x += sx
+      }
+      if (e2 <= dx) {
+        err += dx
+        y += sy
+      }
+    }
+  }
+
+  private fun setDotDouble(x: Double, y: Double, color: TerminalColor?) {
+    if (x in -0.5..(pixelWidth - 0.5) && y in -0.5..(pixelHeight - 0.5))
+      setDot(x.roundToInt(), y.roundToInt(), color)
+  }
+}
+
+private const val BRAILLE_BASE = 0x2800
+private const val DOT_COLS = 2
+private const val DOT_ROWS = 4
+private const val MAX_COLUMNS = Int.MAX_VALUE / DOT_COLS
+private const val MAX_ROWS = Int.MAX_VALUE / DOT_ROWS
+private const val MAX_CELLS = 1_000_000L
+private const val FULL_CIRCLE_DEG = 360f
+private const val EPS = 1e-9
+private const val ANGLE_EPS = 1e-6
+private const val CLIP_LEFT = 1
+private const val CLIP_RIGHT = 2
+private const val CLIP_BOTTOM = 4
+private const val CLIP_TOP = 8
+private val DOT_BITS = intArrayOf(0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80)
+
+private class Arc(val startDeg: Double, val sweepDeg: Double)
+
+private class Ellipse(val x0: Double, val y0: Double, val x1: Double, val y1: Double) {
+  val cx = (x0 + x1) * 0.5
+  val cy = (y0 + y1) * 0.5
+  val rx = (x1 - x0) * 0.5
+  val ry = (y1 - y0) * 0.5
+
+  fun isOutside(w: Int, h: Int): Boolean = x1 < -0.5 || x0 > w - 0.5 || y1 < -0.5 || y0 > h - 0.5
+
+  companion object {
+    fun of(l: Double, t: Double, r: Double, b: Double): Ellipse =
+      Ellipse(min(l, r), min(t, b), max(l, r), max(t, b))
+  }
+}
+
+private fun allFinite(vararg values: Float): Boolean = values.all { it.isFinite() }
+
+private fun isPointInArc(e: Ellipse, x: Double, y: Double, arc: Arc): Boolean {
+  val nx = (x - e.cx) / e.rx
+  val ny = (y - e.cy) / e.ry
+  if (nx == 0.0 && ny == 0.0) return true
+  val angle = Math.toDegrees(atan2(ny, nx))
+  val raw = (if (arc.sweepDeg > 0.0) angle - arc.startDeg else arc.startDeg - angle) % 360.0
+  val delta = if (raw < 0.0) raw + 360.0 else raw
+  return delta <= abs(arc.sweepDeg) + ANGLE_EPS || delta >= 360.0 - ANGLE_EPS
+}
+
+private fun outCode(x: Double, y: Double, maxX: Double, maxY: Double): Int {
+  var code = 0
+  if (x < 0.0) code = code or CLIP_LEFT else if (x > maxX) code = code or CLIP_RIGHT
+  if (y < 0.0) code = code or CLIP_TOP else if (y > maxY) code = code or CLIP_BOTTOM
+  return code
+}
+
+private fun clipSegment(seg: DoubleArray, maxX: Double, maxY: Double): Boolean {
+  var c0 = outCode(seg[0], seg[1], maxX, maxY)
+  var c1 = outCode(seg[2], seg[3], maxX, maxY)
+  var remaining = 8
+  while (remaining-- > 0) {
+    if ((c0 or c1) == 0) return true
+    if ((c0 and c1) != 0) return false
+    val out = if (c0 != 0) c0 else c1
+    val pt = intersectClipEdge(out, seg, maxX, maxY) ?: return false
+    if (out == c0) {
+      seg[0] = pt[0]
+      seg[1] = pt[1]
+      c0 = outCode(seg[0], seg[1], maxX, maxY)
+    } else {
+      seg[2] = pt[0]
+      seg[3] = pt[1]
+      c1 = outCode(seg[2], seg[3], maxX, maxY)
+    }
+  }
+  return false
+}
+
+private fun intersectClipEdge(
+  out: Int,
+  seg: DoubleArray,
+  maxX: Double,
+  maxY: Double,
+): DoubleArray? {
+  val dx = seg[2] - seg[0]
+  val dy = seg[3] - seg[1]
+  val pt =
+    when {
+      (out and CLIP_TOP) != 0 -> doubleArrayOf(seg[0] + dx * (-seg[1] / dy), 0.0)
+      (out and CLIP_BOTTOM) != 0 -> doubleArrayOf(seg[0] + dx * ((maxY - seg[1]) / dy), maxY)
+      (out and CLIP_RIGHT) != 0 -> doubleArrayOf(maxX, seg[1] + dy * ((maxX - seg[0]) / dx))
+      else -> doubleArrayOf(0.0, seg[1] + dy * (-seg[0] / dx))
+    }
+  return if (pt[0].isFinite() && pt[1].isFinite()) pt else null
+}
