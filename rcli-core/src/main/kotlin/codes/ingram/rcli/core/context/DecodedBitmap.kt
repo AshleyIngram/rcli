@@ -7,6 +7,8 @@ import java.awt.image.IndexColorModel
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import javax.imageio.ImageIO
+import javax.imageio.ImageReader
+import javax.imageio.stream.ImageInputStream
 
 /**
  * Immutable ARGB (`0xAARRGGBB`) pixel buffer representing a decoded RemoteCompose bitmap.
@@ -165,7 +167,7 @@ public object DefaultBitmapLoader : BitmapLoader {
     maxHeight: Int,
     alphaMask: Boolean,
   ): DecodedBitmap? {
-    val image = readBufferedImage(data) ?: return null
+    val image = readBufferedImage(data, maxWidth, maxHeight) ?: return null
     val w = image.width
     val h = image.height
     if (w !in 1..maxWidth || h !in 1..maxHeight) return null
@@ -239,16 +241,56 @@ public object DefaultBitmapLoader : BitmapLoader {
     }
   }
 
-  private fun readBufferedImage(data: ByteArray): BufferedImage? =
+  private fun readBufferedImage(
+    data: ByteArray,
+    maxWidth: Int,
+    maxHeight: Int,
+  ): BufferedImage? =
     try {
-      ImageIO.read(ByteArrayInputStream(data))
+      readValidatedPngImage(data, maxWidth, maxHeight)
     } catch (_: IOException) {
       null
     } catch (_: IllegalArgumentException) {
+      null
+    } catch (_: IllegalStateException) {
       null
     } catch (_: IndexOutOfBoundsException) {
       null
     } catch (_: NegativeArraySizeException) {
       null
     }
+
+  private fun readValidatedPngImage(
+    data: ByteArray,
+    maxWidth: Int,
+    maxHeight: Int,
+  ): BufferedImage? {
+    val imageInputStream = ImageIO.createImageInputStream(ByteArrayInputStream(data)) ?: return null
+    return imageInputStream.use { stream ->
+      val reader = findPngReader(stream) ?: return@use null
+      try {
+        reader.setInput(stream, /* seekForwardOnly= */ true, /* ignoreMetadata= */ true)
+        val w = reader.getWidth(0)
+        val h = reader.getHeight(0)
+        val validBounds =
+          w in 1..maxWidth && h in 1..maxHeight && w.toLong() * h.toLong() <= Int.MAX_VALUE.toLong()
+        if (!validBounds) return@use null
+        reader.read(0)
+      } finally {
+        reader.dispose()
+      }
+    }
+  }
+
+  private fun findPngReader(stream: ImageInputStream): ImageReader? {
+    val readers = ImageIO.getImageReaders(stream)
+    while (readers.hasNext()) {
+      val candidate = readers.next()
+      if (candidate.formatName.equals("png", ignoreCase = true)) {
+        return candidate
+      }
+      candidate.dispose()
+    }
+    return null
+  }
 }

@@ -194,4 +194,105 @@ class NamedVariableStoreTest {
     store.setOverride("title", OverrideValue.FloatValue(1.5f)) { id, v -> applied.add(id to v) }
     assertThat(applied).isEmpty()
   }
+
+  @Test
+  fun setOverride_sameNameMultipleTypes_retainsAllSlotsAcrossRegistrationAndReload() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+
+    store.setOverride("multi", OverrideValue.StringValue("ovStr")) { id, v -> applied.add(id to v) }
+    store.setOverride("multi", OverrideValue.FloatValue(9.25f)) { id, v -> applied.add(id to v) }
+    store.setOverride("multi", OverrideValue.IntValue(42)) { id, v -> applied.add(id to v) }
+    store.setOverride("multi", OverrideValue.ColorValue(0xFFABCDEF.toInt())) { id, v ->
+      applied.add(id to v)
+    }
+    store.setOverride("multi", OverrideValue.LongValue(999_999L)) { id, v -> applied.add(id to v) }
+
+    store.registerVariable("multi", 50, NamedVariable.STRING_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 51, NamedVariable.FLOAT_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 52, NamedVariable.INT_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 53, NamedVariable.COLOR_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 54, NamedVariable.LONG_TYPE) { id, v -> applied.add(id to v) }
+
+    assertThat(applied)
+      .containsExactly(
+        50 to OverrideValue.StringValue("ovStr"),
+        51 to OverrideValue.FloatValue(9.25f),
+        52 to OverrideValue.IntValue(42),
+        53 to OverrideValue.ColorValue(0xFFABCDEF.toInt()),
+        54 to OverrideValue.LongValue(999_999L),
+      )
+      .inOrder()
+
+    // Reload after clearRegistrations() must re-apply all 5 slots cleanly
+    store.clearRegistrations()
+    applied.clear()
+    store.registerVariable("multi", 60, NamedVariable.STRING_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 61, NamedVariable.FLOAT_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 62, NamedVariable.INT_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 63, NamedVariable.COLOR_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("multi", 64, NamedVariable.LONG_TYPE) { id, v -> applied.add(id to v) }
+    assertThat(applied).hasSize(5)
+
+    // Conflicting override type must not clobber existing pending STRING override
+    applied.clear()
+    store.setOverride("title", OverrideValue.StringValue("KeepMe")) { _, _ -> }
+    store.setOverride("title", OverrideValue.FloatValue(77.5f)) { _, _ -> }
+    store.registerVariable("title", 70, NamedVariable.STRING_TYPE) { id, v -> applied.add(id to v) }
+    assertThat(applied).containsExactly(70 to OverrideValue.StringValue("KeepMe"))
+
+    // Recency order preserved when STRING and DATA both match STRING_TYPE
+    applied.clear()
+    store.setOverride("recency", OverrideValue.StringValue("s1")) { _, _ -> }
+    store.setOverride("recency", OverrideValue.DataValue("d2")) { _, _ -> }
+    store.registerVariable("recency", 80, NamedVariable.STRING_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+    store.setOverride("recency", OverrideValue.StringValue("s3")) { _, _ -> }
+    store.registerVariable("recency", 81, NamedVariable.STRING_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+    store.registerVariable("recency", 82, NamedVariable.IMAGE_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+    assertThat(applied)
+      .containsExactly(
+        80 to OverrideValue.DataValue("d2"),
+        81 to OverrideValue.StringValue("s3"),
+        82 to OverrideValue.DataValue("d2"),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun setAndClearOverride_dataValueWithPrimitiveTypes_excludesPrimitiveVarTypes() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+    val cleared = mutableListOf<Int>()
+
+    store.registerVariable("item", 60, NamedVariable.FLOAT_TYPE) { _, _ -> }
+    store.registerVariable("item", 61, NamedVariable.INT_TYPE) { _, _ -> }
+    store.registerVariable("item", 62, NamedVariable.COLOR_TYPE) { _, _ -> }
+    store.registerVariable("item", 63, NamedVariable.LONG_TYPE) { _, _ -> }
+    store.registerVariable("item", 64, NamedVariable.IMAGE_TYPE) { _, _ -> }
+    store.registerVariable("item", 65, NamedVariable.STRING_TYPE) { _, _ -> }
+
+    store.setOverride("item", OverrideValue.FloatValue(9.5f)) { _, _ -> }
+    store.setOverride("item", OverrideValue.DataValue("payload")) { id, v -> applied.add(id to v) }
+
+    assertThat(applied)
+      .containsExactly(
+        64 to OverrideValue.DataValue("payload"),
+        65 to OverrideValue.DataValue("payload"),
+      )
+      .inOrder()
+
+    store.clearOverride("item", ClearKind.DATA) { id -> cleared.add(id) }
+    assertThat(cleared).containsExactly(64, 65).inOrder()
+    // Pending FLOAT override survives ClearKind.DATA
+    assertThat(store.hasPendingOverride("item")).isTrue()
+    applied.clear()
+    store.registerVariable("item", 66, NamedVariable.FLOAT_TYPE) { id, v -> applied.add(id to v) }
+    assertThat(applied).containsExactly(66 to OverrideValue.FloatValue(9.5f))
+  }
 }

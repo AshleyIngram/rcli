@@ -39,8 +39,18 @@ internal class NamedVariableStore {
     DATA,
   }
 
+  private enum class OverrideSlot {
+    STRING,
+    FLOAT,
+    INT_OR_BOOL,
+    COLOR,
+    LONG,
+    DATA,
+  }
+
   private val entriesByName: MutableMap<String, MutableList<NamedVariableEntry>> = LinkedHashMap()
-  private val pendingOverrides: MutableMap<String, OverrideValue> = LinkedHashMap()
+  private val pendingOverrides: MutableMap<String, LinkedHashMap<OverrideSlot, OverrideValue>> =
+    LinkedHashMap()
 
   fun registerVariable(
     name: String,
@@ -56,10 +66,8 @@ internal class NamedVariableStore {
       entries.add(NamedVariableEntry(id, type))
     }
 
-    val pending = pendingOverrides[name] ?: return
-    if (matchesType(type, pending)) {
-      applyOverride(id, pending)
-    }
+    val pending = pendingOverrides[name]?.values?.lastOrNull { matchesType(type, it) } ?: return
+    applyOverride(id, pending)
   }
 
   fun setOverride(
@@ -67,16 +75,22 @@ internal class NamedVariableStore {
     override: OverrideValue,
     applyOverride: (Int, OverrideValue) -> Unit,
   ) {
-    pendingOverrides[name] = override
+    val slots = pendingOverrides.getOrPut(name) { LinkedHashMap() }
+    val slot = slotFor(override)
+    slots.remove(slot)
+    slots[slot] = override
     for (id in targetIdsFor(name, override)) {
       applyOverride(id, override)
     }
   }
 
   fun clearOverride(name: String, kind: ClearKind, clearId: (Int) -> Unit) {
-    val pending = pendingOverrides[name]
-    if (pending != null && matchesClearKind(pending, kind)) {
-      pendingOverrides.remove(name)
+    val slots = pendingOverrides[name]
+    if (slots != null) {
+      slots.entries.removeAll { matchesClearKind(it.value, kind) }
+      if (slots.isEmpty()) {
+        pendingOverrides.remove(name)
+      }
     }
     for (id in targetIdsForClear(name, kind)) {
       clearId(id)
@@ -85,7 +99,7 @@ internal class NamedVariableStore {
 
   fun entriesFor(name: String): List<NamedVariableEntry> = entriesByName[name]?.toList().orEmpty()
 
-  fun hasPendingOverride(name: String): Boolean = name in pendingOverrides
+  fun hasPendingOverride(name: String): Boolean = pendingOverrides[name]?.isNotEmpty() == true
 
   fun clearRegistrations() {
     entriesByName.clear()
@@ -103,10 +117,19 @@ internal class NamedVariableStore {
 
   private fun targetIdsForClear(name: String, kind: ClearKind): List<Int> {
     val entries = entriesByName[name] ?: return emptyList()
-    val expectedType = expectedVarType(kind)
-    val matched = if (expectedType != null) entries.filter { it.type == expectedType } else entries
-    return matched.map { it.id }
+    return entries.filter { matchesClearVarType(it.type, kind) }.map { it.id }
   }
+
+  private fun slotFor(override: OverrideValue): OverrideSlot =
+    when (override) {
+      is OverrideValue.StringValue -> OverrideSlot.STRING
+      is OverrideValue.FloatValue -> OverrideSlot.FLOAT
+      is OverrideValue.IntValue,
+      is OverrideValue.BooleanValue -> OverrideSlot.INT_OR_BOOL
+      is OverrideValue.ColorValue -> OverrideSlot.COLOR
+      is OverrideValue.LongValue -> OverrideSlot.LONG
+      is OverrideValue.DataValue -> OverrideSlot.DATA
+    }
 
   private fun matchesType(varType: Int, override: OverrideValue): Boolean =
     when (override) {
@@ -116,7 +139,7 @@ internal class NamedVariableStore {
       is OverrideValue.BooleanValue -> varType == NamedVariable.INT_TYPE
       is OverrideValue.ColorValue -> varType == NamedVariable.COLOR_TYPE
       is OverrideValue.LongValue -> varType == NamedVariable.LONG_TYPE
-      is OverrideValue.DataValue -> true
+      is OverrideValue.DataValue -> !isPrimitiveVarType(varType)
     }
 
   private fun matchesClearKind(override: OverrideValue, kind: ClearKind): Boolean =
@@ -129,12 +152,18 @@ internal class NamedVariableStore {
       ClearKind.DATA -> override is OverrideValue.DataValue || override is OverrideValue.StringValue
     }
 
-  private fun expectedVarType(kind: ClearKind): Int? =
+  private fun matchesClearVarType(varType: Int, kind: ClearKind): Boolean =
     when (kind) {
-      ClearKind.STRING -> NamedVariable.STRING_TYPE
-      ClearKind.FLOAT -> NamedVariable.FLOAT_TYPE
+      ClearKind.STRING -> varType == NamedVariable.STRING_TYPE
+      ClearKind.FLOAT -> varType == NamedVariable.FLOAT_TYPE
       ClearKind.INTEGER,
-      ClearKind.BOOLEAN -> NamedVariable.INT_TYPE
-      ClearKind.DATA -> null
+      ClearKind.BOOLEAN -> varType == NamedVariable.INT_TYPE
+      ClearKind.DATA -> !isPrimitiveVarType(varType)
     }
+
+  private fun isPrimitiveVarType(varType: Int): Boolean =
+    varType == NamedVariable.FLOAT_TYPE ||
+      varType == NamedVariable.INT_TYPE ||
+      varType == NamedVariable.COLOR_TYPE ||
+      varType == NamedVariable.LONG_TYPE
 }

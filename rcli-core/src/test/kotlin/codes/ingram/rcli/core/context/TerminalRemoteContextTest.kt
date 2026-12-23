@@ -256,20 +256,24 @@ class TerminalRemoteContextTest {
   @Test
   fun nullSafeAdapter_nullJavaInputs_handledWithoutThrowing() {
     val events = mutableListOf<HostActionEvent>()
+    val document = CoreDocument(RemoteClock.SYSTEM)
     val context = TerminalRemoteContext(onHostAction = { events.add(it) })
+    context.setDocument(document)
 
     context.loadText(80, "kept")
-    context.loadText(80, null)
-    context.runAction(7, null)
-    context.loadBitmap(81, BitmapData.ENCODING_INLINE, BitmapData.TYPE_PNG, 1, 1, null)
-    context.loadPathData(82, 0, null)
-    context.loadFont(83, null)
+    JavaNullCallerHelper.invokeAllReferenceMethodsWithNull(context)
 
     assertThat(context.getText(80)).isEqualTo("kept")
     assertThat(events).containsExactly(HostActionEvent.IdAction(7, ""))
     assertThat(context.getBitmap(81)).isNull()
     assertThat(context.getPathData(82)).isNull()
     assertThat(context.getFontData(83)).isNull()
+    assertThat(context.getShader(10)).isNull()
+    assertThat(context.collectionsAccess!!.getArray(11)).isNull()
+    assertThat(context.getDataMap(12)).isNull()
+    assertThat(context.getListeners(14)).isNull()
+    assertThat(document.hasTouchListener()).isFalse()
+    assertThat(context.snapshotState()).doesNotContainKey(15)
   }
 
   @Test
@@ -595,18 +599,31 @@ class TerminalRemoteContextTest {
   @Test
   fun overrideIntegerAndData_zeroOrSameReference_armsStateOverrideAndNotifiesListeners() {
     val context = TerminalRemoteContext()
-    val intListener = RecordingVariableSupport()
+    val observedZeroInts = mutableListOf<Int>()
+    val intListener = RecordingVariableSupport { observedZeroInts.add(context.getInteger(47)) }
     context.loadFloat(47, 0.75f)
     context.listensTo(47, intListener)
     context.overrideInteger(47, 0)
 
     assertThat(context.getInteger(47)).isEqualTo(0)
     assertThat(context.getFloat(47)).isEqualTo(0f)
-    assertThat(intListener.dirtyCount).isAtLeast(1)
+    assertThat(intListener.dirtyCount).isEqualTo(1)
+    assertThat(observedZeroInts).containsExactly(0)
     context.mRemoteComposeState.updateInteger(47, 99)
     assertThat(context.getInteger(47)).isEqualTo(0)
 
-    // Same-reference data override must still arm mDataOverride and notify listeners
+    // Non-zero same-value overrideInteger also notifies once with only the true value
+    val observedFortyTwo = mutableListOf<Int>()
+    val nonZeroListener = RecordingVariableSupport { observedFortyTwo.add(context.getInteger(46)) }
+    context.loadInteger(46, 42)
+    context.listensTo(46, nonZeroListener)
+    context.overrideInteger(46, 42)
+    assertThat(nonZeroListener.dirtyCount).isEqualTo(1)
+    assertThat(observedFortyTwo).containsExactly(42)
+    context.mRemoteComposeState.updateInteger(46, 99)
+    assertThat(context.getInteger(46)).isEqualTo(42)
+
+    // Same-reference data override must still arm mDataOverride and notify listeners once
     val dataListener = RecordingVariableSupport()
     val shared = "same"
     context.loadText(48, shared)
@@ -624,6 +641,115 @@ class TerminalRemoteContextTest {
     context.listensTo(49, resetListener)
     context.overrideFloat(49, 2.5f)
     assertThat(resetListener.dirtyCount).isEqualTo(1)
+  }
+
+  @Test
+  fun namedOverrides_sameNameMultiTypeAndDataOverride_preservesAllAndProtectsPrimitives() {
+    val buffer = RemoteComposeBuffer()
+    buffer.header(100, 100, 1f, 0L)
+    buffer.addText(50, "origStr")
+    buffer.setNamedVariable(50, "multi", NamedVariable.STRING_TYPE)
+    buffer.addFloat(51, 1.0f)
+    buffer.setNamedVariable(51, "multi", NamedVariable.FLOAT_TYPE)
+    buffer.addInteger(52, 7)
+    buffer.setNamedVariable(52, "multi", NamedVariable.INT_TYPE)
+    buffer.addColor(53, 0xFF111111.toInt())
+    buffer.setNamedVariable(53, "multi", NamedVariable.COLOR_TYPE)
+    buffer.addLong(54, 1L)
+    buffer.setNamedVariable(54, "multi", NamedVariable.LONG_TYPE)
+    val bytes = buffer.buffer.buffer.copyOf(buffer.buffer.size)
+
+    val document = CoreDocument(RemoteClock.SYSTEM)
+    document.initFromBuffer(RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(bytes)))
+
+    val context = TerminalRemoteContext(clock = RemoteClock.SYSTEM)
+    context.setNamedStringOverride("multi", "ovStr")
+    context.setNamedFloatOverride("multi", 9.25f)
+    context.setNamedIntegerOverride("multi", 42)
+    context.setNamedColorOverride("multi", 0xFFABCDEF.toInt())
+    context.setNamedLong("multi", 999_999L)
+
+    // Pre-registration and reload after clearVariables() both apply all 5 types
+    repeat(2) {
+      document.initializeContext(context)
+      assertThat(context.getText(50)).isEqualTo("ovStr")
+      assertThat(context.getFloat(51)).isEqualTo(9.25f)
+      assertThat(context.getInteger(52)).isEqualTo(42)
+      assertThat(context.getColor(53)).isEqualTo(0xFFABCDEF.toInt())
+      assertThat(context.getLong(54)).isEqualTo(999_999L)
+    }
+
+    // Data override on name sharing FLOAT_TYPE + IMAGE_TYPE must not corrupt float snapshotState
+    val overrideBitmap = DecodedBitmap(1, 1, intArrayOf(0xFF112233.toInt()))
+    context.loadFloat(60, 2.5f)
+    context.loadVariableName("item", 60, NamedVariable.FLOAT_TYPE)
+    context.loadBitmap(
+      61,
+      BitmapData.ENCODING_INLINE,
+      BitmapData.TYPE_RAW8,
+      1,
+      1,
+      byteArrayOf(0x10),
+    )
+    context.loadVariableName("item", 61, NamedVariable.IMAGE_TYPE)
+    context.setNamedFloatOverride("item", 9.5f)
+    context.setNamedDataOverride("item", overrideBitmap)
+
+    assertThat(context.getFloat(60)).isEqualTo(9.5f)
+    assertThat(context.snapshotState()[60]).isEqualTo(9.5f)
+    assertThat(context.getBitmap(61)).isEqualTo(overrideBitmap)
+  }
+
+  @Test
+  fun getBitmap_clearedOverwrittenResetOrDirectOverride_returnsNullWithoutStaleLeak() {
+    val context = TerminalRemoteContext()
+    val pixel = byteArrayOf(0xFF.toByte())
+
+    // 1. After clearNamedDataOverride when state holds non-bitmap data
+    context.loadBitmap(62, BitmapData.ENCODING_INLINE, BitmapData.TYPE_RAW8, 1, 1, pixel)
+    context.loadVariableName("imgC", 62, NamedVariable.IMAGE_TYPE)
+    context.setNamedDataOverride("imgC", "non-bitmap")
+    context.clearNamedDataOverride("imgC")
+    assertThat(context.getBitmap(62)).isNull()
+
+    // 2. After loadText overwrites the same ID
+    context.loadBitmap(63, BitmapData.ENCODING_INLINE, BitmapData.TYPE_RAW8, 1, 1, pixel)
+    context.loadText(63, "replaced-by-text")
+    assertThat(context.getBitmap(63)).isNull()
+
+    // 3. After standalone mRemoteComposeState.reset()
+    context.loadBitmap(64, BitmapData.ENCODING_INLINE, BitmapData.TYPE_RAW8, 1, 1, pixel)
+    context.mRemoteComposeState.reset()
+    assertThat(context.getBitmap(64)).isNull()
+
+    // 4. After direct mRemoteComposeState.overrideData + loadBitmap
+    context.mRemoteComposeState.overrideData(65, "direct-override")
+    context.loadBitmap(65, BitmapData.ENCODING_INLINE, BitmapData.TYPE_RAW8, 1, 1, pixel)
+    assertThat(context.getBitmap(65)).isNull()
+    assertThat(context.mRemoteComposeState.getFromId(65)).isEqualTo("direct-override")
+    assertThat(context.snapshotState()).doesNotContainKey(65)
+  }
+
+  @Test
+  fun overrideIntegerAndData_afterStandaloneStateReset_rearmsOverridesCleanly() {
+    val context = TerminalRemoteContext()
+
+    context.overrideInteger(50, 0)
+    context.mRemoteComposeState.reset()
+    context.overrideInteger(50, 0)
+    context.mRemoteComposeState.updateInteger(50, 99)
+    assertThat(context.getInteger(50)).isEqualTo(0)
+
+    val sameRef = "same"
+    context.loadText(51, sameRef)
+    context.loadVariableName("sameKey", 51, NamedVariable.STRING_TYPE)
+    context.setNamedStringOverride("sameKey", sameRef)
+
+    context.mRemoteComposeState.reset()
+    context.loadText(51, sameRef)
+    context.setNamedStringOverride("sameKey", sameRef)
+    context.mRemoteComposeState.updateData(51, "changed")
+    assertThat(context.getText(51)).isEqualTo("same")
   }
 
   @Test
@@ -659,7 +785,7 @@ class TerminalRemoteContextTest {
     override fun setComponent(component: Component?) = Unit
   }
 
-  private class RecordingVariableSupport : VariableSupport {
+  private class RecordingVariableSupport(private val onDirty: () -> Unit = {}) : VariableSupport {
     var dirtyCount: Int = 0
       private set
 
@@ -667,6 +793,7 @@ class TerminalRemoteContextTest {
 
     override fun markDirty() {
       dirtyCount++
+      onDirty()
     }
 
     override fun registerListening(context: RemoteContext) = Unit

@@ -417,11 +417,118 @@ class DecodedBitmapTest {
       .isNull()
   }
 
+  @Test
+  fun decode_oversizedBmpAndPngHeaders_rejectsBeforeRasterAllocation() {
+    // 64-byte crafted 10_000x10_000 24-bit BMP header would OOM if rasterized before bounds check
+    val oversizedBmp = buildMinimalBmp(width = 10_000, height = 10_000)
+    assertThat(oversizedBmp.size).isEqualTo(64)
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          4,
+          4,
+          oversizedBmp,
+        ),
+      )
+      .isNull()
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG_ALPHA_8,
+          4,
+          4,
+          oversizedBmp,
+        ),
+      )
+      .isNull()
+
+    // Non-PNG format (valid 1x1 BMP) is also rejected cleanly for TYPE_PNG
+    val validSmallBmp =
+      ByteArrayOutputStream().also { out ->
+        ImageIO.write(BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB), "bmp", out)
+      }
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          4,
+          4,
+          validSmallBmp.toByteArray(),
+        ),
+      )
+      .isNull()
+
+    // Crafted 9_000x9_000 RGBA PNG header rejected via ImageReader header pre-check before read(0)
+    val oversizedPngHeader = encodePngHeaderOnly(width = 9_000, height = 9_000)
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          4,
+          4,
+          oversizedPngHeader,
+        ),
+      )
+      .isNull()
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG_8888,
+          4,
+          4,
+          oversizedPngHeader,
+        ),
+      )
+      .isNull()
+  }
+
   private fun encodeArgbPng(width: Int, height: Int, argb: IntArray): ByteArray {
     val image = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
     image.setRGB(0, 0, width, height, argb, 0, width)
     val out = ByteArrayOutputStream()
     ImageIO.write(image, "png", out)
+    return out.toByteArray()
+  }
+
+  private fun buildMinimalBmp(width: Int, height: Int): ByteArray {
+    val bytes = ByteArray(64)
+    bytes[0] = 'B'.code.toByte()
+    bytes[1] = 'M'.code.toByte()
+    writeLittleEndianInt(bytes, 2, bytes.size)
+    writeLittleEndianInt(bytes, 10, 54)
+    writeLittleEndianInt(bytes, 14, 40)
+    writeLittleEndianInt(bytes, 18, width)
+    writeLittleEndianInt(bytes, 22, height)
+    bytes[26] = 1 // planes
+    bytes[28] = 24 // bits per pixel
+    return bytes
+  }
+
+  private fun writeLittleEndianInt(target: ByteArray, offset: Int, value: Int) {
+    target[offset] = (value and 0xFF).toByte()
+    target[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    target[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+    target[offset + 3] = ((value ushr 24) and 0xFF).toByte()
+  }
+
+  private fun encodePngHeaderOnly(width: Int, height: Int): ByteArray {
+    val out = ByteArrayOutputStream()
+    val data = DataOutputStream(out)
+    data.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+    val ihdr = ByteArrayOutputStream()
+    DataOutputStream(ihdr).apply {
+      writeInt(width)
+      writeInt(height)
+      writeByte(8) // bit depth
+      writeByte(6) // RGBA
+      writeByte(0)
+      writeByte(0)
+      writeByte(0)
+    }
+    writePngChunk(data, "IHDR", ihdr.toByteArray())
+    writePngChunk(data, "IEND", ByteArray(0))
+    data.flush()
     return out.toByteArray()
   }
 
