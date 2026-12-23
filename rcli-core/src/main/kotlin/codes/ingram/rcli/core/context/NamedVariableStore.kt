@@ -57,7 +57,7 @@ internal class NamedVariableStore {
     }
 
     val pending = pendingOverrides[name] ?: return
-    if (matchesType(type, pending) || entries.none { matchesType(it.type, pending) }) {
+    if (matchesType(type, pending)) {
       applyOverride(id, pending)
     }
   }
@@ -98,17 +98,14 @@ internal class NamedVariableStore {
 
   private fun targetIdsFor(name: String, override: OverrideValue): List<Int> {
     val entries = entriesByName[name] ?: return emptyList()
-    val matched = entries.filter { matchesType(it.type, override) }
-    val targets = matched.ifEmpty { entries }
-    return targets.map { it.id }
+    return entries.filter { matchesType(it.type, override) }.map { it.id }
   }
 
   private fun targetIdsForClear(name: String, kind: ClearKind): List<Int> {
     val entries = entriesByName[name] ?: return emptyList()
     val expectedType = expectedVarType(kind)
     val matched = if (expectedType != null) entries.filter { it.type == expectedType } else entries
-    val targets = matched.ifEmpty { entries }
-    return targets.map { it.id }
+    return matched.map { it.id }
   }
 
   private fun matchesType(varType: Int, override: OverrideValue): Boolean =

@@ -3,7 +3,11 @@ package codes.ingram.rcli.core.context
 import androidx.compose.remote.core.operations.BitmapData
 import com.google.common.truth.Truth.assertThat
 import java.awt.image.BufferedImage
+import java.awt.image.IndexColorModel
 import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.util.zip.CRC32
+import java.util.zip.DeflaterOutputStream
 import javax.imageio.ImageIO
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
@@ -136,6 +140,113 @@ class DecodedBitmapTest {
     assertThat(fromGray).isNotNull()
     assertThat(fromGray!!.getPixel(0, 0)).isEqualTo(0x00FFFFFF)
     assertThat(fromGray.getPixel(1, 0)).isEqualTo(0xB4FFFFFF.toInt())
+  }
+
+  @Test
+  fun decode_inlinePngAlpha8IndexedPalette_resolvesPaletteColorsInsteadOfIndices() {
+    val levels = byteArrayOf(0x00, 0xFF.toByte(), 0x80.toByte(), 0x40)
+    val colorModel = IndexColorModel(8, 4, levels, levels, levels)
+    val indexed = BufferedImage(4, 1, BufferedImage.TYPE_BYTE_INDEXED, colorModel)
+    for (x in 0 until 4) {
+      indexed.raster.setSample(x, 0, 0, x)
+    }
+    val out = ByteArrayOutputStream()
+    ImageIO.write(indexed, "png", out)
+
+    val decoded =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG_ALPHA_8,
+        4,
+        1,
+        out.toByteArray(),
+      )
+
+    assertThat(decoded).isNotNull()
+    assertThat(decoded!!.copyArgbPixels())
+      .isEqualTo(
+        intArrayOf(
+          0x00FFFFFF,
+          0xFFFFFFFF.toInt(),
+          0x80FFFFFF.toInt(),
+          0x40FFFFFF,
+        ),
+      )
+  }
+
+  @Test
+  fun decode_inlinePngAlpha8SixteenBitGray_extractsHighByteWithoutGammaShift() {
+    val gray16 = BufferedImage(4, 1, BufferedImage.TYPE_USHORT_GRAY)
+    gray16.raster.setSample(0, 0, 0, 0x0000)
+    gray16.raster.setSample(1, 0, 0, 0x8000)
+    gray16.raster.setSample(2, 0, 0, 0xFF00)
+    gray16.raster.setSample(3, 0, 0, 0xFFFF)
+    val out = ByteArrayOutputStream()
+    ImageIO.write(gray16, "png", out)
+
+    val decoded =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG_ALPHA_8,
+        4,
+        1,
+        out.toByteArray(),
+      )
+
+    assertThat(decoded).isNotNull()
+    assertThat(decoded!!.copyArgbPixels())
+      .isEqualTo(
+        intArrayOf(
+          0x00FFFFFF,
+          0x80FFFFFF.toInt(),
+          0xFFFFFFFF.toInt(),
+          0xFFFFFFFF.toInt(),
+        ),
+      )
+  }
+
+  @Test
+  fun decode_inlinePngAlpha8BinaryAndSubByteGray_scalesSamplesToFullAlphaRange() {
+    val binary = BufferedImage(2, 1, BufferedImage.TYPE_BYTE_BINARY)
+    binary.raster.setSample(0, 0, 0, 0)
+    binary.raster.setSample(1, 0, 0, 1)
+    val binaryOut = ByteArrayOutputStream()
+    ImageIO.write(binary, "png", binaryOut)
+
+    val fromBinary =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG_ALPHA_8,
+        2,
+        1,
+        binaryOut.toByteArray(),
+      )
+
+    assertThat(fromBinary).isNotNull()
+    assertThat(fromBinary!!.copyArgbPixels()).isEqualTo(intArrayOf(0x00FFFFFF, 0xFFFFFFFF.toInt()))
+
+    // 2-bit grayscale PNG (colorType=0, bitDepth=2) with 4 pixels [0, 1, 2, 3] packed in 1 byte
+    val twoBitGrayPng =
+      encodeSubByteGrayscalePng(width = 4, height = 1, bitDepth = 2, byteArrayOf(0x1B))
+    val fromTwoBit =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG_ALPHA_8,
+        4,
+        1,
+        twoBitGrayPng,
+      )
+
+    assertThat(fromTwoBit).isNotNull()
+    assertThat(fromTwoBit!!.copyArgbPixels())
+      .isEqualTo(
+        intArrayOf(
+          0x00FFFFFF,
+          0x55FFFFFF,
+          0xAAFFFFFF.toInt(),
+          0xFFFFFFFF.toInt(),
+        ),
+      )
   }
 
   @Test
@@ -312,5 +423,52 @@ class DecodedBitmapTest {
     val out = ByteArrayOutputStream()
     ImageIO.write(image, "png", out)
     return out.toByteArray()
+  }
+
+  private fun encodeSubByteGrayscalePng(
+    width: Int,
+    height: Int,
+    bitDepth: Int,
+    packedScanline: ByteArray,
+  ): ByteArray {
+    val out = ByteArrayOutputStream()
+    val data = DataOutputStream(out)
+    // PNG signature
+    data.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+
+    val ihdr = ByteArrayOutputStream()
+    DataOutputStream(ihdr).apply {
+      writeInt(width)
+      writeInt(height)
+      writeByte(bitDepth)
+      writeByte(0) // grayscale
+      writeByte(0)
+      writeByte(0)
+      writeByte(0)
+    }
+    writePngChunk(data, "IHDR", ihdr.toByteArray())
+
+    val idat = ByteArrayOutputStream()
+    DeflaterOutputStream(idat).use { deflater ->
+      deflater.write(0) // filter type 0
+      deflater.write(packedScanline)
+    }
+    writePngChunk(data, "IDAT", idat.toByteArray())
+    writePngChunk(data, "IEND", ByteArray(0))
+    data.flush()
+    return out.toByteArray()
+  }
+
+  private fun writePngChunk(out: DataOutputStream, type: String, payload: ByteArray) {
+    val typeBytes = type.toByteArray(Charsets.US_ASCII)
+    val crc =
+      CRC32().apply {
+        update(typeBytes)
+        update(payload)
+      }
+    out.writeInt(payload.size)
+    out.write(typeBytes)
+    out.write(payload)
+    out.writeInt(crc.value.toInt())
   }
 }

@@ -160,4 +160,38 @@ class NamedVariableStoreTest {
     assertThat(store.entriesFor("label")).isEmpty()
     assertThat(store.hasPendingOverride("label")).isFalse()
   }
+
+  @Test
+  fun registerVariable_preRegisteredConflictingTypeFirst_appliesOnlyToMatchingId() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+
+    store.setOverride("shared", OverrideValue.FloatValue(3.25f)) { id, v -> applied.add(id to v) }
+    store.registerVariable("shared", 50, NamedVariable.STRING_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+    store.registerVariable("shared", 51, NamedVariable.FLOAT_TYPE) { id, v -> applied.add(id to v) }
+
+    assertThat(applied).containsExactly(51 to OverrideValue.FloatValue(3.25f))
+  }
+
+  @Test
+  fun clearOverride_postRegistrationMismatchedKind_doesNotInvokeClearIdOrDisturbOverride() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+    val cleared = mutableListOf<Int>()
+
+    store.registerVariable("metric", 40, NamedVariable.FLOAT_TYPE) { _, _ -> }
+    store.setOverride("metric", OverrideValue.FloatValue(9.5f)) { id, v -> applied.add(id to v) }
+    store.clearOverride("metric", ClearKind.STRING) { id -> cleared.add(id) }
+
+    assertThat(cleared).isEmpty()
+    assertThat(store.hasPendingOverride("metric")).isTrue()
+
+    // Negative control: wrong-typed post-registration setOverride must not route to STRING_TYPE
+    applied.clear()
+    store.registerVariable("title", 41, NamedVariable.STRING_TYPE) { _, _ -> }
+    store.setOverride("title", OverrideValue.FloatValue(1.5f)) { id, v -> applied.add(id to v) }
+    assertThat(applied).isEmpty()
+  }
 }

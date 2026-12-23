@@ -1,7 +1,9 @@
 package codes.ingram.rcli.core.context
 
 import androidx.compose.remote.core.operations.BitmapData
+import java.awt.color.ColorSpace
 import java.awt.image.BufferedImage
+import java.awt.image.IndexColorModel
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import javax.imageio.ImageIO
@@ -182,15 +184,9 @@ public object DefaultBitmapLoader : BitmapLoader {
     val w = image.width
     val h = image.height
     val pixels = IntArray(w * h)
-    if (!image.colorModel.hasAlpha() && image.raster.numBands == 1) {
-      val raster = image.raster
-      for (y in 0 until h) {
-        val rowOffset = y * w
-        for (x in 0 until w) {
-          val alpha = raster.getSample(x, y, 0) and 0xFF
-          pixels[rowOffset + x] = (alpha shl 24) or WHITE_RGB_MASK
-        }
-      }
+    val grayBitDepth = linearGrayBitDepthOrNull(image)
+    if (grayBitDepth != null) {
+      extractLinearGrayAlphaMask(image, pixels, grayBitDepth)
       return pixels
     }
 
@@ -202,6 +198,45 @@ public object DefaultBitmapLoader : BitmapLoader {
       pixels[i] = (alpha shl 24) or WHITE_RGB_MASK
     }
     return pixels
+  }
+
+  private fun linearGrayBitDepthOrNull(image: BufferedImage): Int? =
+    when (image.type) {
+      BufferedImage.TYPE_BYTE_GRAY -> 8
+      BufferedImage.TYPE_USHORT_GRAY -> 16
+      else -> {
+        val colorModel = image.colorModel
+        val isDirectOpaqueGray =
+          colorModel !is IndexColorModel &&
+            !colorModel.hasAlpha() &&
+            colorModel.colorSpace.type == ColorSpace.TYPE_GRAY
+        if (isDirectOpaqueGray && image.raster.numBands == 1) {
+          colorModel.getComponentSize(0).takeIf { it in 1..16 }
+        } else {
+          null
+        }
+      }
+    }
+
+  private fun extractLinearGrayAlphaMask(image: BufferedImage, pixels: IntArray, bitDepth: Int) {
+    val w = image.width
+    val h = image.height
+    val raster = image.raster
+    val maxSubByteSample = if (bitDepth < 8) (1 shl bitDepth) - 1 else 0
+    val shiftBits = if (bitDepth > 8) bitDepth - 8 else 0
+    for (y in 0 until h) {
+      val rowOffset = y * w
+      for (x in 0 until w) {
+        val sample = raster.getSample(x, y, 0)
+        val alpha =
+          when {
+            bitDepth == 8 -> sample and 0xFF
+            bitDepth > 8 -> (sample ushr shiftBits) and 0xFF
+            else -> ((sample * 255) / maxSubByteSample) and 0xFF
+          }
+        pixels[rowOffset + x] = (alpha shl 24) or WHITE_RGB_MASK
+      }
+    }
   }
 
   private fun readBufferedImage(data: ByteArray): BufferedImage? =
