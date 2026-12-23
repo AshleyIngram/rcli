@@ -114,6 +114,8 @@ class TerminalTextLayout(
 }
 
 internal object TextLayoutEngine {
+  private const val FLOAT_EXACT_INT_LIMIT = 1 shl 24
+
   private data class LogicalLine(val graphemes: List<GraphemeCluster>, val paraLevel: Byte)
 
   private data class WrappedLines(val lines: List<LogicalLine>, val isTruncated: Boolean)
@@ -184,14 +186,20 @@ internal object TextLayoutEngine {
     )
   }
 
-  private fun resolveMaxColumns(maxWidthPx: Float, cellPixelWidth: Float): Int {
+  internal fun resolveMaxColumns(maxWidthPx: Float, cellPixelWidth: Float): Int {
     if (maxWidthPx.isNaN() || maxWidthPx <= 0f) return 0
     if (maxWidthPx.isInfinite()) return Int.MAX_VALUE
     val cols =
       floor(maxWidthPx.toDouble() / cellPixelWidth.toDouble())
         .coerceIn(0.0, Int.MAX_VALUE.toDouble())
         .toInt()
-    return if (cols < Int.MAX_VALUE && (cols + 1) * cellPixelWidth <= maxWidthPx) cols + 1 else cols
+    return if (
+      cols < FLOAT_EXACT_INT_LIMIT && saturatingMultiply(cols + 1, cellPixelWidth) <= maxWidthPx
+    ) {
+      cols + 1
+    } else {
+      cols
+    }
   }
 
   private fun resolveLineHeightPx(metrics: TerminalMetrics, multiplier: Float, add: Float): Float {
@@ -203,7 +211,7 @@ internal object TextLayoutEngine {
       .toFloat()
   }
 
-  private fun resolveVisibleLineCount(
+  internal fun resolveVisibleLineCount(
     lineCount: Int,
     maxLines: Int,
     maxHeightPx: Float,
@@ -217,7 +225,11 @@ internal object TextLayoutEngine {
         .coerceIn(0.0, clamped.toDouble())
         .toInt()
     val adjusted =
-      if (fitByHeight < clamped && (fitByHeight + 1) * lineHeightPx <= maxHeightPx) {
+      if (
+        fitByHeight < clamped &&
+          fitByHeight < FLOAT_EXACT_INT_LIMIT &&
+          saturatingMultiply(fitByHeight + 1, lineHeightPx) <= maxHeightPx
+      ) {
         fitByHeight + 1
       } else {
         fitByHeight

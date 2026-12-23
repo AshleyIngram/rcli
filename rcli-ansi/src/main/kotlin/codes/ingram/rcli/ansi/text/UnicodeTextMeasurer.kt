@@ -187,7 +187,7 @@ internal object LineWrapper {
   ): List<GraphemeCluster> {
     if (overflow == CoreText.OVERFLOW_VISIBLE) return graphemes
     if (maxCols <= 0) return emptyList()
-    if (overflow == CoreText.OVERFLOW_CLIP) return takePrefix(graphemes, maxCols)
+    if (!isEllipsisOverflow(overflow)) return takePrefix(graphemes, maxCols)
     if (maxCols == 1) return listOf(ELLIPSIS_CLUSTER)
     val budget = if (maxCols == Int.MAX_VALUE) Int.MAX_VALUE else maxCols - 1
     return when (overflow) {
@@ -313,7 +313,7 @@ internal object LineWrapper {
     }
 
     fun finish(): WrappedParagraph {
-      if (line.isNotEmpty()) {
+      if (line.isNotEmpty() && (lineWidth > 0 || lines.isEmpty())) {
         if (pendingSpace.isNotEmpty() && lineWidth + pendingWidth <= maxCols) {
           line.addAll(pendingSpace)
         }
@@ -331,21 +331,26 @@ internal object LineWrapper {
 
     private fun appendOversizedWord(graphemes: List<GraphemeCluster>) {
       for (grapheme in graphemes) {
-        if (grapheme.displayWidth > maxCols) {
-          handleUnrenderableCluster(grapheme)
-          continue
+        when {
+          grapheme.displayWidth > maxCols -> handleUnrenderableCluster(grapheme)
+          grapheme.displayWidth == 0 && wideEllipsisEmitted && lineWidth == 0 -> Unit
+          else -> {
+            if (lineWidth + grapheme.displayWidth > maxCols) flushCurrentLine()
+            line.add(grapheme)
+            lineWidth += grapheme.displayWidth
+            if (grapheme.displayWidth > 0) wideEllipsisEmitted = false
+          }
         }
-        if (lineWidth + grapheme.displayWidth > maxCols) flushCurrentLine()
-        line.add(grapheme)
-        lineWidth += grapheme.displayWidth
-        if (grapheme.displayWidth > 0) wideEllipsisEmitted = false
       }
     }
 
     private fun handleUnrenderableCluster(grapheme: GraphemeCluster) {
       if (overflow == CoreText.OVERFLOW_VISIBLE) {
-        flushCurrentLine()
-        lines.add(listOf(grapheme))
+        if (lineWidth > 0) flushCurrentLine()
+        line.add(grapheme)
+        lines.add(line)
+        line = mutableListOf()
+        lineWidth = 0
         wideEllipsisEmitted = false
         return
       }
@@ -361,7 +366,7 @@ internal object LineWrapper {
 
     private fun flushCurrentLine() {
       if (line.isEmpty()) return
-      lines.add(line)
+      if (lineWidth > 0) lines.add(line)
       line = mutableListOf()
       lineWidth = 0
     }
