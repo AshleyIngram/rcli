@@ -135,7 +135,12 @@ class ReferenceHeadlessRemoteContext(
 
   override fun loadVariableName(varName: String, varId: Int, varType: Int) {
     if (varId < 0) return
-    namedVariablesByName[varName]?.let { variableNamesById.remove(it.id) }
+    namedVariablesByName[varName]?.let { previous ->
+      if (variableNamesById[previous.id] == varName) variableNamesById.remove(previous.id)
+    }
+    variableNamesById[varId]?.let { previousName ->
+      if (previousName != varName) namedVariablesByName.remove(previousName)
+    }
     namedVariablesByName[varName] = NamedVariableEntry(varName, varId, varType)
     variableNamesById[varId] = varName
     pendingOverrides.remove(varName)?.let { applyOverride(varId, it) }

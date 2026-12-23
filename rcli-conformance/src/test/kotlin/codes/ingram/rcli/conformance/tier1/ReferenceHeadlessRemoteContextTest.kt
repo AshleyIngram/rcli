@@ -684,6 +684,29 @@ class ReferenceHeadlessRemoteContextTest {
     // Re-binding the same name to the same ID preserves its reverse mapping.
     context.loadVariableName("metric", 202, NamedVariable.FLOAT_TYPE)
     assertThat(context.variableNameForId(202)).isEqualTo("metric")
+
+    // Same ID rebound to a new name evicts prior name and preserves bijection on later rebind.
+    context.loadFloat(10, 1.5f)
+    context.loadFloat(20, 2.5f)
+    context.loadVariableName("a", 10, NamedVariable.FLOAT_TYPE)
+    context.loadVariableName("b", 10, NamedVariable.FLOAT_TYPE)
+    assertThat(context.namedVariables).doesNotContainKey("a")
+    assertThat(context.variableNameForId(10)).isEqualTo("b")
+
+    // Negative control: overriding evicted "a" must not mutate ID 10 (queues pending instead).
+    context.setNamedFloatOverride("a", 77.0f)
+    assertThat(context.getFloat(10)).isEqualTo(1.5f)
+
+    // Re-binding "a" to ID 20 must not wipe "b"'s reverse mapping for ID 10.
+    context.loadVariableName("a", 20, NamedVariable.FLOAT_TYPE)
+    assertThat(context.variableNameForId(10)).isEqualTo("b")
+    assertThat(context.variableNameForId(20)).isEqualTo("a")
+    assertThat(context.namedVariables["a"])
+      .isEqualTo(NamedVariableEntry("a", 20, NamedVariable.FLOAT_TYPE))
+    assertThat(context.namedVariables["b"])
+      .isEqualTo(NamedVariableEntry("b", 10, NamedVariable.FLOAT_TYPE))
+    assertThat(context.getFloat(10)).isEqualTo(1.5f)
+    assertThat(context.getFloat(20)).isEqualTo(77.0f)
   }
 
   @Test
@@ -714,103 +737,103 @@ class ReferenceHeadlessRemoteContextTest {
     // Negative control: absent ID returns 0L.
     assertThat(context.getLong(302)).isEqualTo(0L)
   }
+}
 
-  private fun registerBaseNamedVariables(context: ReferenceHeadlessRemoteContext) {
-    context.loadText(100, "Initial")
-    context.loadVariableName("title", 100, NamedVariable.STRING_TYPE)
+private fun registerBaseNamedVariables(context: ReferenceHeadlessRemoteContext) {
+  context.loadText(100, "Initial")
+  context.loadVariableName("title", 100, NamedVariable.STRING_TYPE)
 
-    context.loadFloat(101, 1.5f)
-    context.loadVariableName("ratio", 101, NamedVariable.FLOAT_TYPE)
+  context.loadFloat(101, 1.5f)
+  context.loadVariableName("ratio", 101, NamedVariable.FLOAT_TYPE)
 
-    context.loadInteger(102, 10)
-    context.loadVariableName("count", 102, NamedVariable.INT_TYPE)
+  context.loadInteger(102, 10)
+  context.loadVariableName("count", 102, NamedVariable.INT_TYPE)
 
-    context.loadInteger(103, 0)
-    context.loadVariableName("enabled", 103, NamedVariable.INT_TYPE)
+  context.loadInteger(103, 0)
+  context.loadVariableName("enabled", 103, NamedVariable.INT_TYPE)
 
-    context.loadColor(104, 0xFFFF0000.toInt())
-    context.loadVariableName("accent", 104, NamedVariable.COLOR_TYPE)
+  context.loadColor(104, 0xFFFF0000.toInt())
+  context.loadVariableName("accent", 104, NamedVariable.COLOR_TYPE)
 
-    context.putObject(105, LongConstant(105, 1_000L))
-    context.loadVariableName("timestamp", 105, NamedVariable.LONG_TYPE)
+  context.putObject(105, LongConstant(105, 1_000L))
+  context.loadVariableName("timestamp", 105, NamedVariable.LONG_TYPE)
 
-    context.loadText(106, "baseData")
-    context.loadVariableName("blob", 106, NamedVariable.STRING_TYPE)
+  context.loadText(106, "baseData")
+  context.loadVariableName("blob", 106, NamedVariable.STRING_TYPE)
+}
+
+private class BuiltFixture(val bytes: ByteArray, private val ids: Map<String, Int>) {
+  val scaleId: Int
+    get() = ids.getValue("scale")
+
+  val exprId: Int
+    get() = ids.getValue("expr")
+
+  val labelId: Int
+    get() = ids.getValue("label")
+
+  val accentId: Int
+    get() = ids.getValue("accent")
+
+  val stepId: Int
+    get() = ids.getValue("step")
+
+  val enabledId: Int
+    get() = ids.getValue("enabled")
+
+  val tsId: Int
+    get() = ids.getValue("ts")
+
+  val plainTsId: Int
+    get() = ids.getValue("plainTs")
+
+  val canceledId: Int
+    get() = ids.getValue("canceled")
+}
+
+private fun buildRealRemoteComposeFixture(
+  scale: Float = 2.0f,
+  label: String = "status:ok",
+): BuiltFixture {
+  val ids = LinkedHashMap<String, Int>()
+  val creation =
+    RemoteComposeContext(200, 100, "tier1-headless-test", RcPlatformServices.None) {
+      val scaleNan = addNamedFloat("scale", scale)
+      ids["scale"] = Utils.idFromNan(scaleNan)
+      val exprNan =
+        floatExpression(
+          RemoteContext.FLOAT_TIME_IN_SEC,
+          scaleNan,
+          AnimatedFloatExpression.MUL,
+          1.0f,
+          AnimatedFloatExpression.ADD,
+        )
+      ids["expr"] = Utils.idFromNan(exprNan)
+      ids["label"] = addNamedString("label", label)
+      ids["accent"] = addNamedColor("accent", 0xFF112233.toInt())
+      ids["step"] = addNamedInt("step", 10).toInt()
+      ids["enabled"] = addNamedInt("enabled", 1).toInt()
+      ids["ts"] = addNamedLong("ts", 1_000L)
+      ids["plainTs"] = addNamedLong("plainTs", 2_000L)
+      ids["canceled"] = Utils.idFromNan(addNamedFloat("canceled", 3.5f))
+    }
+  val bytes = creation.buffer().copyOf(creation.bufferSize())
+  return BuiltFixture(bytes = bytes, ids = ids)
+}
+
+private class CountingVariableSupport : VariableSupport {
+  var dirtyCount: Int = 0
+    private set
+
+  override fun updateVariables(context: RemoteContext) {
+    // No-op for dirty-notification tracking.
   }
 
-  private class BuiltFixture(val bytes: ByteArray, private val ids: Map<String, Int>) {
-    val scaleId: Int
-      get() = ids.getValue("scale")
-
-    val exprId: Int
-      get() = ids.getValue("expr")
-
-    val labelId: Int
-      get() = ids.getValue("label")
-
-    val accentId: Int
-      get() = ids.getValue("accent")
-
-    val stepId: Int
-      get() = ids.getValue("step")
-
-    val enabledId: Int
-      get() = ids.getValue("enabled")
-
-    val tsId: Int
-      get() = ids.getValue("ts")
-
-    val plainTsId: Int
-      get() = ids.getValue("plainTs")
-
-    val canceledId: Int
-      get() = ids.getValue("canceled")
+  override fun registerListening(context: RemoteContext) {
+    // Registration performed explicitly by test.
   }
 
-  private fun buildRealRemoteComposeFixture(
-    scale: Float = 2.0f,
-    label: String = "status:ok",
-  ): BuiltFixture {
-    val ids = LinkedHashMap<String, Int>()
-    val creation =
-      RemoteComposeContext(200, 100, "tier1-headless-test", RcPlatformServices.None) {
-        val scaleNan = addNamedFloat("scale", scale)
-        ids["scale"] = Utils.idFromNan(scaleNan)
-        val exprNan =
-          floatExpression(
-            RemoteContext.FLOAT_TIME_IN_SEC,
-            scaleNan,
-            AnimatedFloatExpression.MUL,
-            1.0f,
-            AnimatedFloatExpression.ADD,
-          )
-        ids["expr"] = Utils.idFromNan(exprNan)
-        ids["label"] = addNamedString("label", label)
-        ids["accent"] = addNamedColor("accent", 0xFF112233.toInt())
-        ids["step"] = addNamedInt("step", 10).toInt()
-        ids["enabled"] = addNamedInt("enabled", 1).toInt()
-        ids["ts"] = addNamedLong("ts", 1_000L)
-        ids["plainTs"] = addNamedLong("plainTs", 2_000L)
-        ids["canceled"] = Utils.idFromNan(addNamedFloat("canceled", 3.5f))
-      }
-    val bytes = creation.buffer().copyOf(creation.bufferSize())
-    return BuiltFixture(bytes = bytes, ids = ids)
-  }
-
-  private class CountingVariableSupport : VariableSupport {
-    var dirtyCount: Int = 0
-      private set
-
-    override fun updateVariables(context: RemoteContext) {
-      // No-op for dirty-notification tracking.
-    }
-
-    override fun registerListening(context: RemoteContext) {
-      // Registration performed explicitly by test.
-    }
-
-    override fun markDirty() {
-      dirtyCount++
-    }
+  override fun markDirty() {
+    dirtyCount++
   }
 }
