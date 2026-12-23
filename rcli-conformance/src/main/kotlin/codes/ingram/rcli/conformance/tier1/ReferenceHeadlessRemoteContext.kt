@@ -5,6 +5,7 @@ package codes.ingram.rcli.conformance.tier1
 
 import androidx.compose.remote.core.CoreDocument
 import androidx.compose.remote.core.RemoteClock
+import androidx.compose.remote.core.RemoteComposeState
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.VariableSupport
 import androidx.compose.remote.core.operations.FloatExpression
@@ -124,6 +125,7 @@ class ReferenceHeadlessRemoteContext(
   }
 
   override fun loadPathData(instanceId: Int, winding: Int, floatPath: FloatArray) {
+    if (instanceId < 0) return
     mRemoteComposeState.putPathData(instanceId, floatPath)
     mRemoteComposeState.putPathWinding(instanceId, winding)
   }
@@ -133,6 +135,7 @@ class ReferenceHeadlessRemoteContext(
 
   override fun loadVariableName(varName: String, varId: Int, varType: Int) {
     if (varId < 0) return
+    namedVariablesByName[varName]?.let { variableNamesById.remove(it.id) }
     namedVariablesByName[varName] = NamedVariableEntry(varName, varId, varType)
     variableNamesById[varId] = varName
     pendingOverrides.remove(varName)?.let { applyOverride(varId, it) }
@@ -196,10 +199,15 @@ class ReferenceHeadlessRemoteContext(
       (lastLoadedData[id] ?: lastLoadedTexts[id])?.let { mRemoteComposeState.updateData(id, it) }
     }
 
-  override fun addCollection(id: Int, collection: ArrayAccess) =
+  override fun addCollection(id: Int, collection: ArrayAccess) {
+    if (id < 0) return
     mRemoteComposeState.addCollection(id, collection)
+  }
 
-  override fun putDataMap(id: Int, map: DataMap) = mRemoteComposeState.putDataMap(id, map)
+  override fun putDataMap(id: Int, map: DataMap) {
+    if (id < 0) return
+    mRemoteComposeState.putDataMap(id, map)
+  }
 
   override fun getDataMap(id: Int): DataMap? = mRemoteComposeState.getDataMap(id)
 
@@ -327,8 +335,10 @@ class ReferenceHeadlessRemoteContext(
 
   override fun getColor(id: Int): Int = mRemoteComposeState.getColor(id)
 
-  override fun listensTo(id: Int, variableSupport: VariableSupport) =
+  override fun listensTo(id: Int, variableSupport: VariableSupport) {
+    if (id < 0) return
     mRemoteComposeState.listenToVar(id, variableSupport)
+  }
 
   override fun getListeners(id: Int): ArrayList<VariableSupport>? =
     mRemoteComposeState.getListeners(id)
@@ -371,8 +381,7 @@ class ReferenceHeadlessRemoteContext(
     activeLongOverrides.clear()
     clickAreasLog.clear()
     loadedBitmaps.clear()
-    mRemoteComposeState.reset()
-    mRemoteComposeState.setContext(this)
+    mRemoteComposeState = RemoteComposeState().also { it.setContext(this) }
   }
 
   /**

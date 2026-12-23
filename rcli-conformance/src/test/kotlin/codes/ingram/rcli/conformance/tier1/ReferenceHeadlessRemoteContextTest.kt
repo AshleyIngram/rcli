@@ -438,6 +438,64 @@ class ReferenceHeadlessRemoteContextTest {
   }
 
   @Test
+  fun clearVariables_reusedAcrossDocumentsAndStandalone_doesNotCorruptPriorDocumentState() {
+    val epochMillis = FakeRemoteClock.DEFAULT_EPOCH_MILLIS + 15_000L
+    val clock = FakeRemoteClock(initialEpochMillis = epochMillis)
+    val fixture1 = buildRealRemoteComposeFixture(scale = 2.0f, label = "doc1-label")
+    val fixture2 = buildRealRemoteComposeFixture(scale = 7.0f, label = "doc2-label")
+
+    val doc1 = CoreDocument(clock)
+    doc1.initFromBuffer(RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(fixture1.bytes)))
+    val doc2 = CoreDocument(clock)
+    doc2.initFromBuffer(RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(fixture2.bytes)))
+
+    val sharedCtx = ReferenceHeadlessRemoteContext(clock)
+    sharedCtx.setPaintContext(TestNoOpPaintContext(sharedCtx))
+
+    doc1.initializeContext(sharedCtx)
+    doc1.paint(sharedCtx, Theme.UNSPECIFIED)
+    assertThat(sharedCtx.getFloat(fixture1.scaleId)).isEqualTo(2.0f)
+    assertThat(sharedCtx.getFloat(fixture1.exprId)).isEqualTo(31.0f)
+    assertThat(sharedCtx.getText(fixture1.labelId)).isEqualTo("doc1-label")
+
+    // Reusing sharedCtx for doc2 triggers clearVariables() and must not wipe doc1's state.
+    doc2.initializeContext(sharedCtx)
+    doc2.paint(sharedCtx, Theme.UNSPECIFIED)
+    assertThat(sharedCtx.getFloat(fixture2.scaleId)).isEqualTo(7.0f)
+    assertThat(sharedCtx.getFloat(fixture2.exprId)).isEqualTo(106.0f)
+    assertThat(sharedCtx.getText(fixture2.labelId)).isEqualTo("doc2-label")
+
+    assertThat(doc1.remoteComposeState.getFloat(fixture1.scaleId)).isEqualTo(2.0f)
+    assertThat(doc1.remoteComposeState.getFromId(fixture1.labelId)).isEqualTo("doc1-label")
+    val freshCtx1 = ReferenceHeadlessRemoteContext(clock)
+    freshCtx1.setPaintContext(TestNoOpPaintContext(freshCtx1))
+    doc1.paint(freshCtx1, Theme.UNSPECIFIED)
+    assertThat(freshCtx1.getFloat(fixture1.scaleId)).isEqualTo(2.0f)
+    assertThat(freshCtx1.getFloat(fixture1.exprId)).isEqualTo(31.0f)
+    assertThat(freshCtx1.getText(fixture1.labelId)).isEqualTo("doc1-label")
+
+    // Standalone clearVariables() detaches sharedCtx cleanly without wiping doc2's state.
+    sharedCtx.clearVariables()
+    assertThat(sharedCtx.mRemoteComposeState).isNotSameInstanceAs(doc2.remoteComposeState)
+    assertThat(sharedCtx.snapshotState()).isEmpty()
+    assertThat(sharedCtx.getText(fixture2.labelId)).isNull()
+
+    // Negative control: subsequent writes to cleared sharedCtx do not leak into doc2.
+    sharedCtx.loadFloat(fixture2.scaleId, 99.0f)
+    sharedCtx.loadText(fixture2.labelId, "isolated-write")
+    assertThat(sharedCtx.getFloat(fixture2.scaleId)).isEqualTo(99.0f)
+    assertThat(doc2.remoteComposeState.getFloat(fixture2.scaleId)).isEqualTo(7.0f)
+    assertThat(doc2.remoteComposeState.getFromId(fixture2.labelId)).isEqualTo("doc2-label")
+
+    val freshCtx2 = ReferenceHeadlessRemoteContext(clock)
+    freshCtx2.setPaintContext(TestNoOpPaintContext(freshCtx2))
+    doc2.paint(freshCtx2, Theme.UNSPECIFIED)
+    assertThat(freshCtx2.getFloat(fixture2.scaleId)).isEqualTo(7.0f)
+    assertThat(freshCtx2.getFloat(fixture2.exprId)).isEqualTo(106.0f)
+    assertThat(freshCtx2.getText(fixture2.labelId)).isEqualTo("doc2-label")
+  }
+
+  @Test
   fun setNamedLong_longConstantApplyAndApplyDataOps_retainsOverriddenValue() {
     val fixture = buildRealRemoteComposeFixture()
     val clock = FakeRemoteClock(initialEpochMillis = FakeRemoteClock.DEFAULT_EPOCH_MILLIS)
@@ -562,6 +620,73 @@ class ReferenceHeadlessRemoteContextTest {
   }
 
   @Test
+  fun negativeIds_intMapBackedWrites_ignoredWithoutThrowingOrAliasing() {
+    val context = ReferenceHeadlessRemoteContext()
+    context.loadText(50, "source")
+    val ignoredListener = CountingVariableSupport()
+    val ignoredPath = floatArrayOf(1f, 2f, 3f, 4f)
+    val ignoredMap = DataMap(arrayOf("k"), byteArrayOf(0), intArrayOf(50))
+    val ignoredCollection = DataListFloat(0, floatArrayOf(9f, 8f))
+
+    for (invalidId in intArrayOf(-1, Int.MIN_VALUE)) {
+      context.loadPathData(invalidId, 1, ignoredPath)
+      context.putDataMap(invalidId, ignoredMap)
+      context.listensTo(invalidId, ignoredListener)
+      context.addCollection(invalidId, ignoredCollection)
+    }
+
+    assertThat(context.getPathData(-1)).isNull()
+    assertThat(context.getDataMap(-1)).isNull()
+    assertThat(context.getListeners(-1)).isNull()
+    // addCollection masks with 0xFFFFF; negative IDs must NOT alias to 0 or 0xFFFFF.
+    val collections = checkNotNull(context.collectionsAccess)
+    assertThat(collections.getFloats(0)).isNull()
+    assertThat(collections.getFloats(0xFFFFF)).isNull()
+    context.markVariableDirty(0)
+    assertThat(ignoredListener.dirtyCount).isEqualTo(0)
+
+    // Positive control: valid non-negative IDs store and notify normally.
+    val validListener = CountingVariableSupport()
+    val validPath = floatArrayOf(5f, 6f)
+    val validMap = DataMap(arrayOf("ok"), byteArrayOf(0), intArrayOf(50))
+    val validCollection = DataListFloat(63, floatArrayOf(1.25f, 2.5f))
+
+    context.loadPathData(60, 2, validPath)
+    context.putDataMap(61, validMap)
+    context.listensTo(62, validListener)
+    context.addCollection(63, validCollection)
+    context.markVariableDirty(62)
+
+    assertThat(context.getPathData(60)).isEqualTo(validPath)
+    assertThat(context.mRemoteComposeState.getPathWinding(60)).isEqualTo(2)
+    assertThat(context.getDataMap(61)).isSameInstanceAs(validMap)
+    assertThat(context.getListeners(62)).containsExactly(validListener)
+    assertThat(validListener.dirtyCount).isEqualTo(1)
+    assertThat(collections.getFloats(63)).isEqualTo(floatArrayOf(1.25f, 2.5f))
+  }
+
+  @Test
+  fun loadVariableName_reboundToNewId_removesStaleReverseMapping() {
+    val context = ReferenceHeadlessRemoteContext()
+    context.loadVariableName("metric", 200, NamedVariable.FLOAT_TYPE)
+    context.loadVariableName("other", 201, NamedVariable.FLOAT_TYPE)
+    assertThat(context.variableNameForId(200)).isEqualTo("metric")
+
+    context.loadVariableName("metric", 202, NamedVariable.INT_TYPE)
+
+    assertThat(context.variableNameForId(200)).isNull()
+    assertThat(context.variableNameForId(202)).isEqualTo("metric")
+    assertThat(context.namedVariables["metric"])
+      .isEqualTo(NamedVariableEntry("metric", 202, NamedVariable.INT_TYPE))
+    // Negative control: unrelated variable binding stays intact.
+    assertThat(context.variableNameForId(201)).isEqualTo("other")
+
+    // Re-binding the same name to the same ID preserves its reverse mapping.
+    context.loadVariableName("metric", 202, NamedVariable.FLOAT_TYPE)
+    assertThat(context.variableNameForId(202)).isEqualTo("metric")
+  }
+
+  @Test
   fun updateOps_idleContinuousAndTimeInSecListeners_returnsExpectedDelays() {
     val clock = FakeRemoteClock(initialEpochMillis = FakeRemoteClock.DEFAULT_EPOCH_MILLIS + 250L)
     val context = ReferenceHeadlessRemoteContext(clock)
@@ -642,11 +767,14 @@ class ReferenceHeadlessRemoteContextTest {
       get() = ids.getValue("canceled")
   }
 
-  private fun buildRealRemoteComposeFixture(): BuiltFixture {
+  private fun buildRealRemoteComposeFixture(
+    scale: Float = 2.0f,
+    label: String = "status:ok",
+  ): BuiltFixture {
     val ids = LinkedHashMap<String, Int>()
     val creation =
       RemoteComposeContext(200, 100, "tier1-headless-test", RcPlatformServices.None) {
-        val scaleNan = addNamedFloat("scale", 2.0f)
+        val scaleNan = addNamedFloat("scale", scale)
         ids["scale"] = Utils.idFromNan(scaleNan)
         val exprNan =
           floatExpression(
@@ -657,7 +785,7 @@ class ReferenceHeadlessRemoteContextTest {
             AnimatedFloatExpression.ADD,
           )
         ids["expr"] = Utils.idFromNan(exprNan)
-        ids["label"] = addNamedString("label", "status:ok")
+        ids["label"] = addNamedString("label", label)
         ids["accent"] = addNamedColor("accent", 0xFF112233.toInt())
         ids["step"] = addNamedInt("step", 10).toInt()
         ids["enabled"] = addNamedInt("enabled", 1).toInt()
