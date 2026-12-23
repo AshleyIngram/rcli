@@ -66,13 +66,17 @@ public class TerminalRemoteContext(
     mRemoteComposeState.getFromId(id) as? DecodedBitmap
 
   /** Returns a defensive copy of the raw font bytes registered for [id], or `null` if absent. */
-  public fun getFontData(id: Int): ByteArray? = fonts[id]?.copyOf()
+  public fun getFontData(id: Int): ByteArray? {
+    ensureStateContext()
+    return fonts[id]?.copyOf()
+  }
 
   /**
    * Returns a deterministic snapshot of all tracked state IDs sorted in ascending ID order,
    * reflecting live values (including active overrides and clears) from [mRemoteComposeState].
    */
   public fun snapshotState(): Map<Int, Any?> {
+    ensureStateContext()
     val snapshot = LinkedHashMap<Int, Any?>(trackedKinds.size)
     for (id in trackedKinds.keys.sorted()) {
       val kind = trackedKinds[id] ?: continue
@@ -83,6 +87,7 @@ public class TerminalRemoteContext(
 
   protected override fun onLoadPathData(instanceId: Int, winding: Int, floatPath: FloatArray?) {
     if (floatPath == null || isInvalidMapKey(instanceId)) return
+    ensureStateContext()
     mRemoteComposeState.putPathData(instanceId, floatPath)
     mRemoteComposeState.putPathWinding(instanceId, winding)
     trackedKinds[instanceId] = StateKind.PATH
@@ -117,7 +122,12 @@ public class TerminalRemoteContext(
 
   protected override fun onClearNamedStringOverride(stringName: String?) {
     if (stringName == null) return
-    namedVariables.clearOverride(stringName, ClearKind.STRING, ::clearDataOverrideInternal)
+    namedVariables.clearOverride(
+      stringName,
+      ClearKind.STRING,
+      ::applyNamedOverride,
+      ::clearDataOverrideInternal,
+    )
   }
 
   protected override fun onSetNamedBooleanOverride(booleanName: String?, value: Boolean) {
@@ -127,7 +137,12 @@ public class TerminalRemoteContext(
 
   protected override fun onClearNamedBooleanOverride(booleanName: String?) {
     if (booleanName == null) return
-    namedVariables.clearOverride(booleanName, ClearKind.BOOLEAN, ::clearIntegerOverrideInternal)
+    namedVariables.clearOverride(
+      booleanName,
+      ClearKind.BOOLEAN,
+      ::applyNamedOverride,
+      ::clearIntegerOverrideInternal,
+    )
   }
 
   protected override fun onSetNamedIntegerOverride(integerName: String?, value: Int) {
@@ -137,7 +152,12 @@ public class TerminalRemoteContext(
 
   protected override fun onClearNamedIntegerOverride(integerName: String?) {
     if (integerName == null) return
-    namedVariables.clearOverride(integerName, ClearKind.INTEGER, ::clearIntegerOverrideInternal)
+    namedVariables.clearOverride(
+      integerName,
+      ClearKind.INTEGER,
+      ::applyNamedOverride,
+      ::clearIntegerOverrideInternal,
+    )
   }
 
   protected override fun onSetNamedFloatOverride(floatName: String?, value: Float) {
@@ -147,7 +167,12 @@ public class TerminalRemoteContext(
 
   protected override fun onClearNamedFloatOverride(floatName: String?) {
     if (floatName == null) return
-    namedVariables.clearOverride(floatName, ClearKind.FLOAT, ::clearFloatOverrideInternal)
+    namedVariables.clearOverride(
+      floatName,
+      ClearKind.FLOAT,
+      ::applyNamedOverride,
+      ::clearFloatOverrideInternal,
+    )
   }
 
   protected override fun onSetNamedLong(name: String?, value: Long) {
@@ -162,17 +187,24 @@ public class TerminalRemoteContext(
 
   protected override fun onClearNamedDataOverride(dataName: String?) {
     if (dataName == null) return
-    namedVariables.clearOverride(dataName, ClearKind.DATA, ::clearDataOverrideInternal)
+    namedVariables.clearOverride(
+      dataName,
+      ClearKind.DATA,
+      ::applyNamedOverride,
+      ::clearDataOverrideInternal,
+    )
   }
 
   protected override fun onAddCollection(id: Int, collection: ArrayAccess?) {
     if (collection == null || isInvalidMapKey(id)) return
+    ensureStateContext()
     mRemoteComposeState.addCollection(id, collection)
     trackedKinds[id] = StateKind.COLLECTION
   }
 
   protected override fun onPutDataMap(id: Int, map: DataMap?) {
     if (map == null || isInvalidMapKey(id)) return
+    ensureStateContext()
     mRemoteComposeState.putDataMap(id, map)
     trackedKinds[id] = StateKind.DATA_MAP
   }
@@ -190,6 +222,7 @@ public class TerminalRemoteContext(
 
   protected override fun onPutObject(id: Int, value: Any?) {
     if (isInvalidMapKey(id)) return
+    ensureStateContext()
     if (value is LongConstant) {
       val overridden = overriddenLongs[id]
       val stored = if (overridden != null) LongConstant(id, overridden) else value
@@ -217,9 +250,10 @@ public class TerminalRemoteContext(
     height: Int,
     bitmap: ByteArray?,
   ) {
-    if (bitmap == null || isInvalidMapKey(imageId) || imageId in lockedDataOverrides) return
-    val decoded = bitmapLoader.decode(encoding, type, width, height, bitmap) ?: return
+    if (bitmap == null || isInvalidMapKey(imageId)) return
     ensureStateContext()
+    if (imageId in lockedDataOverrides) return
+    val decoded = bitmapLoader.decode(encoding, type, width, height, bitmap) ?: return
     if (!mRemoteComposeState.containsId(imageId) || !isWithinOverrideBounds(imageId)) {
       mRemoteComposeState.cacheData(imageId, decoded)
     } else {
@@ -232,6 +266,7 @@ public class TerminalRemoteContext(
 
   protected override fun onLoadFont(id: Int, data: ByteArray?) {
     if (data == null || isInvalidMapKey(id)) return
+    ensureStateContext()
     val copy = data.copyOf()
     fonts[id] = copy
     val existing = mRemoteComposeState.getObject(id)
@@ -242,21 +277,25 @@ public class TerminalRemoteContext(
   }
 
   protected override fun onLoadText(id: Int, text: String?) {
-    if (text == null || isInvalidMapKey(id) || id in lockedDataOverrides) return
+    if (text == null || isInvalidMapKey(id)) return
     ensureStateContext()
+    if (id in lockedDataOverrides) return
     if (!mRemoteComposeState.containsId(id) || !isWithinOverrideBounds(id)) {
       mRemoteComposeState.cacheData(id, text)
     } else {
       mRemoteComposeState.updateData(id, text)
     }
-    trackedKinds[id] = StateKind.TEXT
+    if (mRemoteComposeState.getFromId(id) === text) {
+      trackedKinds[id] = StateKind.TEXT
+    }
   }
 
   override fun getText(id: Int): String? = mRemoteComposeState.getFromId(id) as? String
 
   override fun loadFloat(id: Int, value: Float) {
-    if (id in lockedFloatOverrides || !isWithinOverrideBounds(id)) return
+    if (!isWithinOverrideBounds(id)) return
     ensureStateContext()
+    if (id in lockedFloatOverrides) return
     mRemoteComposeState.updateFloat(id, value)
     trackedKinds[id] = StateKind.FLOAT
   }
@@ -273,8 +312,9 @@ public class TerminalRemoteContext(
   }
 
   override fun loadInteger(id: Int, value: Int) {
-    if (id in lockedIntOverrides || !isWithinOverrideBounds(id)) return
+    if (!isWithinOverrideBounds(id)) return
     ensureStateContext()
+    if (id in lockedIntOverrides) return
     mRemoteComposeState.updateInteger(id, value)
     trackedKinds[id] = StateKind.INTEGER
   }
@@ -297,12 +337,14 @@ public class TerminalRemoteContext(
 
   protected override fun onLoadAnimatedFloat(id: Int, animatedFloat: FloatExpression?) {
     if (animatedFloat == null || isInvalidMapKey(id)) return
+    ensureStateContext()
     mRemoteComposeState.cacheData(id, animatedFloat)
     trackedKinds[id] = StateKind.DATA
   }
 
   protected override fun onLoadShader(id: Int, value: ShaderData?) {
     if (value == null || isInvalidMapKey(id)) return
+    ensureStateContext()
     mRemoteComposeState.cacheData(id, value)
     trackedKinds[id] = StateKind.SHADER
   }
@@ -418,6 +460,7 @@ public class TerminalRemoteContext(
 
   private fun overrideLongInternal(id: Int, value: Long) {
     if (isInvalidMapKey(id)) return
+    ensureStateContext()
     overriddenLongs[id] = value
     updateStateObject(id, LongConstant(id, value))
     markVariableDirty(id)
@@ -482,6 +525,9 @@ public class TerminalRemoteContext(
       lockedFloatOverrides.clear()
       lockedIntOverrides.clear()
       lockedDataOverrides.clear()
+      overriddenLongs.clear()
+      fonts.clear()
+      trackedKinds.clear()
       mRemoteComposeState.setContext(this)
     }
   }

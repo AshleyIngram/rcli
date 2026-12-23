@@ -84,7 +84,12 @@ internal class NamedVariableStore {
     }
   }
 
-  fun clearOverride(name: String, kind: ClearKind, clearId: (Int) -> Unit) {
+  fun clearOverride(
+    name: String,
+    kind: ClearKind,
+    applyOverride: (Int, OverrideValue) -> Unit,
+    clearId: (Int) -> Unit,
+  ) {
     val slots = pendingOverrides[name]
     if (slots != null) {
       slots.entries.removeAll { matchesClearKind(it.value, kind) }
@@ -92,8 +97,13 @@ internal class NamedVariableStore {
         pendingOverrides.remove(name)
       }
     }
-    for (id in targetIdsForClear(name, kind)) {
-      clearId(id)
+    for (entry in targetEntriesForClear(name, kind)) {
+      val surviving = pendingOverrides[name]?.values?.lastOrNull { matchesType(entry.type, it) }
+      if (surviving != null) {
+        applyOverride(entry.id, surviving)
+      } else {
+        clearId(entry.id)
+      }
     }
   }
 
@@ -115,9 +125,9 @@ internal class NamedVariableStore {
     return entries.filter { matchesType(it.type, override) }.map { it.id }
   }
 
-  private fun targetIdsForClear(name: String, kind: ClearKind): List<Int> {
+  private fun targetEntriesForClear(name: String, kind: ClearKind): List<NamedVariableEntry> {
     val entries = entriesByName[name] ?: return emptyList()
-    return entries.filter { matchesClearVarType(it.type, kind) }.map { it.id }
+    return entries.filter { matchesClearVarType(it.type, kind) }
   }
 
   private fun slotFor(override: OverrideValue): OverrideSlot =

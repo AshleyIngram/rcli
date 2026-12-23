@@ -92,7 +92,9 @@ class NamedVariableStoreTest {
     store.setOverride("pendingOnly", OverrideValue.StringValue("stale")) { id, v ->
       applied.add(id to v)
     }
-    store.clearOverride("pendingOnly", ClearKind.STRING) { id -> cleared.add(id) }
+    store.clearOverride("pendingOnly", ClearKind.STRING, { id, v -> applied.add(id to v) }) { id ->
+      cleared.add(id)
+    }
     store.registerVariable("pendingOnly", 30, NamedVariable.STRING_TYPE) { id, v ->
       applied.add(id to v)
     }
@@ -104,7 +106,9 @@ class NamedVariableStoreTest {
     // Registered override cleared AFTER registration invokes clearId
     store.registerVariable("active", 31, NamedVariable.INT_TYPE) { _, _ -> }
     store.setOverride("active", OverrideValue.IntValue(42)) { id, v -> applied.add(id to v) }
-    store.clearOverride("active", ClearKind.INTEGER) { id -> cleared.add(id) }
+    store.clearOverride("active", ClearKind.INTEGER, { id, v -> applied.add(id to v) }) { id ->
+      cleared.add(id)
+    }
 
     assertThat(cleared).containsExactly(31)
     assertThat(store.hasPendingOverride("active")).isFalse()
@@ -116,7 +120,7 @@ class NamedVariableStoreTest {
     val applied = mutableListOf<Pair<Int, OverrideValue>>()
 
     store.setOverride("metric", OverrideValue.FloatValue(9.5f)) { _, _ -> }
-    store.clearOverride("metric", ClearKind.STRING) { _ -> }
+    store.clearOverride("metric", ClearKind.STRING, { id, v -> applied.add(id to v) }) { _ -> }
 
     assertThat(store.hasPendingOverride("metric")).isTrue()
 
@@ -183,7 +187,9 @@ class NamedVariableStoreTest {
 
     store.registerVariable("metric", 40, NamedVariable.FLOAT_TYPE) { _, _ -> }
     store.setOverride("metric", OverrideValue.FloatValue(9.5f)) { id, v -> applied.add(id to v) }
-    store.clearOverride("metric", ClearKind.STRING) { id -> cleared.add(id) }
+    store.clearOverride("metric", ClearKind.STRING, { id, v -> applied.add(id to v) }) { id ->
+      cleared.add(id)
+    }
 
     assertThat(cleared).isEmpty()
     assertThat(store.hasPendingOverride("metric")).isTrue()
@@ -287,12 +293,47 @@ class NamedVariableStoreTest {
       )
       .inOrder()
 
-    store.clearOverride("item", ClearKind.DATA) { id -> cleared.add(id) }
+    store.clearOverride("item", ClearKind.DATA, { id, v -> applied.add(id to v) }) { id ->
+      cleared.add(id)
+    }
     assertThat(cleared).containsExactly(64, 65).inOrder()
     // Pending FLOAT override survives ClearKind.DATA
     assertThat(store.hasPendingOverride("item")).isTrue()
     applied.clear()
     store.registerVariable("item", 66, NamedVariable.FLOAT_TYPE) { id, v -> applied.add(id to v) }
     assertThat(applied).containsExactly(66 to OverrideValue.FloatValue(9.5f))
+  }
+
+  @Test
+  fun clearOverride_survivingMatchingSlot_reappliesSurvivingInsteadOfClearing() {
+    // Cover S1 (data -> clearStr), S2 (str -> data -> clearStr), S3 (data -> str -> clearStr)
+    val sequences =
+      listOf(
+        listOf(OverrideValue.DataValue("data2")),
+        listOf(OverrideValue.StringValue("str1"), OverrideValue.DataValue("data2")),
+        listOf(OverrideValue.DataValue("data2"), OverrideValue.StringValue("str1")),
+      )
+    for (overrides in sequences) {
+      val store = NamedVariableStore()
+      val applied = mutableListOf<Pair<Int, OverrideValue>>()
+      val cleared = mutableListOf<Int>()
+
+      store.registerVariable("s", 70, NamedVariable.STRING_TYPE) { _, _ -> }
+      for (override in overrides) {
+        store.setOverride("s", override) { _, _ -> }
+      }
+      store.clearOverride("s", ClearKind.STRING, { id, v -> applied.add(id to v) }) { id ->
+        cleared.add(id)
+      }
+
+      assertThat(cleared).isEmpty()
+      assertThat(applied).containsExactly(70 to OverrideValue.DataValue("data2"))
+
+      // Reload after clearRegistrations() must agree with live state
+      store.clearRegistrations()
+      applied.clear()
+      store.registerVariable("s", 71, NamedVariable.STRING_TYPE) { id, v -> applied.add(id to v) }
+      assertThat(applied).containsExactly(71 to OverrideValue.DataValue("data2"))
+    }
   }
 }
