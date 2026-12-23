@@ -234,7 +234,11 @@ object CuratedCorpusLoader {
   private fun normalizeResourceRoot(resourceRoot: String): String {
     val trimmed = resourceRoot.trim('/')
     require(trimmed.isNotBlank()) { "resourceRoot must not be blank" }
-    require(!trimmed.contains('\\') && trimmed.split('/').none { it.isEmpty() || it == ".." }) {
+    val segments = trimmed.split('/')
+    require(
+      !trimmed.contains('\\') &&
+        segments.none { it.isBlank() || it != it.trim() || it == "." || it == ".." },
+    ) {
       "resourceRoot must be a clean relative resource path, was '$resourceRoot'"
     }
     return trimmed

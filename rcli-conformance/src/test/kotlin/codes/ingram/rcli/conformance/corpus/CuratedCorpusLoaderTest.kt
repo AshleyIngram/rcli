@@ -41,7 +41,7 @@ class CuratedCorpusLoaderTest {
 
     // Entries list returned by manifest must be unmodifiable.
     assertFailsWith<UnsupportedOperationException> {
-      @Suppress("UNCHECKED_CAST") (manifest.entries as MutableList<CuratedFixtureEntry>).clear()
+      (manifest.entries as MutableList<*>).clear()
     }
 
     // Apache-2.0 attribution NOTICE.txt must be bundled alongside MANIFEST.json.
@@ -64,7 +64,7 @@ class CuratedCorpusLoaderTest {
 
     assertThat(fixtures).hasSize(EXPECTED_CORPUS_SIZE)
     assertFailsWith<UnsupportedOperationException> {
-      @Suppress("UNCHECKED_CAST") (fixtures as MutableList<CuratedFixture>).clear()
+      (fixtures as MutableList<*>).clear()
     }
 
     for (fixture in fixtures) {
@@ -226,9 +226,24 @@ class CuratedCorpusLoaderTest {
     val normalized = CuratedCorpusLoader.loadManifest(resourceRoot = "/corpus/curated/")
     assertThat(normalized.entries).hasSize(EXPECTED_CORPUS_SIZE)
 
-    // Negative controls: blank, path-traversal, empty-segment, and backslash roots are rejected.
+    // Negative controls: blank, path-traversal, dot-segment, whitespace-padded, empty-segment,
+    // and backslash roots are rejected.
     val invalidRoots =
-      listOf("", "   ", "/", "../corpus", "corpus/../curated", "corpus//curated", "corpus\\curated")
+      listOf(
+        "",
+        "   ",
+        "/",
+        "   /   ",
+        " /corpus/curated ",
+        "corpus/ /curated",
+        ".",
+        "./corpus/curated",
+        "corpus/./curated",
+        "../corpus",
+        "corpus/../curated",
+        "corpus//curated",
+        "corpus\\curated",
+      )
     for (root in invalidRoots) {
       assertFailsWith<IllegalArgumentException> {
         CuratedCorpusLoader.loadManifest(resourceRoot = root)
