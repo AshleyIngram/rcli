@@ -1062,6 +1062,10 @@ class TerminalTextLayoutEdgeCaseTest {
     assertThat(TextLayoutEngine.resolveMaxColumns((boundary - 1).toFloat(), 1f))
       .isEqualTo(boundary - 1)
   }
+}
+
+class TerminalTextLayoutZeroWidthTest {
+  private val metrics = TerminalMetrics(columns = 80, rows = 24)
 
   @Test
   fun layoutText_zeroWidthAdjacentToWideCharAtOneColumn_avoidsPhantomLine() {
@@ -1133,5 +1137,174 @@ class TerminalTextLayoutEdgeCaseTest {
           TextLayoutOptions(maxWidthPx = 8f, maxLines = 5, overflow = CoreText.OVERFLOW_ELLIPSIS),
       )
     assertThat(trailingEmptyPara.lines.map { it.text }).containsExactly("a", "\u2026", "").inOrder()
+  }
+
+  @Test
+  fun layoutText_spaceSeparatedZeroWidthAroundWideCharsAtOneCol_coalescesWithoutLeakingSpace() {
+    val samples =
+      listOf(
+        "漢 \u200E",
+        "漢 \u200F",
+        "漢 \u200B",
+        "漢 \u200E 漢",
+        "漢  \u200E  漢",
+        "漢  \u200F  漢",
+        "漢  \u200B  漢",
+        "漢\u3000\u200E\u3000漢",
+      )
+    val ellipsisModes =
+      listOf(
+        CoreText.OVERFLOW_ELLIPSIS,
+        CoreText.OVERFLOW_START_ELLIPSIS,
+        CoreText.OVERFLOW_MIDDLE_ELLIPSIS,
+      )
+    for (sample in samples) {
+      for (overflow in ellipsisModes) {
+        for (maxLines in listOf(2, 5)) {
+          val layout =
+            UnicodeTextMeasurer.layoutText(
+              text = sample,
+              metrics = metrics,
+              options =
+                TextLayoutOptions(maxWidthPx = 8f, maxLines = maxLines, overflow = overflow),
+            )
+          assertThat(layout.lines.map { it.text }).containsExactly("\u2026")
+          assertThat(layout.height).isEqualTo(16f)
+          assertThat(layout.isTruncated).isTrue()
+        }
+      }
+    }
+
+    for (sample in listOf("漢 \u200E", "漢 ", "漢 \u200E 漢")) {
+      val clipped =
+        UnicodeTextMeasurer.layoutText(
+          text = sample,
+          metrics = metrics,
+          options =
+            TextLayoutOptions(maxWidthPx = 8f, maxLines = 5, overflow = CoreText.OVERFLOW_CLIP),
+        )
+      assertThat(clipped.lines.map { it.text }).containsExactly("")
+      assertThat(clipped.isTruncated).isTrue()
+    }
+
+    // Negative control: positive-width content between dropped wide chars emits separate ellipses.
+    val separatedByVisible =
+      UnicodeTextMeasurer.layoutText(
+        text = "漢 a 漢",
+        metrics = metrics,
+        options =
+          TextLayoutOptions(maxWidthPx = 8f, maxLines = 5, overflow = CoreText.OVERFLOW_ELLIPSIS),
+      )
+    assertThat(separatedByVisible.lines.map { it.text })
+      .containsExactly("\u2026", "a", "\u2026")
+      .inOrder()
+    assertThat(separatedByVisible.isTruncated).isTrue()
+  }
+
+  @Test
+  fun layoutText_visibleOverflowWithZeroWidthAfterWideCharAtOneCol_preservesAllClusters() {
+    val singleLineSamples =
+      listOf("漢\u200E", "漢\u200F", "漢\u200B", "\u200E漢\u200E", "漢\u200B\u0301")
+    for (sample in singleLineSamples) {
+      for (maxLines in listOf(2, 5)) {
+        val layout =
+          UnicodeTextMeasurer.layoutText(
+            text = sample,
+            metrics = metrics,
+            options =
+              TextLayoutOptions(
+                maxWidthPx = 8f,
+                maxLines = maxLines,
+                overflow = CoreText.OVERFLOW_VISIBLE,
+              ),
+          )
+        assertThat(layout.lines.map { it.text }).containsExactly(sample)
+        assertThat(layout.lines.single().cellWidth).isEqualTo(2)
+        assertThat(layout.isTruncated).isFalse()
+      }
+    }
+
+    val leadingNarrow =
+      UnicodeTextMeasurer.layoutText(
+        text = "a漢\u200E",
+        metrics = metrics,
+        options =
+          TextLayoutOptions(maxWidthPx = 8f, maxLines = 5, overflow = CoreText.OVERFLOW_VISIBLE),
+      )
+    assertThat(leadingNarrow.lines.map { it.text }).containsExactly("a", "漢\u200E").inOrder()
+    assertThat(leadingNarrow.isTruncated).isFalse()
+
+    val spaceSeparated =
+      UnicodeTextMeasurer.layoutText(
+        text = "漢 \u200E",
+        metrics = metrics,
+        options =
+          TextLayoutOptions(maxWidthPx = 8f, maxLines = 5, overflow = CoreText.OVERFLOW_VISIBLE),
+      )
+    assertThat(spaceSeparated.lines.map { it.text }).containsExactly("漢", "\u200E").inOrder()
+    assertThat(spaceSeparated.isTruncated).isFalse()
+
+    // Negative control: OVERFLOW_ELLIPSIS still replaces unrenderable wide char with ellipsis.
+    val ellipsized =
+      UnicodeTextMeasurer.layoutText(
+        text = "漢\u200E",
+        metrics = metrics,
+        options =
+          TextLayoutOptions(maxWidthPx = 8f, maxLines = 5, overflow = CoreText.OVERFLOW_ELLIPSIS),
+      )
+    assertThat(ellipsized.lines.map { it.text }).containsExactly("\u2026")
+    assertThat(ellipsized.isTruncated).isTrue()
+  }
+
+  @Test
+  fun layoutText_standaloneZeroWidthTokensDuringNormalWrap_preservesAcrossAllOverflowModes() {
+    val allModes =
+      listOf(
+        CoreText.OVERFLOW_VISIBLE,
+        CoreText.OVERFLOW_CLIP,
+        CoreText.OVERFLOW_ELLIPSIS,
+        CoreText.OVERFLOW_START_ELLIPSIS,
+        CoreText.OVERFLOW_MIDDLE_ELLIPSIS,
+      )
+    val twoColCases =
+      listOf(
+        "\u0301 ab" to listOf("\u0301", "ab"),
+        "\u200E ab" to listOf("\u200E", "ab"),
+        "ab \u200E" to listOf("ab", "\u200E"),
+        "ab \u200B\u0301 cd" to listOf("ab", "\u200B\u0301", "cd"),
+        "\u0301 漢" to listOf("\u0301", "漢"),
+        "漢 \u200E" to listOf("漢", "\u200E"),
+      )
+    for (overflow in allModes) {
+      for ((input, expectedLines) in twoColCases) {
+        val layout =
+          UnicodeTextMeasurer.layoutText(
+            text = input,
+            metrics = metrics,
+            options = TextLayoutOptions(maxWidthPx = 16f, maxLines = 5, overflow = overflow),
+          )
+        assertThat(layout.lines.map { it.text }).containsExactlyElementsIn(expectedLines).inOrder()
+        assertThat(layout.isTruncated).isFalse()
+      }
+
+      val threeColWrap =
+        UnicodeTextMeasurer.layoutText(
+          text = "abc \u200E",
+          metrics = metrics,
+          options = TextLayoutOptions(maxWidthPx = 24f, maxLines = 5, overflow = overflow),
+        )
+      assertThat(threeColWrap.lines.map { it.text }).containsExactly("abc", "\u200E").inOrder()
+      assertThat(threeColWrap.isTruncated).isFalse()
+
+      // Negative control: when the token + space + word fit on one line, no wrap occurs.
+      val fitsSingleLine =
+        UnicodeTextMeasurer.layoutText(
+          text = "\u0301 ab",
+          metrics = metrics,
+          options = TextLayoutOptions(maxWidthPx = 24f, maxLines = 5, overflow = overflow),
+        )
+      assertThat(fitsSingleLine.lines.map { it.text }).containsExactly("\u0301 ab")
+      assertThat(fitsSingleLine.isTruncated).isFalse()
+    }
   }
 }

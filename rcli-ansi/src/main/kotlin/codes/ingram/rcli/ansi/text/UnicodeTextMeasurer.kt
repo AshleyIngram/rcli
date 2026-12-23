@@ -282,6 +282,7 @@ internal object LineWrapper {
     private var pendingSpace = mutableListOf<GraphemeCluster>()
     private var pendingWidth = 0
     private var truncated = false
+    private var afterDroppedWide = false
     private var wideEllipsisEmitted = false
 
     fun addSpace(clusters: List<GraphemeCluster>) {
@@ -291,34 +292,50 @@ internal object LineWrapper {
 
     fun addWord(clusters: List<GraphemeCluster>) {
       val wordWidth = clusters.sumOf { it.displayWidth }
-      if (lineWidth + pendingWidth + wordWidth <= maxCols) {
+      if (wordWidth == 0 && afterDroppedWide && lineWidth == 0) {
+        pendingSpace.clear()
+        pendingWidth = 0
+        return
+      }
+      val canPrependSpace = line.isNotEmpty() || (lines.isEmpty() && !afterDroppedWide)
+      if (canPrependSpace && lineWidth + pendingWidth + wordWidth <= maxCols) {
         line.addAll(pendingSpace)
         line.addAll(clusters)
         lineWidth += pendingWidth + wordWidth
-        pendingSpace = mutableListOf()
+        pendingSpace.clear()
         pendingWidth = 0
-        wideEllipsisEmitted = false
+        if (lineWidth > 0) {
+          afterDroppedWide = false
+          wideEllipsisEmitted = false
+        }
         return
       }
-      flushCurrentLine()
-      pendingSpace = mutableListOf()
+      if (lineWidth > 0 || !startsWithUnrenderable(clusters)) {
+        flushCurrentLine()
+      } else {
+        line.clear()
+      }
+      pendingSpace.clear()
       pendingWidth = 0
       if (wordWidth <= maxCols) {
         line.addAll(clusters)
         lineWidth = wordWidth
-        wideEllipsisEmitted = false
+        if (wordWidth > 0) {
+          afterDroppedWide = false
+          wideEllipsisEmitted = false
+        }
       } else {
         appendOversizedWord(clusters)
       }
     }
 
     fun finish(): WrappedParagraph {
-      if (line.isNotEmpty() && (lineWidth > 0 || lines.isEmpty())) {
+      if (line.isNotEmpty()) {
         if (pendingSpace.isNotEmpty() && lineWidth + pendingWidth <= maxCols) {
           line.addAll(pendingSpace)
         }
         lines.add(line)
-      } else if (pendingSpace.isNotEmpty() && lines.isEmpty()) {
+      } else if (pendingSpace.isNotEmpty() && lines.isEmpty() && !afterDroppedWide) {
         if (overflow != CoreText.OVERFLOW_VISIBLE && pendingWidth > maxCols) {
           truncated = true
           lines.add(applyOverflow(pendingSpace, maxCols, overflow))
@@ -333,12 +350,15 @@ internal object LineWrapper {
       for (grapheme in graphemes) {
         when {
           grapheme.displayWidth > maxCols -> handleUnrenderableCluster(grapheme)
-          grapheme.displayWidth == 0 && wideEllipsisEmitted && lineWidth == 0 -> Unit
+          grapheme.displayWidth == 0 -> {
+            if (!afterDroppedWide || lineWidth > 0) line.add(grapheme)
+          }
           else -> {
             if (lineWidth + grapheme.displayWidth > maxCols) flushCurrentLine()
             line.add(grapheme)
             lineWidth += grapheme.displayWidth
-            if (grapheme.displayWidth > 0) wideEllipsisEmitted = false
+            afterDroppedWide = false
+            wideEllipsisEmitted = false
           }
         }
       }
@@ -348,25 +368,27 @@ internal object LineWrapper {
       if (overflow == CoreText.OVERFLOW_VISIBLE) {
         if (lineWidth > 0) flushCurrentLine()
         line.add(grapheme)
-        lines.add(line)
-        line = mutableListOf()
-        lineWidth = 0
+        lineWidth += grapheme.displayWidth
+        afterDroppedWide = false
         wideEllipsisEmitted = false
         return
       }
       truncated = true
-      if (isEllipsis && maxCols >= 1) {
-        flushCurrentLine()
-        if (!wideEllipsisEmitted) {
-          lines.add(listOf(ELLIPSIS_CLUSTER))
-          wideEllipsisEmitted = true
-        }
+      if (lineWidth > 0) flushCurrentLine() else line.clear()
+      afterDroppedWide = true
+      if (isEllipsis && maxCols >= 1 && !wideEllipsisEmitted) {
+        lines.add(listOf(ELLIPSIS_CLUSTER))
+        wideEllipsisEmitted = true
       }
     }
 
+    private fun startsWithUnrenderable(clusters: List<GraphemeCluster>): Boolean =
+      overflow != CoreText.OVERFLOW_VISIBLE &&
+        (clusters.firstOrNull { it.displayWidth > 0 }?.displayWidth ?: 0) > maxCols
+
     private fun flushCurrentLine() {
       if (line.isEmpty()) return
-      if (lineWidth > 0) lines.add(line)
+      lines.add(line)
       line = mutableListOf()
       lineWidth = 0
     }
