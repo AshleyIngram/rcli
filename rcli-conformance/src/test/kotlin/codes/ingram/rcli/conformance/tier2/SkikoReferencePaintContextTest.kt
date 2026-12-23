@@ -279,6 +279,195 @@ class SkikoReferencePaintContextTest {
     assertThat(paintContext.currentClipRect).isNull()
     assertThat(paintContext.currentMatrix).isEqualTo(Matrix2D.IDENTITY)
   }
+
+  @Test
+  fun textMeasurement_unpairedSurrogatesAndSplitEmoji_sanitizesWithoutNativeCrash() {
+    val context = ReferenceHeadlessRemoteContext(FakeRemoteClock())
+    val paintContext = SkikoReferencePaintContext(context)
+    val cases = listOf("\uD83D", "\uDC00", "\uDC00\uD83D", "a\uD83Db", "\uD83D\uDE00\uD83C\uDF89")
+
+    cases.forEachIndexed { index, sample ->
+      val id = 200 + index
+      context.loadText(id, sample)
+      val bounds = FloatArray(4)
+      paintContext.getTextBounds(id, 0, -1, 0, bounds)
+      assertThat(bounds.all(Float::isFinite)).isTrue()
+      assertThat(bounds[2]).isGreaterThan(0f)
+
+      val layout = layoutText(paintContext, id, maxWidth = 40f)
+      assertThat(layout.width.isFinite()).isTrue()
+      assertThat(layout.height.isFinite()).isTrue()
+      assertThat(layout.visibleLineCount).isAtLeast(1)
+    }
+
+    // Splitting a surrogate pair in half via start/end must sanitize rather than crash Skiko.
+    val emojiId = 250
+    context.loadText(emojiId, "\uD83D\uDE00")
+    val splitHighBounds = FloatArray(4)
+    val splitLowBounds = FloatArray(4)
+    paintContext.getTextBounds(emojiId, 0, 1, 0, splitHighBounds)
+    paintContext.getTextBounds(emojiId, 1, 2, 0, splitLowBounds)
+    assertThat(splitHighBounds.all(Float::isFinite)).isTrue()
+    assertThat(splitLowBounds.all(Float::isFinite)).isTrue()
+    assertThat(splitHighBounds[2]).isGreaterThan(0f)
+    assertThat(splitLowBounds[2]).isGreaterThan(0f)
+
+    // End-to-end CoreDocument with textSubtext splitting an emoji surrogate pair.
+    val subtextDocBytes =
+      SyntheticFixtureSupport.buildDocument(200, 100, "splitEmojiSubtext") {
+        val fullId = textCreateId("\uD83D\uDE00\uD83C\uDF89\uD83D\uDE80")
+        val splitId = textSubtext(fullId, 0f, 3f)
+        val styleId = addTextStyle(color = 0xFF111111.toInt(), fontSize = 16f)
+        root {
+          box(RecordingModifier().componentId(ROOT_ID).size(200, 100)) {
+            textComponent(RecordingModifier().componentId(TEXT_COMPONENT_ID), splitId, styleId) {}
+          }
+        }
+      }
+    val measuredDoc = measureAndPaint(subtextDocBytes) { SkikoReferencePaintContext(it) }
+    val component = requireNotNull(measuredDoc.getComponent(TEXT_COMPONENT_ID))
+    assertThat(component.width).isGreaterThan(0f)
+    assertThat(component.height).isGreaterThan(0f)
+  }
+
+  @Test
+  fun clipAndTransform_rotateNegativeScaleSkewAndOverflow_handlesAllTransformsSafely() {
+    val context = ReferenceHeadlessRemoteContext(FakeRemoteClock())
+    val paintContext = SkikoReferencePaintContext(context)
+
+    // 90-degree clockwise rotation maps (0..10, 0..20) to (-20..0, 0..10).
+    paintContext.save()
+    paintContext.matrixRotate(90f, 0f, 0f)
+    paintContext.clipRect(0f, 0f, 10f, 20f)
+    val rotated = requireNotNull(paintContext.currentClipRect)
+    assertThat(rotated.left).isWithin(0.01f).of(-20f)
+    assertThat(rotated.top).isWithin(0.01f).of(0f)
+    assertThat(rotated.right).isWithin(0.01f).of(0f)
+    assertThat(rotated.bottom).isWithin(0.01f).of(10f)
+    paintContext.restore()
+
+    // Negative X reflection produces a non-empty normalized AABB; inverted local rect stays empty.
+    paintContext.save()
+    paintContext.matrixScale(-1f, 1f, 0f, 0f)
+    paintContext.clipRect(0f, 0f, 10f, 20f)
+    assertThat(paintContext.currentClipRect).isEqualTo(ClipRect(-10f, 0f, 0f, 20f))
+    assertThat(paintContext.currentClipRect?.isEmpty).isFalse()
+    paintContext.clipRect(10f, 0f, 0f, 20f)
+    assertThat(paintContext.currentClipRect?.isEmpty).isTrue()
+    paintContext.restore()
+
+    // Skew maps (0..10, 0..10) with kx=1f to x in 0..20, y in 0..10.
+    paintContext.save()
+    paintContext.matrixSkew(1f, 0f)
+    paintContext.clipRect(0f, 0f, 10f, 10f)
+    assertThat(paintContext.currentClipRect).isEqualTo(ClipRect(0f, 0f, 20f, 10f))
+    paintContext.restore()
+
+    // Overflowing finite transform compositions must not throw or corrupt matrix state.
+    paintContext.save()
+    paintContext.matrixTranslate(Float.MAX_VALUE, 0f)
+    val afterFirstTranslate = paintContext.currentMatrix
+    paintContext.matrixTranslate(Float.MAX_VALUE, 0f)
+    assertThat(paintContext.currentMatrix).isEqualTo(afterFirstTranslate)
+    paintContext.restore()
+
+    paintContext.save()
+    paintContext.matrixScale(1e20f, 1e20f, 1e20f, 1e20f)
+    assertThat(paintContext.currentMatrix).isEqualTo(Matrix2D.IDENTITY)
+    paintContext.matrixSkew(1e20f, 1e20f)
+    val afterFirstSkew = paintContext.currentMatrix
+    paintContext.matrixSkew(1e20f, 1e20f)
+    assertThat(paintContext.currentMatrix).isEqualTo(afterFirstSkew)
+    paintContext.restore()
+
+    // Extreme finite ClipRect dimensions saturate to Float.MAX_VALUE rather than Infinity.
+    val extreme = ClipRect(-Float.MAX_VALUE, -Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
+    assertThat(extreme.width).isEqualTo(Float.MAX_VALUE)
+    assertThat(extreme.height).isEqualTo(Float.MAX_VALUE)
+  }
+
+  @Test
+  fun layoutComplexText_invalidLimitsExtremeSpacingAndEmptyLines_clampsAndSaturates() {
+    val context = ReferenceHeadlessRemoteContext(FakeRemoteClock())
+    val paintContext = SkikoReferencePaintContext(context)
+    context.loadText(TEXT_ID_WRAP, "alpha beta")
+    context.loadText(TEXT_ID_MULTI, "a\n\nb")
+    context.loadText(TEXT_ID_CRLF, "x\r\ny")
+    context.loadText(TEXT_ID_TRAILING, "alpha   beta   ")
+
+    // maxLines <= 0 returns empty layout.
+    for (badMaxLines in listOf(0, -1)) {
+      val layout = layoutText(paintContext, TEXT_ID_WRAP, maxWidth = 200f, maxLines = badMaxLines)
+      assertThat(layout.visibleLineCount).isEqualTo(0)
+      assertThat(layout.width).isEqualTo(0f)
+      assertThat(layout.height).isEqualTo(0f)
+      assertThat(layout.lines).isEmpty()
+    }
+
+    // maxWidth <= 0, NaN, or -Infinity returns empty layout; +Infinity remains unconstrained.
+    for (badWidth in listOf(0f, -10f, Float.NaN, Float.NEGATIVE_INFINITY)) {
+      val layout = layoutText(paintContext, TEXT_ID_WRAP, maxWidth = badWidth)
+      assertThat(layout.visibleLineCount).isEqualTo(0)
+      assertThat(layout.lines).isEmpty()
+    }
+    assertThat(layoutText(paintContext, TEXT_ID_WRAP, maxWidth = Float.POSITIVE_INFINITY).lines)
+      .containsExactly("alpha beta")
+
+    // Non-positive or NaN lineHeightMultiplier falls back cleanly to 1x line height.
+    val normal = layoutText(paintContext, TEXT_ID_WRAP, maxWidth = Float.POSITIVE_INFINITY)
+    for (badMult in listOf(0f, -2f, Float.NaN)) {
+      val layout =
+        layoutText(
+          paintContext,
+          TEXT_ID_WRAP,
+          maxWidth = Float.POSITIVE_INFINITY,
+          lineHeightMultiplier = badMult,
+        )
+      assertThat(layout.height).isWithin(0.01f).of(normal.height)
+    }
+
+    // Empty lines, CRLF, and trailing spaces are preserved/trimmed deterministically.
+    assertThat(layoutText(paintContext, TEXT_ID_MULTI, maxWidth = 200f).lines)
+      .containsExactly("a", "", "b")
+      .inOrder()
+    assertThat(layoutText(paintContext, TEXT_ID_CRLF, maxWidth = 200f).lines)
+      .containsExactly("x", "y")
+      .inOrder()
+    val wrappedTrailing = layoutText(paintContext, TEXT_ID_TRAILING, maxWidth = normal.width * 0.6f)
+    assertThat(wrappedTrailing.lines.all { !it.endsWith(" ") }).isTrue()
+
+    // Zero fontSize returns empty layout and zero text bounds.
+    paintContext.savePaint()
+    paintContext.applyPaint(PaintBundle().apply { setTextSize(0f) })
+    val zeroFontLayout = layoutText(paintContext, TEXT_ID_WRAP, maxWidth = 200f)
+    assertThat(zeroFontLayout.visibleLineCount).isEqualTo(0)
+    val zeroFontBounds = FloatArray(4) { 1f }
+    paintContext.getTextBounds(TEXT_ID_WRAP, 0, -1, 0, zeroFontBounds)
+    assertThat(zeroFontBounds).isEqualTo(floatArrayOf(0f, 0f, 0f, 0f))
+
+    // Extreme letterSpacing and extreme fontSize saturate to finite Float values without throwing.
+    paintContext.restorePaint()
+    val extremeSpacing =
+      layoutText(
+        paintContext,
+        TEXT_ID_WRAP,
+        maxWidth = Float.POSITIVE_INFINITY,
+        letterSpacing = Float.MAX_VALUE,
+      )
+    assertThat(extremeSpacing.width.isFinite()).isTrue()
+    assertThat(extremeSpacing.width).isEqualTo(Float.MAX_VALUE)
+
+    paintContext.savePaint()
+    paintContext.applyPaint(PaintBundle().apply { setTextSize(Float.MAX_VALUE) })
+    val extremeFontBounds = FloatArray(4)
+    paintContext.getTextBounds(TEXT_ID_WRAP, 0, -1, 0, extremeFontBounds)
+    assertThat(extremeFontBounds.all(Float::isFinite)).isTrue()
+    val extremeFontLayout =
+      layoutText(paintContext, TEXT_ID_WRAP, maxWidth = Float.POSITIVE_INFINITY)
+    assertThat(extremeFontLayout.width.isFinite()).isTrue()
+    assertThat(extremeFontLayout.height.isFinite()).isTrue()
+    paintContext.restorePaint()
+  }
 }
 
 private const val ROOT_ID = 100
@@ -289,6 +478,8 @@ private const val TEXT_ID_EMPTY = 44
 private const val TEXT_ID_MULTI = 45
 private const val TEXT_ID_WRAP = 46
 private const val TEXT_ID_LONG_WORD = 47
+private const val TEXT_ID_CRLF = 48
+private const val TEXT_ID_TRAILING = 49
 
 private fun layoutText(
   paintContext: SkikoReferencePaintContext,

@@ -223,6 +223,73 @@ class LayoutTreeDumperTest {
     assertThat(extraDiffs.single().path).isEqualTo("/2")
     assertThat(extraDiffs.single().kind).isEqualTo(LayoutDiffKind.EXTRA_NODE)
   }
+
+  @Test
+  fun diff_extremeBoundsZeroToleranceAndNestedGrandchild_handlesPrecisionAndPaths() {
+    // Float.MAX_VALUE vs -Float.MAX_VALUE must compute Double delta without overflowing to
+    // Infinity.
+    val maxNode = leafNode(id = 1, x = Float.MAX_VALUE, y = 0f, w = 10f, h = 10f)
+    val minNode = leafNode(id = 1, x = -Float.MAX_VALUE, y = 0f, w = 10f, h = 10f)
+    val extremeDiffs = LayoutTreeDumper.diff(maxNode, minNode, tolerancePx = 1.0f)
+    assertThat(extremeDiffs).hasSize(1)
+    assertThat(extremeDiffs.single().kind).isEqualTo(LayoutDiffKind.BOUNDS_EXCEEDED_TOLERANCE)
+    assertThat(extremeDiffs.single().detail).doesNotContain("Infinity")
+
+    // tolerancePx = 0f accepts -0.0f vs 0.0f and rejects any non-zero delta.
+    val negZero = leafNode(id = 1, x = -0.0f, y = 0f, w = 10f, h = 10f)
+    val posZero = leafNode(id = 1, x = 0.0f, y = 0f, w = 10f, h = 10f)
+    val nudged = leafNode(id = 1, x = 0.001f, y = 0f, w = 10f, h = 10f)
+    assertThat(LayoutTreeDumper.diff(negZero, posZero, tolerancePx = 0f)).isEmpty()
+    assertThat(LayoutTreeDumper.diff(posZero, nudged, tolerancePx = 0f).single().kind)
+      .isEqualTo(LayoutDiffKind.BOUNDS_EXCEEDED_TOLERANCE)
+
+    // Non-finite floats format explicitly as NaN / Infinity / -Infinity.
+    val nonFinite =
+      leafNode(
+        id = 7,
+        x = Float.NaN,
+        y = Float.POSITIVE_INFINITY,
+        w = Float.NEGATIVE_INFINITY,
+        h = 10f,
+      )
+    assertThat(LayoutTreeDumper.format(nonFinite))
+      .isEqualTo("LAYOUT id=7 type=BoxLayout x=NaN y=Infinity w=-Infinity h=10.0 vis=VISIBLE")
+
+    // Grandchild divergence reports full hierarchical index path "/0/1".
+    val expectedNested =
+      leafNode(id = 1, x = 0f, y = 0f, w = 200f, h = 100f)
+        .copy(
+          children =
+            listOf(
+              leafNode(id = 2, x = 0f, y = 0f, w = 200f, h = 100f)
+                .copy(
+                  depth = 1,
+                  children =
+                    listOf(
+                      leafNode(id = 3, x = 0f, y = 0f, w = 50f, h = 50f).copy(depth = 2),
+                      leafNode(id = 4, x = 50f, y = 0f, w = 50f, h = 50f).copy(depth = 2),
+                    ),
+                ),
+            ),
+        )
+    val actualNested =
+      expectedNested.copy(
+        children =
+          listOf(
+            expectedNested.children[0].copy(
+              children =
+                listOf(
+                  expectedNested.children[0].children[0],
+                  expectedNested.children[0].children[1].copy(width = 80f),
+                ),
+            ),
+          ),
+      )
+    val grandchildDiffs = LayoutTreeDumper.diff(expectedNested, actualNested, tolerancePx = 1.0f)
+    assertThat(grandchildDiffs).hasSize(1)
+    assertThat(grandchildDiffs.single().path).isEqualTo("/0/1")
+    assertThat(grandchildDiffs.single().kind).isEqualTo(LayoutDiffKind.BOUNDS_EXCEEDED_TOLERANCE)
+  }
 }
 
 private fun leafNode(id: Int, x: Float, y: Float, w: Float, h: Float): LayoutNode =

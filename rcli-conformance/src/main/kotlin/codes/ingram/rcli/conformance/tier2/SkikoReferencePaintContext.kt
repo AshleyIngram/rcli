@@ -7,6 +7,9 @@ import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.MatrixStack
 import codes.ingram.rcli.core.paint.PaintStateStack
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import org.jetbrains.skia.Data
 import org.jetbrains.skia.Font
 import org.jetbrains.skia.FontMgr
@@ -20,13 +23,19 @@ data class ClipRect(val left: Float, val top: Float, val right: Float, val botto
     }
   }
 
-  /** Width of this clip rectangle (`0f` when empty). */
+  /** Width of this clip rectangle (`0f` when empty; saturated to [Float.MAX_VALUE]). */
   val width: Float
-    get() = normalizeZero((right - left).coerceAtLeast(0f))
+    get() =
+      normalizeZero(
+        (right.toDouble() - left.toDouble()).coerceIn(0.0, Float.MAX_VALUE.toDouble()).toFloat(),
+      )
 
-  /** Height of this clip rectangle (`0f` when empty). */
+  /** Height of this clip rectangle (`0f` when empty; saturated to [Float.MAX_VALUE]). */
   val height: Float
-    get() = normalizeZero((bottom - top).coerceAtLeast(0f))
+    get() =
+      normalizeZero(
+        (bottom.toDouble() - top.toDouble()).coerceIn(0.0, Float.MAX_VALUE.toDouble()).toFloat(),
+      )
 
   /** Whether this clip rectangle covers zero area. */
   val isEmpty: Boolean
@@ -72,11 +81,11 @@ data class SkikoComputedTextLayout(
  * Deterministic headless [PaintContext] oracle for Tier 2 layout conformance testing.
  *
  * Measures text with bundled `DejaVuSansMono.ttf` via Skiko (solving the `0x0` headless text trap),
- * tracks paint/transform state via [PaintStateStack] and [MatrixStack], couples clips with
- * [matrixSave]/[matrixRestore], and clamps `visibleLineCount <= maxLines` so `CoreText` ellipsis
- * loops always terminate.
+ * sanitizes unpaired UTF-16 surrogates before native Skia calls, tracks paint/transform state via
+ * [PaintStateStack] and [MatrixStack], couples clips with [matrixSave]/[matrixRestore], and clamps
+ * `visibleLineCount <= maxLines` so `CoreText` ellipsis loops always terminate.
  */
-@Suppress("TooManyFunctions", "LongParameterList") // Direct subclass of 41-method PaintContext
+@Suppress("TooManyFunctions") // Direct subclass of upstream 41-abstract-method PaintContext
 class SkikoReferencePaintContext(context: RemoteContext) : PaintContext(context) {
   private val paintStack = PaintStateStack()
   private val matrixStack = MatrixStack()
@@ -139,21 +148,54 @@ class SkikoReferencePaintContext(context: RemoteContext) : PaintContext(context)
   override fun scale(scaleX: Float, scaleY: Float) = matrixScale(scaleX, scaleY, 0f, 0f)
 
   override fun matrixTranslate(translateX: Float, translateY: Float) {
-    if (allFinite(translateX, translateY)) matrixStack.translate(translateX, translateY)
+    if (
+      allFinite(translateX, translateY) &&
+        canCompose(
+          matrixStack.current,
+          1.0,
+          0.0,
+          translateX.toDouble(),
+          0.0,
+          1.0,
+          translateY.toDouble(),
+        )
+    ) {
+      matrixStack.translate(translateX, translateY)
+    }
   }
 
   override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) {
-    if (allFinite(scaleX, scaleY, centerX, centerY)) {
+    if (!allFinite(scaleX, scaleY, centerX, centerY)) return
+    val sx = scaleX.toDouble()
+    val sy = scaleY.toDouble()
+    val tx = centerX.toDouble() * (1.0 - sx)
+    val ty = centerY.toDouble() * (1.0 - sy)
+    if (canCompose(matrixStack.current, sx, 0.0, tx, 0.0, sy, ty)) {
       matrixStack.scale(scaleX, scaleY, centerX, centerY)
     }
   }
 
   override fun matrixRotate(rotate: Float, pivotX: Float, pivotY: Float) {
-    if (allFinite(rotate, pivotX, pivotY)) matrixStack.rotate(rotate, pivotX, pivotY)
+    if (!allFinite(rotate, pivotX, pivotY)) return
+    val rad = rotate.toDouble() * (PI / 180.0)
+    val cosVal = cos(rad)
+    val sinVal = sin(rad)
+    val px = pivotX.toDouble()
+    val py = pivotY.toDouble()
+    val tx = px - px * cosVal + py * sinVal
+    val ty = py - px * sinVal - py * cosVal
+    if (canCompose(matrixStack.current, cosVal, -sinVal, tx, sinVal, cosVal, ty)) {
+      matrixStack.rotate(rotate, pivotX, pivotY)
+    }
   }
 
   override fun matrixSkew(skewX: Float, skewY: Float) {
-    if (allFinite(skewX, skewY)) matrixStack.skew(skewX, skewY)
+    if (
+      allFinite(skewX, skewY) &&
+        canCompose(matrixStack.current, 1.0, skewX.toDouble(), 0.0, skewY.toDouble(), 1.0, 0.0)
+    ) {
+      matrixStack.skew(skewX, skewY)
+    }
   }
 
   override fun clipRect(left: Float, top: Float, right: Float, bottom: Float) {
@@ -187,16 +229,20 @@ class SkikoReferencePaintContext(context: RemoteContext) : PaintContext(context)
     val slice = safeSlice(text, start, end)
     Font(bundledMonospaceTypeface, fontSize).use { font ->
       val metrics = font.metrics
+      val ascent = clampFiniteFloat(metrics.ascent)
+      val descent = clampFiniteFloat(metrics.descent)
       when {
         slice.isNotEmpty() ->
-          writeBounds(bounds, 0f, metrics.ascent, measureAdvance(font, slice, 0f), metrics.descent)
-        (flags and TEXT_MEASURE_FONT_HEIGHT) != 0 ->
-          writeBounds(bounds, 0f, metrics.ascent, 0f, metrics.descent)
+          writeBounds(bounds, 0f, ascent, measureAdvance(font, slice, 0f), descent)
+        (flags and TEXT_MEASURE_FONT_HEIGHT) != 0 -> writeBounds(bounds, 0f, ascent, 0f, descent)
         else -> writeBounds(bounds, 0f, 0f, 0f, 0f)
       }
     }
   }
 
+  @Suppress(
+    "LongParameterList",
+  ) // Direct override of upstream 17-arg PaintContext.layoutComplexText
   override fun layoutComplexText(
     textId: Int,
     start: Int,
@@ -227,6 +273,7 @@ class SkikoReferencePaintContext(context: RemoteContext) : PaintContext(context)
     )
   }
 
+  @Suppress("LongParameterList") // Direct override of upstream 10-arg PaintContext.drawBitmap
   override fun drawBitmap(
     id: Int,
     sl: Int,
@@ -260,6 +307,7 @@ class SkikoReferencePaintContext(context: RemoteContext) : PaintContext(context)
 
   override fun drawTextOnPath(textId: Int, pathId: Int, hOffset: Float, vOffset: Float) = Unit
 
+  @Suppress("LongParameterList") // Direct override of upstream 8-arg PaintContext.drawTextRun
   override fun drawTextRun(
     id: Int,
     s: Int,
@@ -321,6 +369,41 @@ internal fun normalizeZero(value: Float): Float = if (value == 0f) 0f else value
 
 private fun allFinite(vararg values: Float): Boolean = values.all(Float::isFinite)
 
+private fun clampFiniteFloat(value: Float): Float =
+  when {
+    value.isNaN() -> 0f
+    value == Float.POSITIVE_INFINITY -> Float.MAX_VALUE
+    value == Float.NEGATIVE_INFINITY -> -Float.MAX_VALUE
+    else -> normalizeZero(value)
+  }
+
+private fun canCompose(
+  a: Matrix2D,
+  b00: Double,
+  b01: Double,
+  b02: Double,
+  b10: Double,
+  b11: Double,
+  b12: Double,
+): Boolean {
+  val entries =
+    doubleArrayOf(
+      b00,
+      b01,
+      b02,
+      b10,
+      b11,
+      b12,
+      a.m00 * b00 + a.m01 * b10,
+      a.m00 * b01 + a.m01 * b11,
+      a.m00 * b02 + a.m01 * b12 + a.m02,
+      a.m10 * b00 + a.m11 * b10,
+      a.m10 * b01 + a.m11 * b11,
+      a.m10 * b02 + a.m11 * b12 + a.m12,
+    )
+  return entries.all { it.toFloat().isFinite() }
+}
+
 private fun writeBounds(bounds: FloatArray, left: Float, top: Float, right: Float, bottom: Float) {
   bounds[0] = normalizeZero(left)
   bounds[1] = normalizeZero(top)
@@ -330,7 +413,48 @@ private fun writeBounds(bounds: FloatArray, left: Float, top: Float, right: Floa
 
 private fun safeSlice(text: String, start: Int, end: Int): String {
   val safeEnd = if (end < 0 || end > text.length) text.length else end
-  return text.substring(start.coerceIn(0, safeEnd), safeEnd)
+  return sanitizeUtf16(text.substring(start.coerceIn(0, safeEnd), safeEnd))
+}
+
+private fun sanitizeUtf16(text: String): String {
+  val firstInvalid = findFirstUnpairedSurrogate(text)
+  if (firstInvalid < 0) return text
+  val sb = StringBuilder(text.length)
+  sb.append(text, 0, firstInvalid)
+  var i = firstInvalid
+  while (i < text.length) {
+    val ch = text[i]
+    if (
+      Character.isHighSurrogate(ch) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1])
+    ) {
+      sb.append(ch).append(text[i + 1])
+      i += 2
+    } else if (Character.isSurrogate(ch)) {
+      sb.append('\uFFFD')
+      i++
+    } else {
+      sb.append(ch)
+      i++
+    }
+  }
+  return sb.toString()
+}
+
+private fun findFirstUnpairedSurrogate(text: String): Int {
+  var i = 0
+  while (i < text.length) {
+    val ch = text[i]
+    if (Character.isHighSurrogate(ch)) {
+      if (i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+        i += 2
+        continue
+      }
+      return i
+    }
+    if (Character.isLowSurrogate(ch)) return i
+    i++
+  }
+  return -1
 }
 
 private fun computeComplexTextLayout(
@@ -339,7 +463,9 @@ private fun computeComplexTextLayout(
   fontSize: Float,
   spec: TextLayoutSpec,
 ): SkikoComputedTextLayout {
-  if (slice.isEmpty() || !fontSize.isFinite() || fontSize <= 0f) {
+  val isEmptyInput = slice.isEmpty() || !fontSize.isFinite() || fontSize <= 0f || spec.maxLines <= 0
+  val isZeroWidth = spec.maxWidth.isNaN() || spec.maxWidth <= 0f
+  if (isEmptyInput || isZeroWidth) {
     return SkikoComputedTextLayout(0f, 0f, 0, emptyList())
   }
   val spacing = if (spec.letterSpacing.isFinite()) spec.letterSpacing else 0f
@@ -350,21 +476,18 @@ private fun computeComplexTextLayout(
     } else {
       1f
     }
-  val wrapWidth =
-    if (spec.maxWidth.isFinite() && spec.maxWidth > 0f) spec.maxWidth else Float.POSITIVE_INFINITY
-  val lineLimit = if (spec.maxLines >= 1) spec.maxLines else Int.MAX_VALUE
 
   return Font(typeface, fontSize).use { font ->
     val m = font.metrics
-    val lineHeight = ((m.descent - m.ascent).coerceAtLeast(1f) * mult + heightAdd).coerceAtLeast(1f)
+    val lineHeight = computeLineHeight(m.ascent, m.descent, mult, heightAdd)
     val measure: (String) -> Float = { segment -> measureAdvance(font, segment, spacing) }
-    val allLines = wrapText(slice, wrapWidth, measure)
+    val allLines = wrapText(slice, spec.maxWidth, measure)
     val clamped =
-      if (allLines.size > lineLimit) allLines.subList(0, lineLimit).toList() else allLines
+      if (allLines.size > spec.maxLines) allLines.subList(0, spec.maxLines).toList() else allLines
     val layoutWidth = clamped.maxOfOrNull(measure) ?: 0f
     val layoutHeight =
       (clamped.size.toDouble() * lineHeight.toDouble())
-        .coerceAtMost(Float.MAX_VALUE.toDouble())
+        .coerceIn(0.0, Float.MAX_VALUE.toDouble())
         .toFloat()
     SkikoComputedTextLayout(
       normalizeZero(layoutWidth),
@@ -375,12 +498,28 @@ private fun computeComplexTextLayout(
   }
 }
 
+private fun computeLineHeight(ascent: Float, descent: Float, mult: Float, heightAdd: Float): Float {
+  val safeAscent = clampFiniteFloat(ascent).toDouble()
+  val safeDescent = clampFiniteFloat(descent).toDouble()
+  val base = (safeDescent - safeAscent).coerceAtLeast(1.0)
+  val scaled = base * mult.toDouble() + heightAdd.toDouble()
+  return normalizeZero(scaled.coerceIn(1.0, Float.MAX_VALUE.toDouble()).toFloat())
+}
+
 private fun measureAdvance(font: Font, text: String, letterSpacing: Float): Float {
-  if (text.isEmpty()) return 0f
-  val base = font.measureTextWidth(text)
-  if (letterSpacing == 0f) return base.coerceAtLeast(0f)
-  val gaps = (text.codePointCount(0, text.length) - 1).coerceAtLeast(0)
-  return (base + letterSpacing * gaps).coerceAtLeast(0f)
+  val safeText = sanitizeUtf16(text)
+  if (safeText.isEmpty()) return 0f
+  val rawBase = font.measureTextWidth(safeText)
+  val base =
+    when {
+      rawBase.isNaN() || rawBase <= 0f -> 0.0
+      rawBase.isInfinite() -> Float.MAX_VALUE.toDouble()
+      else -> rawBase.toDouble()
+    }
+  val spacing = if (letterSpacing.isFinite()) letterSpacing.toDouble() else 0.0
+  val gaps =
+    if (spacing == 0.0) 0 else (safeText.codePointCount(0, safeText.length) - 1).coerceAtLeast(0)
+  return normalizeZero((base + spacing * gaps).coerceIn(0.0, Float.MAX_VALUE.toDouble()).toFloat())
 }
 
 private fun mapClipRect(
@@ -443,46 +582,63 @@ private fun wrapParagraph(
   measure: (String) -> Float,
   out: MutableList<String>,
 ) {
-  var start = 0
-  while (start < paragraph.length) {
-    val fitEnd = findMaxFittingEnd(paragraph, start, maxWidth, measure)
-    if (fitEnd >= paragraph.length) {
-      out.add(paragraph.substring(start))
+  val offsets = buildCodePointOffsets(paragraph)
+  var startIdx = 0
+  val lastIdx = offsets.lastIndex
+  while (startIdx < lastIdx) {
+    val startChar = offsets[startIdx]
+    val fitIdx = findMaxFittingOffsetIndex(paragraph, offsets, startIdx, maxWidth, measure)
+    if (fitIdx >= lastIdx) {
+      out.add(paragraph.substring(startChar))
       break
     }
-    val wordBreak = findWordBreak(paragraph, start, fitEnd)
-    val lineEnd = if (wordBreak > start) wordBreak else fitEnd
-    out.add(paragraph.substring(start, lineEnd).trimEnd(' '))
-    start = skipSpaces(paragraph, lineEnd)
+    val fitChar = offsets[fitIdx]
+    val wordBreak = findWordBreak(paragraph, startChar, fitChar)
+    val lineEndChar = if (wordBreak > startChar) wordBreak else fitChar
+    out.add(paragraph.substring(startChar, lineEndChar).trimEnd(' '))
+    val nextChar = skipSpaces(paragraph, lineEndChar)
+    startIdx = advanceOffsetIndex(offsets, startIdx + 1, nextChar)
   }
 }
 
-private fun findMaxFittingEnd(
+private fun buildCodePointOffsets(text: String): IntArray {
+  val list = ArrayList<Int>(text.length + 1)
+  list.add(0)
+  var cursor = 0
+  while (cursor < text.length) {
+    cursor += Character.charCount(text.codePointAt(cursor))
+    list.add(cursor)
+  }
+  return list.toIntArray()
+}
+
+private fun findMaxFittingOffsetIndex(
   text: String,
-  start: Int,
+  offsets: IntArray,
+  startIdx: Int,
   maxWidth: Float,
   measure: (String) -> Float,
 ): Int {
-  val boundaries = ArrayList<Int>()
-  var cursor = start
-  while (cursor < text.length) {
-    cursor += Character.charCount(text.codePointAt(cursor))
-    boundaries.add(cursor)
-  }
-  if (boundaries.isEmpty()) return start
-  var low = 0
-  var high = boundaries.size - 1
-  var best = boundaries[0] // Always advance at least 1 code point to guarantee termination.
+  val startChar = offsets[startIdx]
+  var low = startIdx + 1
+  var high = offsets.lastIndex
+  var best = startIdx + 1 // Always advance at least 1 code point to guarantee termination.
   while (low <= high) {
     val mid = (low + high) ushr 1
-    if (measure(text.substring(start, boundaries[mid])) <= maxWidth) {
-      best = boundaries[mid]
+    if (measure(text.substring(startChar, offsets[mid])) <= maxWidth) {
+      best = mid
       low = mid + 1
     } else {
       high = mid - 1
     }
   }
   return best
+}
+
+private fun advanceOffsetIndex(offsets: IntArray, fromIdx: Int, targetChar: Int): Int {
+  var idx = fromIdx
+  while (idx < offsets.lastIndex && offsets[idx] < targetChar) idx++
+  return idx
 }
 
 private fun findWordBreak(text: String, start: Int, fitEnd: Int): Int {
