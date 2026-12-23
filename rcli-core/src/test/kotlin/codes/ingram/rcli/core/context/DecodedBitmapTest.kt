@@ -1,0 +1,316 @@
+package codes.ingram.rcli.core.context
+
+import androidx.compose.remote.core.operations.BitmapData
+import com.google.common.truth.Truth.assertThat
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import javax.imageio.ImageIO
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Test
+
+class DecodedBitmapTest {
+
+  @Test
+  fun constructor_invalidDimensionsOrPixelCount_throwsIllegalArgument() {
+    assertThrows(IllegalArgumentException::class.java) { DecodedBitmap(0, 1, IntArray(0)) }
+    assertThrows(IllegalArgumentException::class.java) { DecodedBitmap(1, 0, IntArray(0)) }
+    assertThrows(IllegalArgumentException::class.java) { DecodedBitmap(-2, 2, IntArray(4)) }
+    assertThrows(IllegalArgumentException::class.java) {
+      DecodedBitmap(Int.MAX_VALUE, 2, IntArray(1))
+    }
+    assertThrows(IllegalArgumentException::class.java) { DecodedBitmap(2, 2, IntArray(3)) }
+  }
+
+  @Test
+  fun copyArgbPixels_mutatingInputOrReturnedArray_preservesInternalPixels() {
+    val input = intArrayOf(0xFF112233.toInt(), 0xFF445566.toInt())
+    val bitmap = DecodedBitmap(2, 1, input)
+
+    input[0] = 0x00000000
+    assertThat(bitmap.getPixel(0, 0)).isEqualTo(0xFF112233.toInt())
+
+    val copy = bitmap.copyArgbPixels()
+    copy[1] = 0x00000000
+    assertThat(bitmap.getPixel(1, 0)).isEqualTo(0xFF445566.toInt())
+    assertThat(bitmap.copyArgbPixels())
+      .isEqualTo(intArrayOf(0xFF112233.toInt(), 0xFF445566.toInt()))
+  }
+
+  @Test
+  fun getPixel_validAndOutOfBoundsCoordinates_returnsPixelOrThrows() {
+    val bitmap = DecodedBitmap(2, 2, intArrayOf(1, 2, 3, 4))
+
+    assertThat(bitmap.getPixel(0, 0)).isEqualTo(1)
+    assertThat(bitmap.getPixel(1, 0)).isEqualTo(2)
+    assertThat(bitmap.getPixel(0, 1)).isEqualTo(3)
+    assertThat(bitmap.getPixel(1, 1)).isEqualTo(4)
+
+    assertThrows(IndexOutOfBoundsException::class.java) { bitmap.getPixel(-1, 0) }
+    assertThrows(IndexOutOfBoundsException::class.java) { bitmap.getPixel(2, 0) }
+    assertThrows(IndexOutOfBoundsException::class.java) { bitmap.getPixel(0, -1) }
+    assertThrows(IndexOutOfBoundsException::class.java) { bitmap.getPixel(0, 2) }
+  }
+
+  @Test
+  fun equalsAndHashCode_sameVsDifferentPixels_reflectsValueEquality() {
+    val a = DecodedBitmap(2, 1, intArrayOf(0xFF010203.toInt(), 0xFF040506.toInt()))
+    val b = DecodedBitmap(2, 1, intArrayOf(0xFF010203.toInt(), 0xFF040506.toInt()))
+    val differentPixel = DecodedBitmap(2, 1, intArrayOf(0xFF010203.toInt(), 0xFF040507.toInt()))
+    val differentShape = DecodedBitmap(1, 2, intArrayOf(0xFF010203.toInt(), 0xFF040506.toInt()))
+
+    assertThat(a).isEqualTo(b)
+    assertThat(a.hashCode()).isEqualTo(b.hashCode())
+    assertThat(a).isNotEqualTo(differentPixel)
+    assertThat(a).isNotEqualTo(differentShape)
+  }
+
+  @Test
+  fun decode_inlinePngAndPng8888_decodesExactArgbPixels() {
+    val expected =
+      intArrayOf(
+        0xFFFF0000.toInt(),
+        0x8000FF00.toInt(),
+        0xFF0000FF.toInt(),
+        0x00FFFFFF,
+      )
+    val pngBytes = encodeArgbPng(2, 2, expected)
+
+    val fromPng =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG,
+        2,
+        2,
+        pngBytes,
+      )
+    val fromPng8888 =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG_8888,
+        2,
+        2,
+        pngBytes,
+      )
+
+    assertThat(fromPng).isNotNull()
+    assertThat(fromPng!!.width).isEqualTo(2)
+    assertThat(fromPng.height).isEqualTo(2)
+    assertThat(fromPng.getPixel(0, 0)).isEqualTo(0xFFFF0000.toInt())
+    assertThat(fromPng.getPixel(1, 0)).isEqualTo(0x8000FF00.toInt())
+    assertThat(fromPng.getPixel(0, 1)).isEqualTo(0xFF0000FF.toInt())
+    // Transparent pixel has alpha == 0
+    assertThat((fromPng.getPixel(1, 1) ushr 24) and 0xFF).isEqualTo(0)
+    assertThat(fromPng8888).isEqualTo(fromPng)
+  }
+
+  @Test
+  fun decode_inlinePngAlpha8_extractsAlphaMaskFromRgbaAndGrayscale() {
+    val rgbaPng = encodeArgbPng(2, 1, intArrayOf(0x20112233, 0xE0445566.toInt()))
+    val fromRgba =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG_ALPHA_8,
+        2,
+        1,
+        rgbaPng,
+      )
+
+    assertThat(fromRgba).isNotNull()
+    assertThat(fromRgba!!.getPixel(0, 0)).isEqualTo(0x20FFFFFF)
+    assertThat(fromRgba.getPixel(1, 0)).isEqualTo(0xE0FFFFFF.toInt())
+
+    val grayImage = BufferedImage(2, 1, BufferedImage.TYPE_BYTE_GRAY)
+    grayImage.raster.setSample(0, 0, 0, 0x00)
+    grayImage.raster.setSample(1, 0, 0, 0xB4)
+    val grayOut = ByteArrayOutputStream()
+    ImageIO.write(grayImage, "png", grayOut)
+    val fromGray =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_PNG_ALPHA_8,
+        2,
+        1,
+        grayOut.toByteArray(),
+      )
+
+    assertThat(fromGray).isNotNull()
+    assertThat(fromGray!!.getPixel(0, 0)).isEqualTo(0x00FFFFFF)
+    assertThat(fromGray.getPixel(1, 0)).isEqualTo(0xB4FFFFFF.toInt())
+  }
+
+  @Test
+  fun decode_inlineRaw8888_decodesBigEndianArgbAndRejectsWrongLength() {
+    val raw =
+      byteArrayOf(
+        0xFF.toByte(),
+        0x80.toByte(),
+        0x40.toByte(),
+        0xFE.toByte(),
+        0x81.toByte(),
+        0x00.toByte(),
+        0x9A.toByte(),
+        0xBC.toByte(),
+      )
+
+    val decoded =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_RAW8888,
+        2,
+        1,
+        raw,
+      )
+
+    assertThat(decoded).isNotNull()
+    assertThat(decoded!!.getPixel(0, 0)).isEqualTo(0xFF8040FE.toInt())
+    assertThat(decoded.getPixel(1, 0)).isEqualTo(0x81009ABC.toInt())
+
+    // Negative control: wrong byte count returns null cleanly
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_RAW8888,
+          2,
+          1,
+          raw.copyOf(7),
+        ),
+      )
+      .isNull()
+  }
+
+  @Test
+  fun decode_inlineRaw8_expandsGrayscaleBytesAndRejectsWrongLength() {
+    val raw = byteArrayOf(0x00, 0x80.toByte(), 0xFF.toByte())
+
+    val decoded =
+      DefaultBitmapLoader.decode(
+        BitmapData.ENCODING_INLINE,
+        BitmapData.TYPE_RAW8,
+        3,
+        1,
+        raw,
+      )
+
+    assertThat(decoded).isNotNull()
+    assertThat(decoded!!.getPixel(0, 0)).isEqualTo(0xFF000000.toInt())
+    assertThat(decoded.getPixel(1, 0)).isEqualTo(0xFF808080.toInt())
+    assertThat(decoded.getPixel(2, 0)).isEqualTo(0xFFFFFFFF.toInt())
+
+    // Negative control: mismatched length
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_RAW8,
+          3,
+          1,
+          byteArrayOf(0x00, 0x80.toByte()),
+        ),
+      )
+      .isNull()
+  }
+
+  @Test
+  fun decode_nonInlineEncodings_returnsNullCleanly() {
+    val validPng = encodeArgbPng(1, 1, intArrayOf(0xFF000000.toInt()))
+    val nonInlineEncodings =
+      listOf(
+        BitmapData.ENCODING_URL,
+        BitmapData.ENCODING_FILE,
+        BitmapData.ENCODING_EMPTY,
+        BitmapData.ENCODING_COMPONENT_OFFSCREEN_BUFFER,
+        99.toShort(),
+      )
+
+    for (encoding in nonInlineEncodings) {
+      assertThat(DefaultBitmapLoader.decode(encoding, BitmapData.TYPE_PNG, 1, 1, validPng)).isNull()
+    }
+  }
+
+  @Test
+  fun decode_corruptEmptyOversizedOrUnknownType_returnsNullCleanly() {
+    val valid2x2Png = encodeArgbPng(2, 2, IntArray(4) { 0xFF112233.toInt() })
+
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          1,
+          1,
+          ByteArray(0),
+        ),
+      )
+      .isNull()
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          1,
+          1,
+          byteArrayOf(1, 2, 3, 4, 5),
+        ),
+      )
+      .isNull()
+    // Truncated PNG payload
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          2,
+          2,
+          valid2x2Png.copyOf(16),
+        ),
+      )
+      .isNull()
+    // PNG dimensions exceeding declared header dimensions
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          1,
+          1,
+          valid2x2Png,
+        ),
+      )
+      .isNull()
+    // Invalid / overflowing dimensions
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_PNG,
+          0,
+          2,
+          valid2x2Png,
+        ),
+      )
+      .isNull()
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          BitmapData.TYPE_RAW8,
+          Int.MAX_VALUE,
+          2,
+          byteArrayOf(1),
+        ),
+      )
+      .isNull()
+    // Unknown bitmap type
+    assertThat(
+        DefaultBitmapLoader.decode(
+          BitmapData.ENCODING_INLINE,
+          99.toShort(),
+          2,
+          2,
+          valid2x2Png,
+        ),
+      )
+      .isNull()
+  }
+
+  private fun encodeArgbPng(width: Int, height: Int, argb: IntArray): ByteArray {
+    val image = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+    image.setRGB(0, 0, width, height, argb, 0, width)
+    val out = ByteArrayOutputStream()
+    ImageIO.write(image, "png", out)
+    return out.toByteArray()
+  }
+}

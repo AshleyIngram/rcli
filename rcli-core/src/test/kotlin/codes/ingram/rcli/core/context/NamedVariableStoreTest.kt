@@ -1,0 +1,163 @@
+package codes.ingram.rcli.core.context
+
+import androidx.compose.remote.core.operations.NamedVariable
+import codes.ingram.rcli.core.context.NamedVariableStore.ClearKind
+import codes.ingram.rcli.core.context.NamedVariableStore.OverrideValue
+import com.google.common.truth.Truth.assertThat
+import org.junit.jupiter.api.Test
+
+class NamedVariableStoreTest {
+
+  @Test
+  fun setOverride_beforeRegistration_appliesWhenVariableRegisters() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+
+    store.setOverride("title", OverrideValue.StringValue("Hello")) { id, value ->
+      applied.add(id to value)
+    }
+    store.setOverride("progress", OverrideValue.FloatValue(0.75f)) { id, value ->
+      applied.add(id to value)
+    }
+    store.setOverride("count", OverrideValue.IntValue(7)) { id, value -> applied.add(id to value) }
+    store.setOverride("enabled", OverrideValue.BooleanValue(true)) { id, value ->
+      applied.add(id to value)
+    }
+    store.setOverride("accent", OverrideValue.ColorValue(0xFF00FF00.toInt())) { id, value ->
+      applied.add(id to value)
+    }
+    store.setOverride("timestamp", OverrideValue.LongValue(123_456L)) { id, value ->
+      applied.add(id to value)
+    }
+    store.setOverride("payload", OverrideValue.DataValue("raw")) { id, value ->
+      applied.add(id to value)
+    }
+
+    assertThat(applied).isEmpty()
+
+    store.registerVariable("title", 10, NamedVariable.STRING_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("progress", 11, NamedVariable.FLOAT_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+    store.registerVariable("count", 12, NamedVariable.INT_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("enabled", 13, NamedVariable.INT_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("accent", 14, NamedVariable.COLOR_TYPE) { id, v -> applied.add(id to v) }
+    store.registerVariable("timestamp", 15, NamedVariable.LONG_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+    store.registerVariable("payload", 16, NamedVariable.IMAGE_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+
+    assertThat(applied)
+      .containsExactly(
+        10 to OverrideValue.StringValue("Hello"),
+        11 to OverrideValue.FloatValue(0.75f),
+        12 to OverrideValue.IntValue(7),
+        13 to OverrideValue.BooleanValue(true),
+        14 to OverrideValue.ColorValue(0xFF00FF00.toInt()),
+        15 to OverrideValue.LongValue(123_456L),
+        16 to OverrideValue.DataValue("raw"),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun setOverride_afterRegistration_appliesImmediatelyAndDeduplicatesIds() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+
+    store.registerVariable("speed", 20, NamedVariable.FLOAT_TYPE) { _, _ -> }
+    store.registerVariable("speed", 20, NamedVariable.FLOAT_TYPE) { _, _ -> }
+    store.registerVariable("speed", 21, NamedVariable.FLOAT_TYPE) { _, _ -> }
+
+    assertThat(store.entriesFor("speed")).hasSize(2)
+
+    store.setOverride("speed", OverrideValue.FloatValue(2.5f)) { id, value ->
+      applied.add(id to value)
+    }
+
+    assertThat(applied)
+      .containsExactly(20 to OverrideValue.FloatValue(2.5f), 21 to OverrideValue.FloatValue(2.5f))
+      .inOrder()
+  }
+
+  @Test
+  fun clearOverride_pendingAndRegistered_clearsBothAndStopsFutureApplication() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+    val cleared = mutableListOf<Int>()
+
+    // Pending override cleared BEFORE registration must not apply later
+    store.setOverride("pendingOnly", OverrideValue.StringValue("stale")) { id, v ->
+      applied.add(id to v)
+    }
+    store.clearOverride("pendingOnly", ClearKind.STRING) { id -> cleared.add(id) }
+    store.registerVariable("pendingOnly", 30, NamedVariable.STRING_TYPE) { id, v ->
+      applied.add(id to v)
+    }
+
+    assertThat(applied).isEmpty()
+    assertThat(cleared).isEmpty()
+    assertThat(store.hasPendingOverride("pendingOnly")).isFalse()
+
+    // Registered override cleared AFTER registration invokes clearId
+    store.registerVariable("active", 31, NamedVariable.INT_TYPE) { _, _ -> }
+    store.setOverride("active", OverrideValue.IntValue(42)) { id, v -> applied.add(id to v) }
+    store.clearOverride("active", ClearKind.INTEGER) { id -> cleared.add(id) }
+
+    assertThat(cleared).containsExactly(31)
+    assertThat(store.hasPendingOverride("active")).isFalse()
+  }
+
+  @Test
+  fun clearOverride_mismatchedKind_preservesUnrelatedPendingOverride() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+
+    store.setOverride("metric", OverrideValue.FloatValue(9.5f)) { _, _ -> }
+    store.clearOverride("metric", ClearKind.STRING) { _ -> }
+
+    assertThat(store.hasPendingOverride("metric")).isTrue()
+
+    store.registerVariable("metric", 40, NamedVariable.FLOAT_TYPE) { id, v -> applied.add(id to v) }
+    assertThat(applied).containsExactly(40 to OverrideValue.FloatValue(9.5f))
+  }
+
+  @Test
+  fun registerVariable_sameNameDifferentTypes_routesTypedOverrideToMatchingId() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+
+    store.registerVariable("shared", 50, NamedVariable.STRING_TYPE) { _, _ -> }
+    store.registerVariable("shared", 51, NamedVariable.FLOAT_TYPE) { _, _ -> }
+
+    store.setOverride("shared", OverrideValue.FloatValue(3.25f)) { id, v -> applied.add(id to v) }
+
+    assertThat(applied).containsExactly(51 to OverrideValue.FloatValue(3.25f))
+  }
+
+  @Test
+  fun clearRegistrations_withPendingOverride_clearsNamesWhilePreservingPending() {
+    val store = NamedVariableStore()
+    val applied = mutableListOf<Pair<Int, OverrideValue>>()
+
+    store.registerVariable("label", 60, NamedVariable.STRING_TYPE) { _, _ -> }
+    store.setOverride("label", OverrideValue.StringValue("Override")) { id, v ->
+      applied.add(id to v)
+    }
+
+    store.clearRegistrations()
+    assertThat(store.entriesFor("label")).isEmpty()
+    assertThat(store.hasPendingOverride("label")).isTrue()
+
+    // Re-registering under a new ID after reload re-applies preserved pending override
+    applied.clear()
+    store.registerVariable("label", 75, NamedVariable.STRING_TYPE) { id, v -> applied.add(id to v) }
+    assertThat(applied).containsExactly(75 to OverrideValue.StringValue("Override"))
+
+    store.clearAll()
+    assertThat(store.entriesFor("label")).isEmpty()
+    assertThat(store.hasPendingOverride("label")).isFalse()
+  }
+}
