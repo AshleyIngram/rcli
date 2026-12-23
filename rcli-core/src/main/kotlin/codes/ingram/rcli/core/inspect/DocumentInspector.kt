@@ -159,11 +159,20 @@ private fun collectChildComponents(
   if (component is LayoutComponent) {
     val layoutChildren = component.childrenComponents
     if (!layoutChildren.isNullOrEmpty()) {
-      out.addAll(layoutChildren)
+      layoutChildren.filterNotNullTo(out)
       return
     }
   }
-  for (op in component.list) {
+  collectChildComponentsFromOps(component.list, visited, out)
+}
+
+private fun collectChildComponentsFromOps(
+  ops: Iterable<*>?,
+  visited: IdentityHashMap<Component, Boolean>,
+  out: MutableList<Component>,
+) {
+  if (ops == null) return
+  for (op in ops) {
     when (op) {
       is LayoutComponentContent -> {
         if (visited.put(op, true) == null) {

@@ -1,6 +1,7 @@
 package codes.ingram.rcli.core.inspect
 
 import androidx.compose.remote.core.CoreDocument
+import androidx.compose.remote.core.Operation
 import androidx.compose.remote.core.Operations
 import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.RcPlatformServices
@@ -9,6 +10,7 @@ import androidx.compose.remote.core.RemoteComposeBuffer
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.WireBuffer
 import androidx.compose.remote.core.operations.ClickArea
+import androidx.compose.remote.core.operations.ColorExpression
 import androidx.compose.remote.core.operations.ConditionalOperations
 import androidx.compose.remote.core.operations.DrawCircle
 import androidx.compose.remote.core.operations.DrawRect
@@ -18,21 +20,28 @@ import androidx.compose.remote.core.operations.NamedVariable
 import androidx.compose.remote.core.operations.PaintData
 import androidx.compose.remote.core.operations.RootContentDescription
 import androidx.compose.remote.core.operations.TextData
+import androidx.compose.remote.core.operations.Utils
 import androidx.compose.remote.core.operations.layout.ClickModifierOperation
 import androidx.compose.remote.core.operations.layout.Component
 import androidx.compose.remote.core.operations.layout.ContainerEnd
+import androidx.compose.remote.core.operations.layout.ImpulseOperation
+import androidx.compose.remote.core.operations.layout.ImpulseProcess
 import androidx.compose.remote.core.operations.layout.LayoutComponentContent
 import androidx.compose.remote.core.operations.layout.LoopOperation
 import androidx.compose.remote.core.operations.layout.RootLayoutComponent
 import androidx.compose.remote.core.operations.layout.managers.BoxLayout
+import androidx.compose.remote.core.operations.layout.managers.CollapsibleColumnLayout
+import androidx.compose.remote.core.operations.layout.managers.CollapsibleRowLayout
 import androidx.compose.remote.core.operations.layout.managers.ColumnLayout
 import androidx.compose.remote.core.operations.layout.managers.CoreText
 import androidx.compose.remote.core.operations.layout.managers.RowLayout
+import androidx.compose.remote.core.operations.layout.managers.TextInputLayout
 import androidx.compose.remote.core.operations.layout.modifiers.DrawContentOperation
 import androidx.compose.remote.core.operations.layout.modifiers.HeightModifierOperation
 import androidx.compose.remote.core.operations.layout.modifiers.PaddingModifierOperation
 import androidx.compose.remote.core.operations.layout.modifiers.WidthModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
+import androidx.compose.remote.core.operations.utilities.IntMap
 import codes.ingram.rcli.core.context.TerminalRemoteContext
 import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.profile.ProfileCapabilities
@@ -474,6 +483,211 @@ class DocumentInspectorTest {
         "  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=0.0 h=0.0 vis=VISIBLE",
       )
       .inOrder()
+  }
+
+  @Test
+  fun inspect_collapsibleAndTextInputLayouts_reportsExactSubclassOpcodes() {
+    val document = inflateDocument { wb ->
+      writeV8Header(
+        wb,
+        width = 200,
+        height = 120,
+        profiles = RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
+      )
+      TextData.apply(wb, 42, "Input")
+      RootLayoutComponent.apply(wb, 1)
+      CollapsibleColumnLayout.apply(wb, 2, -1, 0, 0, 0f)
+      LayoutComponentContent.apply(wb, 3)
+      CollapsibleRowLayout.apply(wb, 4, -1, 0, 0, 0f)
+      LayoutComponentContent.apply(wb, 5)
+      TextInputLayout.apply(wb, 6, -1, 42, 0, 0, 0, 0, 0, 0, 0)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+    }
+    val strictProfile =
+      stubProfile(id = "strict") { opcode ->
+        when (opcode) {
+          Operations.LAYOUT_COLLAPSIBLE_COLUMN,
+          Operations.LAYOUT_COLLAPSIBLE_ROW,
+          Operations.LAYOUT_TEXT_INPUT -> SupportLevel.UNSUPPORTED
+          else -> SupportLevel.SUPPORTED
+        }
+      }
+
+    val inspection = DocumentInspector.inspect(document, strictProfile)
+    val counts = inspection.compatibilityReport.diagnostics.associate { it.opcode to it.count }
+
+    assertThat(counts[Operations.LAYOUT_COLLAPSIBLE_COLUMN]).isEqualTo(1)
+    assertThat(counts[Operations.LAYOUT_COLLAPSIBLE_ROW]).isEqualTo(1)
+    assertThat(counts[Operations.LAYOUT_TEXT_INPUT]).isEqualTo(1)
+    assertThat(counts).doesNotContainKey(Operations.LAYOUT_COLUMN)
+    assertThat(counts).doesNotContainKey(Operations.LAYOUT_ROW)
+    assertThat(counts).doesNotContainKey(Operations.LAYOUT_BOX)
+    assertThat(inspection.compatibilityReport.isFullySupported).isFalse()
+    assertThat(inspection.compatibilityReport.unsupportedOpcodeCount).isEqualTo(3)
+  }
+
+  @Test
+  fun inspect_colorExpressionHsvAndIdArgb_countsOpcodeWithoutMutatingOrCrashing() {
+    val document = inflateDocument { wb ->
+      writeV8Header(wb, width = 100, height = 100, profiles = 0)
+      FloatConstant.apply(wb, 50, 0.75f)
+      FloatConstant.apply(wb, 51, 0.5f)
+      ColorExpression.apply(
+        wb,
+        42,
+        (0xFF shl 16) or ColorExpression.HSV_MODE.toInt(),
+        java.lang.Float.floatToRawIntBits(0.5f),
+        java.lang.Float.floatToRawIntBits(1.0f),
+        Utils.asNan(50),
+      )
+      ColorExpression.apply(wb, 43, Utils.asNan(51), 0.2f, 0.4f, 0.8f)
+    }
+    val context = TerminalRemoteContext().apply { setPaintContext(NoOpPaintContext(this)) }
+    document.initializeContext(context)
+    val hsvOp = document.operations.filterIsInstance<ColorExpression>().first { it.mId == 42 }
+    hsvOp.updateVariables(context)
+    hsvOp.apply(context)
+    val colorBefore = context.getColor(42)
+    val outValueBefore = hsvOp.mOutValue
+    val color1Before = hsvOp.mColor1
+    val color2Before = hsvOp.mColor2
+
+    val inspection =
+      DocumentInspector.inspect(document, stubProfile(id = "standard") { SupportLevel.SUPPORTED })
+    val counts = inspection.compatibilityReport.diagnostics.associate { it.opcode to it.count }
+    hsvOp.apply(context)
+
+    assertThat(counts[Operations.COLOR_EXPRESSIONS]).isEqualTo(2)
+    assertThat(outValueBefore).isWithin(1e-5f).of(0.75f)
+    assertThat(hsvOp.mOutValue).isEqualTo(outValueBefore)
+    assertThat(hsvOp.mColor1).isEqualTo(color1Before)
+    assertThat(hsvOp.mColor2).isEqualTo(color2Before)
+    assertThat(context.getColor(42)).isEqualTo(colorBefore)
+  }
+
+  @Test
+  fun inspect_impulseOperationBeforeAndAfterInit_preservesImpulseProcessAndNestedOps() {
+    val document = inflateDocument { wb ->
+      writeV8Header(wb, width = 100, height = 100, profiles = 0)
+      ImpulseOperation.apply(wb, 1000f, 0f)
+      ImpulseProcess.apply(wb)
+      NamedVariable.apply(wb, 60, NamedVariable.FLOAT_TYPE, "pulse")
+      FloatConstant.apply(wb, 60, 1.0f)
+      DrawRect.apply(wb, 0f, 0f, 10f, 10f)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+    }
+    val profile = stubProfile(id = "standard") { SupportLevel.SUPPORTED }
+
+    val preInit = DocumentInspector.inspect(document, profile)
+    val context = TerminalRemoteContext().apply { setPaintContext(NoOpPaintContext(this)) }
+    document.initializeContext(context)
+    val postInit = DocumentInspector.inspect(document, profile)
+    val postCounts = postInit.compatibilityReport.diagnostics.associate { it.opcode to it.count }
+
+    assertThat(postInit.totalOperations).isEqualTo(preInit.totalOperations)
+    assertThat(postInit.compatibilityReport.diagnostics)
+      .isEqualTo(preInit.compatibilityReport.diagnostics)
+    assertThat(postCounts[Operations.IMPULSE_START]).isEqualTo(1)
+    assertThat(postCounts[Operations.IMPULSE_PROCESS]).isEqualTo(1)
+    assertThat(postCounts[Operations.NAMED_VARIABLE]).isEqualTo(1)
+    assertThat(postCounts[Operations.DATA_FLOAT]).isEqualTo(1)
+    assertThat(postCounts[Operations.DRAW_RECT]).isEqualTo(1)
+    assertThat(postInit.namedVariables)
+      .containsExactly(NamedVariableInfo(id = 60, name = "pulse", type = NamedVariable.FLOAT_TYPE))
+  }
+
+  @Test
+  fun inspect_headerAndRootContentDescription_matchesPostInitPrecedence() {
+    val document = inflateDocument { wb ->
+      Header.apply(
+        wb,
+        7,
+        shortArrayOf(Header.DOC_WIDTH, Header.DOC_CONTENT_DESCRIPTION),
+        arrayOf<Any>(300, "Header Description"),
+      )
+      TextData.apply(wb, 42, "Root Description")
+      RootContentDescription.apply(wb, 42)
+    }
+    val profile = stubProfile(id = "standard") { SupportLevel.SUPPORTED }
+
+    val preInit = DocumentInspector.inspect(document, profile)
+    val context = TerminalRemoteContext().apply { setPaintContext(NoOpPaintContext(this)) }
+    document.initializeContext(context)
+    val postInit = DocumentInspector.inspect(document, profile)
+
+    assertThat(preInit).isEqualTo(postInit)
+    assertThat(preInit.apiLevel).isEqualTo(7)
+    assertThat(preInit.width).isEqualTo(300)
+    assertThat(preInit.height).isEqualTo(256)
+    assertThat(preInit.contentDescription).isEqualTo("Root Description")
+
+    // Negative control: malformed negative version with properties must clamp to API level 0.
+    val malformedDoc = CoreDocument().apply { operations.add(Header(-1, 0, 0, IntMap<Any>())) }
+    assertThat(DocumentInspector.inspect(malformedDoc, profile).apiLevel).isEqualTo(0)
+  }
+
+  @Test
+  fun inspect_throwingWriteAndNullComponentList_degradesGracefullyWithoutCrash() {
+    val document = inflateDocument { wb ->
+      writeV8Header(wb, width = 100, height = 100, profiles = 0)
+      RootLayoutComponent.apply(wb, 1)
+      BoxLayout.apply(wb, 2, -1, 0, 0)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+    }
+    val box = document.getComponent(2) as BoxLayout
+    Component::class.java.getField("mList").set(box, null)
+    document.operations.add(
+      object : Operation() {
+        override fun write(buffer: WireBuffer) {
+          error("simulated write failure")
+        }
+
+        override fun apply(context: RemoteContext) = Unit
+
+        override fun deepToString(indent: String): String = "ThrowingOp"
+      },
+    )
+    val nullNamedVar =
+      NamedVariable::class
+        .java
+        .getConstructor(
+          Int::class.javaPrimitiveType,
+          Int::class.javaPrimitiveType,
+          String::class.java,
+        )
+        .newInstance(70, NamedVariable.STRING_TYPE, null)
+    val nullTextData =
+      TextData(71, "placeholder").also { TextData::class.java.getField("mText").set(it, null) }
+    document.operations.add(nullNamedVar)
+    document.operations.add(nullTextData)
+
+    val inspection =
+      DocumentInspector.inspect(document, stubProfile(id = "standard") { SupportLevel.SUPPORTED })
+    val counts = inspection.compatibilityReport.diagnostics.associate { it.opcode to it.count }
+    val dump = DocumentInspector.dumpLayoutTree(document)
+
+    assertThat(counts[Operations.HEADER]).isEqualTo(1)
+    assertThat(counts[Operations.LAYOUT_ROOT]).isEqualTo(1)
+    assertThat(counts[Operations.LAYOUT_BOX]).isEqualTo(1)
+    assertThat(counts[Operations.NAMED_VARIABLE]).isEqualTo(1)
+    assertThat(counts[Operations.DATA_TEXT]).isEqualTo(1)
+    assertThat(inspection.totalOperations).isEqualTo(5)
+    assertThat(inspection.namedVariables).isEmpty()
+    assertThat(dump)
+      .isEqualTo(
+        """
+        LAYOUT id=1 type=RootLayoutComponent x=0.0 y=0.0 w=0.0 h=0.0 vis=VISIBLE
+          LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=0.0 h=0.0 vis=VISIBLE
+        """
+          .trimIndent(),
+      )
   }
 }
 
