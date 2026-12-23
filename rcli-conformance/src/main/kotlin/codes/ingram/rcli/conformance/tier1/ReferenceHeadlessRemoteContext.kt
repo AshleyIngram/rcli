@@ -1,0 +1,428 @@
+// RemoteContext declares 42 abstract methods that must be overridden.
+@file:Suppress("TooManyFunctions")
+
+package codes.ingram.rcli.conformance.tier1
+
+import androidx.compose.remote.core.CoreDocument
+import androidx.compose.remote.core.RemoteClock
+import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.VariableSupport
+import androidx.compose.remote.core.operations.FloatExpression
+import androidx.compose.remote.core.operations.ShaderData
+import androidx.compose.remote.core.operations.utilities.ArrayAccess
+import androidx.compose.remote.core.operations.utilities.DataMap
+import androidx.compose.remote.core.operations.utilities.IntMap
+import androidx.compose.remote.core.types.LongConstant
+import java.util.TreeMap
+
+/**
+ * Faithful headless [RemoteContext] oracle for Tier 1 state-trace differential testing.
+ *
+ * Delegates all 42 abstract [RemoteContext] methods plus [markVariableDirty], [getListeners], and
+ * [clearVariables] directly to [mRemoteComposeState], fixing all four known upstream
+ * `MockRemoteContext` bugs (`overrideFloat`, `putObject`, `listensTo`, and `addCollection`).
+ */
+class ReferenceHeadlessRemoteContext(
+  clock: RemoteClock = FakeRemoteClock(),
+) : RemoteContext(clock) {
+  private enum class NumericKind {
+    FLOAT,
+    INT,
+    LONG,
+  }
+
+  private sealed interface PendingOverride {
+    data class ColorValue(val color: Int) : PendingOverride
+
+    data class StringValue(val value: String) : PendingOverride
+
+    data class BooleanValue(val value: Boolean) : PendingOverride
+
+    data class IntValue(val value: Int) : PendingOverride
+
+    data class FloatValue(val value: Float) : PendingOverride
+
+    data class LongValue(val value: Long) : PendingOverride
+
+    data class DataValue(val value: Any) : PendingOverride
+  }
+
+  private val namedVariablesByName = LinkedHashMap<String, NamedVariableEntry>()
+  private val variableNamesById = LinkedHashMap<Int, String>()
+  private val pendingOverrides = LinkedHashMap<String, PendingOverride>()
+  private val numericVarKinds = LinkedHashMap<Int, NumericKind>()
+  private val textIds = LinkedHashSet<Int>()
+  private val colorIds = LinkedHashSet<Int>()
+  private val dataIds = LinkedHashSet<Int>()
+  private val lastLoadedFloats = LinkedHashMap<Int, Float>()
+  private val lastLoadedInts = LinkedHashMap<Int, Int>()
+  private val lastLoadedTexts = LinkedHashMap<Int, String>()
+  private val lastLoadedData = LinkedHashMap<Int, Any>()
+  private val hostActionsLog = ArrayList<RecordedHostAction>()
+  private val namedActionsLog = ArrayList<RecordedNamedAction>()
+  private val hapticEffectsLog = ArrayList<Int>()
+  private val clickAreasLog = ArrayList<RecordedClickArea>()
+  private val loadedBitmaps = LinkedHashMap<Int, RecordedBitmap>()
+
+  init {
+    mRemoteComposeState.setContext(this)
+  }
+
+  /** Immutable snapshot of named variables registered via [loadVariableName]. */
+  val namedVariables: Map<String, NamedVariableEntry>
+    get() = LinkedHashMap(namedVariablesByName)
+
+  /** Looks up the registered variable name for [id], or `null` if unnamed. */
+  fun variableNameForId(id: Int): String? = variableNamesById[id]
+
+  /** Immutable snapshot of host actions recorded via [runAction]. */
+  val recordedActions: List<RecordedHostAction>
+    get() = hostActionsLog.toList()
+
+  /** Immutable snapshot of named actions recorded via [runNamedAction]. */
+  val recordedNamedActions: List<RecordedNamedAction>
+    get() = namedActionsLog.toList()
+
+  /** Immutable snapshot of haptic effect types recorded via [hapticEffect]. */
+  val recordedHapticEffects: List<Int>
+    get() = hapticEffectsLog.toList()
+
+  /** Immutable snapshot of click areas recorded via [addClickArea]. */
+  val recordedClickAreas: List<RecordedClickArea>
+    get() = clickAreasLog.toList()
+
+  /** Immutable snapshot of bitmaps recorded via [loadBitmap]. */
+  val recordedBitmaps: Map<Int, RecordedBitmap>
+    get() = LinkedHashMap(loadedBitmaps)
+
+  /** Clears recorded host actions, named actions, and haptic effects. */
+  fun clearRecordedEvents() {
+    hostActionsLog.clear()
+    namedActionsLog.clear()
+    hapticEffectsLog.clear()
+  }
+
+  override fun header(
+    majorVersion: Int,
+    minorVersion: Int,
+    patchVersion: Int,
+    width: Int,
+    height: Int,
+    capabilities: Long,
+    properties: IntMap<Any>?,
+  ) {
+    super.header(majorVersion, minorVersion, patchVersion, width, height, capabilities, properties)
+    numericVarKinds[ID_WINDOW_WIDTH] = NumericKind.FLOAT
+    numericVarKinds[ID_WINDOW_HEIGHT] = NumericKind.FLOAT
+  }
+
+  override fun loadPathData(instanceId: Int, winding: Int, floatPath: FloatArray) {
+    mRemoteComposeState.putPathData(instanceId, floatPath)
+    mRemoteComposeState.putPathWinding(instanceId, winding)
+  }
+
+  override fun getPathData(instanceId: Int): FloatArray? =
+    mRemoteComposeState.getPathData(instanceId)
+
+  override fun loadVariableName(varName: String, varId: Int, varType: Int) {
+    namedVariablesByName[varName] = NamedVariableEntry(varName, varId, varType)
+    variableNamesById[varId] = varName
+    pendingOverrides.remove(varName)?.let { applyOverride(varId, it) }
+  }
+
+  override fun loadColor(id: Int, color: Int) {
+    colorIds.add(id)
+    mRemoteComposeState.updateColor(id, color)
+  }
+
+  override fun setNamedColorOverride(colorName: String, color: Int) =
+    applyOrQueue(colorName, PendingOverride.ColorValue(color))
+
+  override fun setNamedStringOverride(stringName: String, value: String) =
+    applyOrQueue(stringName, PendingOverride.StringValue(value))
+
+  override fun clearNamedStringOverride(stringName: String) =
+    clearNamedOverride(stringName) { id ->
+      mRemoteComposeState.clearDataOverride(id)
+      lastLoadedTexts[id]?.let { mRemoteComposeState.updateData(id, it) }
+    }
+
+  override fun setNamedBooleanOverride(booleanName: String, value: Boolean) =
+    applyOrQueue(booleanName, PendingOverride.BooleanValue(value))
+
+  override fun clearNamedBooleanOverride(booleanName: String) =
+    clearNamedIntegerOverride(booleanName)
+
+  override fun setNamedIntegerOverride(integerName: String, value: Int) =
+    applyOrQueue(integerName, PendingOverride.IntValue(value))
+
+  override fun clearNamedIntegerOverride(integerName: String) =
+    clearNamedOverride(integerName) { id ->
+      mRemoteComposeState.clearIntegerOverride(id)
+      lastLoadedInts[id]?.let { mRemoteComposeState.updateInteger(id, it) }
+    }
+
+  override fun setNamedFloatOverride(floatName: String, value: Float) =
+    applyOrQueue(floatName, PendingOverride.FloatValue(value))
+
+  override fun clearNamedFloatOverride(floatName: String) =
+    clearNamedOverride(floatName) { id ->
+      mRemoteComposeState.clearFloatOverride(id)
+      lastLoadedFloats[id]?.let { mRemoteComposeState.updateFloat(id, it) }
+    }
+
+  override fun setNamedLong(name: String, value: Long) =
+    applyOrQueue(name, PendingOverride.LongValue(value))
+
+  override fun setNamedDataOverride(dataName: String, value: Any) =
+    applyOrQueue(dataName, PendingOverride.DataValue(value))
+
+  override fun clearNamedDataOverride(dataName: String) =
+    clearNamedOverride(dataName) { id ->
+      mRemoteComposeState.clearDataOverride(id)
+      (lastLoadedData[id] ?: lastLoadedTexts[id])?.let { mRemoteComposeState.updateData(id, it) }
+    }
+
+  override fun addCollection(id: Int, collection: ArrayAccess) =
+    mRemoteComposeState.addCollection(id, collection)
+
+  override fun putDataMap(id: Int, map: DataMap) = mRemoteComposeState.putDataMap(id, map)
+
+  override fun getDataMap(id: Int): DataMap? = mRemoteComposeState.getDataMap(id)
+
+  override fun runAction(id: Int, metadata: String) {
+    hostActionsLog.add(RecordedHostAction(id, metadata))
+  }
+
+  override fun runNamedAction(id: Int, value: Any?) {
+    val name = getText(id)
+    namedActionsLog.add(RecordedNamedAction(id, name, value))
+    val doc = currentDocumentOrNull()
+    if (doc != null && name != null) doc.runNamedAction(name, value)
+  }
+
+  override fun putObject(id: Int, value: Any) {
+    mRemoteComposeState.updateObject(id, value)
+    if (value is LongConstant) numericVarKinds[id] = NumericKind.LONG else dataIds.add(id)
+  }
+
+  override fun getObject(id: Int): Any? = mRemoteComposeState.getObject(id)
+
+  override fun hapticEffect(type: Int) {
+    hapticEffectsLog.add(type)
+  }
+
+  override fun loadBitmap(
+    imageId: Int,
+    encoding: Short,
+    type: Short,
+    width: Int,
+    height: Int,
+    bitmap: ByteArray,
+  ) {
+    val record = RecordedBitmap(imageId, encoding, type, width, height, bitmap.size)
+    loadedBitmaps[imageId] = record
+    mRemoteComposeState.cacheData(imageId, record)
+  }
+
+  override fun loadText(id: Int, text: String) {
+    lastLoadedTexts[id] = text
+    textIds.add(id)
+    if (id in 0 until OVERRIDE_TABLE_LIMIT) {
+      mRemoteComposeState.updateData(id, text)
+    } else {
+      mRemoteComposeState.cacheData(id, text)
+    }
+  }
+
+  override fun getText(id: Int): String? = mRemoteComposeState.getFromId(id) as? String
+
+  override fun loadFloat(id: Int, value: Float) {
+    lastLoadedFloats[id] = value
+    numericVarKinds[id] = NumericKind.FLOAT
+    if (id in 0 until OVERRIDE_TABLE_LIMIT) {
+      mRemoteComposeState.updateFloat(id, value)
+    } else {
+      mRemoteComposeState.cacheFloat(id, value)
+    }
+  }
+
+  override fun overrideFloat(id: Int, value: Float) {
+    numericVarKinds[id] = NumericKind.FLOAT
+    mRemoteComposeState.overrideFloat(id, value)
+  }
+
+  override fun loadInteger(id: Int, value: Int) {
+    lastLoadedInts[id] = value
+    numericVarKinds[id] = NumericKind.INT
+    mRemoteComposeState.updateInteger(id, value)
+  }
+
+  override fun overrideInteger(id: Int, value: Int) {
+    numericVarKinds[id] = NumericKind.INT
+    mRemoteComposeState.overrideInteger(id, value)
+  }
+
+  override fun overrideText(id: Int, valueId: Int) {
+    val replacement = getText(valueId) ?: return
+    textIds.add(id)
+    mRemoteComposeState.overrideData(id, replacement)
+  }
+
+  override fun loadAnimatedFloat(id: Int, animatedFloat: FloatExpression) {
+    lastLoadedData[id] = animatedFloat
+    dataIds.add(id)
+    mRemoteComposeState.cacheData(id, animatedFloat)
+  }
+
+  override fun loadShader(id: Int, value: ShaderData) {
+    lastLoadedData[id] = value
+    dataIds.add(id)
+    mRemoteComposeState.cacheData(id, value)
+  }
+
+  override fun getFloat(id: Int): Float = mRemoteComposeState.getFloat(id)
+
+  override fun getInteger(id: Int): Int = mRemoteComposeState.getInteger(id)
+
+  override fun getLong(id: Int): Long {
+    val raw = mRemoteComposeState.getObject(id) ?: mRemoteComposeState.getFromId(id)
+    return when (raw) {
+      is LongConstant -> raw.value
+      is Number -> raw.toLong()
+      else -> mRemoteComposeState.getInteger(id).toLong()
+    }
+  }
+
+  override fun getColor(id: Int): Int = mRemoteComposeState.getColor(id)
+
+  override fun listensTo(id: Int, variableSupport: VariableSupport) =
+    mRemoteComposeState.listenToVar(id, variableSupport)
+
+  override fun getListeners(id: Int): ArrayList<VariableSupport>? =
+    mRemoteComposeState.getListeners(id)
+
+  override fun markVariableDirty(id: Int) = mRemoteComposeState.markVariableDirty(id)
+
+  override fun updateOps(): Int = mRemoteComposeState.getOpsToUpdate(this, clock.millis())
+
+  override fun getShader(id: Int): ShaderData? = mRemoteComposeState.getFromId(id) as? ShaderData
+
+  override fun addClickArea(
+    id: Int,
+    contentDescriptionId: Int,
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    metadataId: Int,
+  ) {
+    val description = getText(contentDescriptionId)
+    val metadata = getText(metadataId)
+    clickAreasLog.add(RecordedClickArea(id, description, left, top, right, bottom, metadata))
+    currentDocumentOrNull()?.addClickArea(id, description, left, top, right, bottom, metadata)
+  }
+
+  override fun clearVariables() {
+    namedVariablesByName.clear()
+    variableNamesById.clear()
+    pendingOverrides.clear()
+    numericVarKinds.clear()
+    textIds.clear()
+    colorIds.clear()
+    dataIds.clear()
+    lastLoadedFloats.clear()
+    lastLoadedInts.clear()
+    lastLoadedTexts.clear()
+    lastLoadedData.clear()
+    clickAreasLog.clear()
+    loadedBitmaps.clear()
+  }
+
+  /**
+   * Returns an immutable, ID-sorted snapshot of all tracked variables, texts, colors, and data
+   * objects currently held in [mRemoteComposeState].
+   */
+  fun snapshotState(): Map<Int, Any?> {
+    val snapshot = TreeMap<Int, Any?>()
+    for (id in dataIds) {
+      snapshot[id] = mRemoteComposeState.getObject(id) ?: mRemoteComposeState.getFromId(id)
+    }
+    for (id in colorIds) snapshot[id] = getColor(id)
+    for (id in textIds) getText(id)?.let { snapshot[id] = it }
+    for ((id, kind) in numericVarKinds) {
+      snapshot[id] =
+        when (kind) {
+          NumericKind.FLOAT -> StateTraceFormatter.canonicalFloat(getFloat(id))
+          NumericKind.INT -> getInteger(id)
+          NumericKind.LONG -> getLong(id)
+        }
+    }
+    return LinkedHashMap(snapshot)
+  }
+
+  /** Formats the current tracked variable, text, and color state as a canonical trace line. */
+  fun formatStateTrace(frame: Int): String {
+    val variables = numericVarKinds.mapValues { (id, kind) ->
+      when (kind) {
+        NumericKind.FLOAT -> getFloat(id)
+        NumericKind.INT -> getInteger(id)
+        NumericKind.LONG -> getLong(id)
+      }
+    }
+    val texts = LinkedHashMap<Int, String>(textIds.size)
+    for (id in textIds) getText(id)?.let { texts[id] = it }
+    val colors = colorIds.associateWith(::getColor)
+    return StateTraceFormatter.formatStateTrace(frame, variables, texts, colors)
+  }
+
+  private fun applyOrQueue(name: String, override: PendingOverride) {
+    val entry = namedVariablesByName[name]
+    if (entry != null) applyOverride(entry.id, override) else pendingOverrides[name] = override
+  }
+
+  private fun clearNamedOverride(name: String, clearState: (Int) -> Unit) {
+    pendingOverrides.remove(name)
+    namedVariablesByName[name]?.let { clearState(it.id) }
+  }
+
+  private fun applyOverride(id: Int, override: PendingOverride) {
+    when (override) {
+      is PendingOverride.ColorValue -> {
+        colorIds.add(id)
+        mRemoteComposeState.overrideColor(id, override.color)
+      }
+      is PendingOverride.StringValue -> {
+        textIds.add(id)
+        mRemoteComposeState.overrideData(id, override.value)
+      }
+      is PendingOverride.BooleanValue -> {
+        numericVarKinds[id] = NumericKind.INT
+        mRemoteComposeState.overrideInteger(id, if (override.value) 1 else 0)
+      }
+      is PendingOverride.IntValue -> {
+        numericVarKinds[id] = NumericKind.INT
+        mRemoteComposeState.overrideInteger(id, override.value)
+      }
+      is PendingOverride.FloatValue -> {
+        numericVarKinds[id] = NumericKind.FLOAT
+        mRemoteComposeState.overrideFloat(id, override.value)
+      }
+      is PendingOverride.LongValue -> {
+        numericVarKinds[id] = NumericKind.LONG
+        mRemoteComposeState.updateObject(id, LongConstant(id, override.value))
+        mRemoteComposeState.markVariableDirty(id)
+      }
+      is PendingOverride.DataValue -> {
+        dataIds.add(id)
+        mRemoteComposeState.overrideData(id, override.value)
+      }
+    }
+  }
+
+  private fun currentDocumentOrNull(): CoreDocument? = mDocument
+
+  private companion object {
+    const val OVERRIDE_TABLE_LIMIT = 10_000
+  }
+}
