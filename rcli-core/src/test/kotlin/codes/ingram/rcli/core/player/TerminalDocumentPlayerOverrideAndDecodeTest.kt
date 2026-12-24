@@ -1,6 +1,9 @@
 package codes.ingram.rcli.core.player
 
+import androidx.compose.remote.core.Limits
 import androidx.compose.remote.core.Operations
+import androidx.compose.remote.core.RcProfiles
+import androidx.compose.remote.core.WireBuffer
 import androidx.compose.remote.core.operations.BitmapData
 import androidx.compose.remote.core.operations.ColorConstant
 import androidx.compose.remote.core.operations.ColorTheme
@@ -8,7 +11,11 @@ import androidx.compose.remote.core.operations.DrawRect
 import androidx.compose.remote.core.operations.FloatConstant
 import androidx.compose.remote.core.operations.Header
 import androidx.compose.remote.core.operations.NamedVariable
+import androidx.compose.remote.core.operations.ParticlesCompare
 import androidx.compose.remote.core.operations.TextData
+import androidx.compose.remote.core.operations.layout.ContainerEnd
+import androidx.compose.remote.core.operations.loom.PatternDefine
+import androidx.compose.remote.core.operations.loom.PatternInflation
 import androidx.compose.remote.core.types.IntegerConstant
 import androidx.compose.remote.core.types.LongConstant
 import codes.ingram.rcli.core.context.DecodedBitmap
@@ -201,6 +208,161 @@ class TerminalDocumentPlayerOverrideAndDecodeTest {
     // Prior valid document and rendered output must remain completely intact.
     assertThat(player.snapshotState()[42]).isEqualTo(7.5f)
     assertThat(player.renderFrame().frame.grid[0, 0]).isEqualTo(Cell("R"))
+  }
+
+  @Test
+  fun load_malformedParticleCompareHugeSecondCount_throwsIllegalArgumentAndPreservesState() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val validBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 160, height = 80)
+      FloatConstant.apply(wb, 42, 7.5f)
+      DrawRect.apply(wb, 0f, 0f, 16f, 16f)
+    }
+
+    player.setViewport(TerminalMetrics(columns = 20, rows = 5))
+    player.load(validBytes)
+    assertThat(player.snapshotState()[42]).isEqualTo(7.5f)
+    assertThat(player.renderFrame().frame.grid[0, 0]).isEqualTo(Cell("R"))
+
+    // Exact 68-byte PARTICLE_COMPARE (op 194) stream with second equation count 0x70000000
+    // (0 bytes remaining) must fail with IAE instead of attempting a ~7.5 GB allocation.
+    val rawBomb = encodeDocument { wb ->
+      writeV8Header(wb, width = 320, height = 160)
+      writeMalformedParticleCompare(wb, secondEquationCount = 0x70000000)
+    }
+    assertThat(rawBomb.size).isEqualTo(68)
+    assertThat(assertFailsWith<IllegalArgumentException> { player.load(rawBomb) }.message)
+      .contains("ParticlesCompare")
+
+    // Exact same PARTICLE_COMPARE bomb inside a DEFLATE-compressed stream must also fail with IAE.
+    val compressedBomb = Header.compressDocument(rawBomb, rawBomb.size)
+    assertThat(assertFailsWith<IllegalArgumentException> { player.load(compressedBomb) }.message)
+      .contains("ParticlesCompare")
+
+    // Negative and over-limit second equation counts must also fail with IAE.
+    val negativeCountStream = encodeDocument { wb ->
+      writeV8Header(wb, width = 320, height = 160)
+      writeMalformedParticleCompare(wb, secondEquationCount = -1)
+    }
+    assertThat(
+        assertFailsWith<IllegalArgumentException> { player.load(negativeCountStream) }.message,
+      )
+      .contains("ParticlesCompare")
+
+    val overLimit = Limits.MAX_PARTICLE_FLOAT_ARRAY_SIZE + 1
+    val overLimitCountStream = encodeDocument { wb ->
+      writeV8Header(wb, width = 320, height = 160)
+      writeMalformedParticleCompare(wb, secondEquationCount = overLimit)
+      repeat(overLimit) { wb.writeInt(0) }
+    }
+    assertThat(
+        assertFailsWith<IllegalArgumentException> { player.load(overLimitCountStream) }.message,
+      )
+      .contains("ParticlesCompare")
+
+    // Same PARTICLE_COMPARE bomb hidden inside a PatternDefine body + PatternInflation (under
+    // PROFILE_ANDROIDX | PROFILE_EXPERIMENTAL where MACRO_DEFINE is registered) must also fail
+    // with our ParticlesCompare bounds check rather than bypassing hardened decode during Loom
+    // macro expansion.
+    val patternBomb = encodeDocument { wb ->
+      writeV8Header(
+        wb,
+        width = 320,
+        height = 160,
+        profiles = RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
+      )
+      val sizePos = PatternDefine.apply(wb, 100, intArrayOf())
+      writeMalformedParticleCompare(wb, secondEquationCount = 0x70000000)
+      PatternDefine.applyEnd(wb, sizePos)
+      ContainerEnd.apply(wb)
+      PatternInflation.apply(wb, 100, intArrayOf())
+    }
+    assertThat(assertFailsWith<IllegalArgumentException> { player.load(patternBomb) }.message)
+      .contains("ParticlesCompare")
+
+    // Prior valid document and rendered output must remain completely intact.
+    assertThat(player.snapshotState()[42]).isEqualTo(7.5f)
+    assertThat(player.renderFrame().frame.grid[0, 0]).isEqualTo(Cell("R"))
+  }
+
+  private fun writeMalformedParticleCompare(wb: WireBuffer, secondEquationCount: Int) {
+    wb.start(Operations.PARTICLE_COMPARE)
+    wb.writeInt(50)
+    wb.writeShort(0)
+    wb.writeFloat(0f)
+    wb.writeFloat(1f)
+    wb.writeInt(0)
+    wb.writeInt(0)
+    wb.writeInt(secondEquationCount)
+  }
+
+  @Test
+  fun load_validParticleCompareRawAndCompressed_decodesAndRetainsOperation() {
+    val validBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 320, height = 160)
+      ParticlesCompare.apply(
+        wb,
+        50,
+        0.toShort(),
+        0f,
+        10f,
+        floatArrayOf(1f, 2f),
+        arrayOf(floatArrayOf(3f), floatArrayOf(4f, 5f)),
+        arrayOf(floatArrayOf(6f), floatArrayOf(7f, 8f, 9f)),
+        intArrayOf(1, 2),
+        intArrayOf(1, 3),
+      )
+      ContainerEnd.apply(wb)
+      FloatConstant.apply(wb, 43, 9.25f)
+    }
+
+    val rawPlayer = TerminalDocumentPlayer(RecordingProfile())
+    rawPlayer.load(validBytes)
+    assertThat(rawPlayer.activeDocument!!.operations.filterIsInstance<ParticlesCompare>())
+      .hasSize(1)
+    assertThat(rawPlayer.snapshotState()[43]).isEqualTo(9.25f)
+
+    val compressedBytes = Header.compressDocument(validBytes, validBytes.size)
+    val compressedPlayer = TerminalDocumentPlayer(RecordingProfile())
+    compressedPlayer.load(compressedBytes)
+    assertThat(compressedPlayer.activeDocument!!.operations.filterIsInstance<ParticlesCompare>())
+      .hasSize(1)
+    assertThat(compressedPlayer.snapshotState()[43]).isEqualTo(9.25f)
+
+    // Negative control for PatternDefine wrapper: a valid Loom macro body containing
+    // ParticlesCompare must decode cleanly under PROFILE_ANDROIDX | PROFILE_EXPERIMENTAL.
+    val validPatternBytes = encodeDocument { wb ->
+      writeV8Header(
+        wb,
+        width = 320,
+        height = 160,
+        profiles = RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
+      )
+      val sizePos = PatternDefine.apply(wb, 100, intArrayOf())
+      ParticlesCompare.apply(
+        wb,
+        50,
+        0.toShort(),
+        0f,
+        10f,
+        floatArrayOf(1f),
+        arrayOf(floatArrayOf(2f)),
+        arrayOf(floatArrayOf(3f)),
+        intArrayOf(1),
+        intArrayOf(1),
+      )
+      ContainerEnd.apply(wb)
+      PatternDefine.applyEnd(wb, sizePos)
+      ContainerEnd.apply(wb)
+      PatternInflation.apply(wb, 100, intArrayOf())
+      ContainerEnd.apply(wb)
+      FloatConstant.apply(wb, 44, 11.5f)
+    }
+    val patternPlayer = TerminalDocumentPlayer(RecordingProfile())
+    patternPlayer.load(validPatternBytes)
+    assertThat(patternPlayer.activeDocument!!.operations.filterIsInstance<ParticlesCompare>())
+      .hasSize(1)
+    assertThat(patternPlayer.snapshotState()[44]).isEqualTo(11.5f)
   }
 
   private fun assertBaselineState(state: Map<Int, Any?>, expectedThemeColor: Int) {

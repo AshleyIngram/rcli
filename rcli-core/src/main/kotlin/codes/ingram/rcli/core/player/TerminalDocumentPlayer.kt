@@ -484,9 +484,15 @@ private fun validateHeaderPrefix(bytes: ByteArray) {
 private fun decodeDocument(bytes: ByteArray, clock: RemoteClock): CoreDocument {
   val decodeResult = runCatching {
     validateHeaderPrefix(bytes)
-    Header.readDirect(ByteArrayInputStream(bytes))
+    val header = Header.readDirect(ByteArrayInputStream(bytes))
     val wireBuffer = BoundsCheckedWireBuffer(bytes.copyOf())
-    val buffer = RemoteComposeBuffer().apply { setBuffer(wireBuffer) }
+    val apiLevel = Header.peekApiLevel(wireBuffer)
+    val profiles = if (apiLevel >= REMOTE_COMPOSE_API_LEVEL_V7) header.profiles else 0
+    val buffer =
+      RemoteComposeBuffer().apply {
+        setBuffer(wireBuffer)
+        installBoundsCheckedCompanionOperations(apiLevel = apiLevel, profiles = profiles)
+      }
     val decoded = CoreDocument(clock).apply { initFromBuffer(buffer) }
     val finalWireBuffer = buffer.buffer
     require(finalWireBuffer.index <= finalWireBuffer.size()) {
