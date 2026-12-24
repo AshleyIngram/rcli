@@ -36,6 +36,8 @@ internal class NamedVariableStore {
     FLOAT,
     INTEGER,
     BOOLEAN,
+    COLOR,
+    LONG,
     DATA,
   }
 
@@ -107,6 +109,15 @@ internal class NamedVariableStore {
     }
   }
 
+  fun reapplyPendingColorOverrides(applyOverride: (Int, OverrideValue) -> Unit) {
+    for ((name, slots) in pendingOverrides) {
+      val colorOverride = slots[OverrideSlot.COLOR] ?: continue
+      for (id in targetIdsFor(name, colorOverride)) {
+        applyOverride(id, colorOverride)
+      }
+    }
+  }
+
   fun entriesFor(name: String): List<NamedVariableEntry> = entriesByName[name]?.toList().orEmpty()
 
   fun hasPendingOverride(name: String): Boolean = pendingOverrides[name]?.isNotEmpty() == true
@@ -159,6 +170,8 @@ internal class NamedVariableStore {
       ClearKind.INTEGER,
       ClearKind.BOOLEAN ->
         override is OverrideValue.IntValue || override is OverrideValue.BooleanValue
+      ClearKind.COLOR -> override is OverrideValue.ColorValue
+      ClearKind.LONG -> override is OverrideValue.LongValue
       ClearKind.DATA -> override is OverrideValue.DataValue || override is OverrideValue.StringValue
     }
 
@@ -168,6 +181,8 @@ internal class NamedVariableStore {
       ClearKind.FLOAT -> varType == NamedVariable.FLOAT_TYPE
       ClearKind.INTEGER,
       ClearKind.BOOLEAN -> varType == NamedVariable.INT_TYPE
+      ClearKind.COLOR -> varType == NamedVariable.COLOR_TYPE
+      ClearKind.LONG -> varType == NamedVariable.LONG_TYPE
       ClearKind.DATA -> !isPrimitiveVarType(varType)
     }
 

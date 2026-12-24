@@ -141,12 +141,19 @@ class TerminalRemoteContextOverridesTest {
     val context = TerminalRemoteContext()
     val pixel = byteArrayOf(0xFF.toByte())
 
-    // 1. After clearNamedDataOverride when state holds non-bitmap data
+    // 1. While overridden with non-bitmap data getBitmap returns null; clearing restores baseline
+    // bitmap (or remains null when no baseline bitmap existed).
     context.loadBitmap(62, BitmapData.ENCODING_INLINE, BitmapData.TYPE_RAW8, 1, 1, pixel)
     context.loadVariableName("imgC", 62, NamedVariable.IMAGE_TYPE)
     context.setNamedDataOverride("imgC", "non-bitmap")
-    context.clearNamedDataOverride("imgC")
     assertThat(context.getBitmap(62)).isNull()
+    context.clearNamedDataOverride("imgC")
+    assertThat(context.getBitmap(62)).isEqualTo(DecodedBitmap(1, 1, intArrayOf(0xFFFFFFFF.toInt())))
+
+    context.loadVariableName("imgNoBase", 68, NamedVariable.IMAGE_TYPE)
+    context.setNamedDataOverride("imgNoBase", "non-bitmap")
+    context.clearNamedDataOverride("imgNoBase")
+    assertThat(context.getBitmap(68)).isNull()
 
     // 2. After loadText overwrites the same ID
     context.loadBitmap(63, BitmapData.ENCODING_INLINE, BitmapData.TYPE_RAW8, 1, 1, pixel)
