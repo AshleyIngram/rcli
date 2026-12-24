@@ -378,6 +378,12 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     private val invCellH = 4.0 / metrics.cellPixelHeight.toDouble()
     private val originDotX = clip.left.toDouble() * 2.0
     private val originDotY = clip.top.toDouble() * 4.0
+    private val maxTranslate = max(abs(matrix.m02.toDouble()), abs(matrix.m12.toDouble()))
+    private val maxLinear =
+      max(
+        max(abs(matrix.m00.toDouble()), abs(matrix.m01.toDouble())),
+        max(abs(matrix.m10.toDouble()), abs(matrix.m11.toDouble())),
+      )
 
     fun toDot(localX: Double, localY: Double): DoubleArray {
       val wx = mapXDouble(matrix, localX, localY)
@@ -396,7 +402,13 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     fun drawLocalSegment(lx0: Double, ly0: Double, lx1: Double, ly1: Double) {
       if (!allFiniteDoubles(lx0, ly0, lx1, ly1)) return
       val maxLocal = max(max(abs(lx0), abs(ly0)), max(abs(lx1), abs(ly1)))
-      if (maxLocal <= LARGE_COORD_THRESHOLD) {
+      val maxTerm = maxLinear * maxLocal
+      val withinFastPath =
+        maxLocal <= LARGE_COORD_THRESHOLD &&
+          maxTranslate <= LARGE_COORD_THRESHOLD &&
+          maxTerm.isFinite() &&
+          maxTerm <= LARGE_COORD_THRESHOLD
+      if (withinFastPath) {
         val p0 = toDot(lx0, ly0)
         val p1 = toDot(lx1, ly1)
         val finiteDots = allFiniteDoubles(p0[0], p0[1], p1[0], p1[1])
@@ -426,38 +438,32 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     }
 
     private fun toDotBigDecimal(localX: Double, localY: Double): Array<BigDecimal> {
-      val bx = BigDecimal.valueOf(localX)
-      val by = BigDecimal.valueOf(localY)
+      val bx = BigDecimal(localX)
+      val by = BigDecimal(localY)
       val wx =
-        BigDecimal.valueOf(matrix.m00.toDouble())
+        BigDecimal(matrix.m00.toDouble())
           .multiply(bx, HIGH_PRECISION_MC)
           .add(
-            BigDecimal.valueOf(matrix.m01.toDouble()).multiply(by, HIGH_PRECISION_MC),
+            BigDecimal(matrix.m01.toDouble()).multiply(by, HIGH_PRECISION_MC),
             HIGH_PRECISION_MC,
           )
-          .add(BigDecimal.valueOf(matrix.m02.toDouble()), HIGH_PRECISION_MC)
+          .add(BigDecimal(matrix.m02.toDouble()), HIGH_PRECISION_MC)
       val wy =
-        BigDecimal.valueOf(matrix.m10.toDouble())
+        BigDecimal(matrix.m10.toDouble())
           .multiply(bx, HIGH_PRECISION_MC)
           .add(
-            BigDecimal.valueOf(matrix.m11.toDouble()).multiply(by, HIGH_PRECISION_MC),
+            BigDecimal(matrix.m11.toDouble()).multiply(by, HIGH_PRECISION_MC),
             HIGH_PRECISION_MC,
           )
-          .add(BigDecimal.valueOf(matrix.m12.toDouble()), HIGH_PRECISION_MC)
+          .add(BigDecimal(matrix.m12.toDouble()), HIGH_PRECISION_MC)
       val invW =
-        BigDecimal.valueOf(2.0)
-          .divide(BigDecimal.valueOf(metrics.cellPixelWidth.toDouble()), HIGH_PRECISION_MC)
+        BigDecimal(2.0).divide(BigDecimal(metrics.cellPixelWidth.toDouble()), HIGH_PRECISION_MC)
       val invH =
-        BigDecimal.valueOf(4.0)
-          .divide(BigDecimal.valueOf(metrics.cellPixelHeight.toDouble()), HIGH_PRECISION_MC)
+        BigDecimal(4.0).divide(BigDecimal(metrics.cellPixelHeight.toDouble()), HIGH_PRECISION_MC)
       val dotX =
-        wx
-          .multiply(invW, HIGH_PRECISION_MC)
-          .subtract(BigDecimal.valueOf(originDotX), HIGH_PRECISION_MC)
+        wx.multiply(invW, HIGH_PRECISION_MC).subtract(BigDecimal(originDotX), HIGH_PRECISION_MC)
       val dotY =
-        wy
-          .multiply(invH, HIGH_PRECISION_MC)
-          .subtract(BigDecimal.valueOf(originDotY), HIGH_PRECISION_MC)
+        wy.multiply(invH, HIGH_PRECISION_MC).subtract(BigDecimal(originDotY), HIGH_PRECISION_MC)
       return arrayOf(dotX, dotY)
     }
 
@@ -527,10 +533,12 @@ private fun normalizeAngleDeg(angle: Double): Double =
   ((angle % FULL_CIRCLE_DEG) + FULL_CIRCLE_DEG) % FULL_CIRCLE_DEG
 
 private fun isScaleRelativeAxisAligned(matrix: Matrix2D): Boolean {
-  val diagScale = max(abs(matrix.m00.toDouble()), abs(matrix.m11.toDouble()))
-  return diagScale > 0.0 &&
-    abs(matrix.m01.toDouble()) <= AXIS_ALIGN_EPS * diagScale &&
-    abs(matrix.m10.toDouble()) <= AXIS_ALIGN_EPS * diagScale
+  val sx = abs(matrix.m00.toDouble())
+  val sy = abs(matrix.m11.toDouble())
+  return sx > 0.0 &&
+    sy > 0.0 &&
+    abs(matrix.m01.toDouble()) <= AXIS_ALIGN_EPS * sy &&
+    abs(matrix.m10.toDouble()) <= AXIS_ALIGN_EPS * sx
 }
 
 private fun allFiniteDoubles(vararg values: Double): Boolean {

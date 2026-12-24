@@ -24,6 +24,7 @@ import androidx.compose.remote.core.operations.Utils
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import androidx.compose.remote.core.operations.utilities.ArrayAccess
 import androidx.compose.remote.core.operations.utilities.DataMap
+import codes.ingram.rcli.ansi.canvas.BrailleCanvas
 import codes.ingram.rcli.core.context.TerminalRemoteContext
 import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellGrid
@@ -35,6 +36,7 @@ import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import com.google.common.truth.Truth.assertThat
+import kotlin.math.pow
 import org.junit.jupiter.api.Test
 
 class StandardVectorDrawerTest {
@@ -226,6 +228,100 @@ class StandardVectorDrawerTest {
     strokeHarness.paint.drawSector(16f, 16f, 112f, 112f, 0f, 0f)
     strokeHarness.paint.drawSector(112f, 16f, 16f, 112f, 0f, 90f)
     assertThat(strokeHarness.grid.snapshot()).isEqualTo(snap)
+  }
+
+  @Test
+  fun drawLine_exactBinaryHugeAndSuperScaledCoords_spansFullViewport() {
+    val color = 0xFF00FF88.toInt()
+
+    // Exact binary BigDecimal(double): translated (-2e20, 0) -> (0, 2e20) maps to y = x.
+    val translated = createHarness(columns = 10, rows = 5)
+    translated.applyPaint { setColor(color) }
+    translated.paint.translate(1e20f, -1e20f)
+    translated.paint.drawLine(-2e20f, 0f, 0f, 2e20f)
+    assertThat(brailleColumnSpan(translated.grid)).isAtLeast(5)
+    assertThat(countBrailleCells(translated.grid, CellRect(0, 0, 2, 2))).isGreaterThan(0)
+    assertThat(countBrailleCells(translated.grid, CellRect(8, 3, 10, 5))).isGreaterThan(0)
+
+    // Direct BrailleCanvas exact binary clipping along y = 2x through (0, 0).
+    val canvas = BrailleCanvas(columns = 10, rows = 5)
+    canvas.drawLine(-1e20f, -2e20f, 2e20f, 4e20f)
+    assertThat(canvas.getDot(0, 0)).isTrue()
+    assertThat(canvas.getDot(5, 10)).isTrue()
+    assertThat(canvas.getDot(9, 18)).isTrue()
+    assertThat(canvas.getDot(18, 0)).isFalse()
+
+    // Super-huge scale * coord > 10^64 requires 160-digit MathContext precision.
+    val superDiag = createHarness(columns = 10, rows = 5)
+    superDiag.applyPaint { setColor(color) }
+    superDiag.paint.scale(1e30f, 1e30f)
+    superDiag.paint.drawLine(-Float.MAX_VALUE, -Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
+    assertThat(brailleColumnSpan(superDiag.grid)).isAtLeast(5)
+
+    val superHoriz = createHarness(columns = 10, rows = 5)
+    superHoriz.applyPaint { setColor(color) }
+    superHoriz.paint.scale(1e35f, 1e35f)
+    superHoriz.paint.drawLine(-1e35f, 0f, 1e35f, 0f)
+    assertThat(countBrailleCells(superHoriz.grid, CellRect(0, 0, 10, 1))).isEqualTo(10)
+    assertThat(countBrailleCells(superHoriz.grid, CellRect(0, 1, 10, 5))).isEqualTo(0)
+  }
+
+  @Test
+  fun drawLine_hugeCancellingAffineTerms_rendersExactWorldDiagonal() {
+    val harness = createHarness(columns = 10, rows = 5)
+    harness.applyPaint { setColor(0xFF44FFAA.toInt()) }
+    // m00 = m01 = m11 = 2^35, m02 = 2^65; exact world segment (32, 32) -> (64, 64) across cols
+    // 4..8.
+    harness.paint.translate(2.0.pow(65).toFloat(), 0f)
+    harness.paint.matrixSkew(1f, 0f)
+    harness.paint.scale(2.0.pow(35).toFloat(), 2.0.pow(35).toFloat())
+    harness.paint.drawLine(
+      -2.0.pow(30).toFloat(),
+      2.0.pow(-30).toFloat(),
+      -2.0.pow(30).toFloat(),
+      2.0.pow(-29).toFloat(),
+    )
+
+    assertThat(countBrailleCells(harness.grid, CellRect(4, 2, 9, 5))).isAtLeast(4)
+    assertThat(countBrailleCells(harness.grid, CellRect(0, 0, 1, 5))).isEqualTo(0)
+  }
+
+  @Test
+  fun drawOvalArcSector_anisotropicShearedMatrix_matchesScaledReference() {
+    val color = 0xFFFFAA33.toInt()
+
+    fun renderAnisotropic(
+      scaleX: Float,
+      skewX: Float,
+      draw: (StandardPaintContext, Float) -> Unit,
+    ): CellGrid {
+      val harness = createHarness(columns = 16, rows = 8)
+      harness.applyPaint {
+        setStyle(PaintBundle.STYLE_STROKE)
+        setColor(color)
+      }
+      harness.paint.translate(64f, 64f)
+      if (skewX != 0f) harness.paint.matrixSkew(skewX, 0f)
+      harness.paint.scale(scaleX, 1f)
+      draw(harness.paint, 20f / scaleX)
+      return harness.grid
+    }
+
+    val ovalRef = renderAnisotropic(1e4f, 0.9f) { p, rx -> p.drawOval(-rx, -32f, rx, 32f) }
+    val ovalHigh = renderAnisotropic(1e5f, 0.9f) { p, rx -> p.drawOval(-rx, -32f, rx, 32f) }
+    val ovalUnsheared = renderAnisotropic(1e5f, 0f) { p, rx -> p.drawOval(-rx, -32f, rx, 32f) }
+    assertThat(ovalHigh.snapshot()).isEqualTo(ovalRef.snapshot())
+    assertThat(ovalHigh.snapshot()).isNotEqualTo(ovalUnsheared.snapshot())
+
+    val arcRef = renderAnisotropic(1e4f, 0.9f) { p, rx -> p.drawArc(-rx, -32f, rx, 32f, 0f, 180f) }
+    val arcHigh = renderAnisotropic(1e5f, 0.9f) { p, rx -> p.drawArc(-rx, -32f, rx, 32f, 0f, 180f) }
+    assertThat(arcHigh.snapshot()).isEqualTo(arcRef.snapshot())
+
+    val secRef =
+      renderAnisotropic(1e4f, 0.9f) { p, rx -> p.drawSector(-rx, -32f, rx, 32f, 0f, 90f) }
+    val secHigh =
+      renderAnisotropic(1e5f, 0.9f) { p, rx -> p.drawSector(-rx, -32f, rx, 32f, 0f, 90f) }
+    assertThat(secHigh.snapshot()).isEqualTo(secRef.snapshot())
   }
 }
 
@@ -763,6 +859,20 @@ class StandardPathAndCurvedTextTest {
     val unionData = StandardPathCodec.combinePathData(p1, p2NoMove, PathCombine.OP_UNION)
     assertThat(unionData).isNotNull()
     assertThat(StandardPathCodec.parseContours(unionData!!)).hasSize(2)
+
+    // Leading CLOSE_NAN in path2 is skipped so no spurious origin dot is emitted and p1 stays open.
+    val closeOnly = floatArrayOf(PathData.CLOSE_NAN)
+    val unionClose = StandardPathCodec.combinePathData(p1, closeOnly, PathCombine.OP_UNION)
+    assertThat(unionClose).isEqualTo(p1)
+    val closeHarness = createHarness(columns = 12, rows = 5)
+    closeHarness.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(0xFFFFAA33.toInt())
+    }
+    closeHarness.context.loadPathData(1, 0, unionClose!!)
+    closeHarness.paint.drawPath(1, 0f, 1f)
+    assertThat(closeHarness.grid[0, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(countBrailleCells(closeHarness.grid, CellRect(9, 1, 12, 2))).isGreaterThan(0)
   }
 
   @Test

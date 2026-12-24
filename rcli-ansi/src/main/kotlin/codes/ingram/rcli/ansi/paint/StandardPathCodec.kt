@@ -104,9 +104,15 @@ internal object StandardPathCodec {
     path2: FloatArray,
     len2: Int,
   ): FloatArray? {
-    val needsMovePrefix = len2 > 0 && decodeVerb(path2[0]) != PathData.MOVE
+    var start2 = 0
+    while (start2 < len2 && decodeVerb(path2[start2]) == PathData.CLOSE) {
+      start2++
+    }
+    if (start2 >= len2) return path1.copyOf(len1)
+    val tailLen2 = len2 - start2
+    val needsMovePrefix = decodeVerb(path2[start2]) != PathData.MOVE
     val prefixLen = if (needsMovePrefix) MOVE_STRIDE else 0
-    val total = len1 + prefixLen + len2
+    val total = len1 + prefixLen + tailLen2
     if (total > MAX_PATH_FLOATS) return null
     return FloatArray(total).also { out ->
       path1.copyInto(out, 0, 0, len1)
@@ -115,7 +121,7 @@ internal object StandardPathCodec {
         out[len1 + 1] = 0f
         out[len1 + 2] = 0f
       }
-      path2.copyInto(out, len1 + prefixLen, 0, len2)
+      path2.copyInto(out, len1 + prefixLen, start2, len2)
     }
   }
 
