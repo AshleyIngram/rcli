@@ -131,7 +131,11 @@ internal class TextInputController : TextInputSupport {
   ): TextInputKeyOutcome =
     when (code) {
       is KeyCode.Char -> {
-        insertText(session, text, String(Character.toChars(code.codePoint)))
+        if (code.codePoint == '\n'.code || code.codePoint == '\r'.code) {
+          handleEnter(session, text)
+        } else {
+          insertText(session, text, String(Character.toChars(code.codePoint)))
+        }
         TextInputKeyOutcome.CONSUMED
       }
       KeyCode.Enter -> {

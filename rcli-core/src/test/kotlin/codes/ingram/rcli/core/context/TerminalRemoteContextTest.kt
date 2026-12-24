@@ -613,6 +613,51 @@ class TerminalRemoteContextTest {
     document.touchDown(context, 12f, 34f)
     assertThat(listener.downCoords).isEqualTo(12f to 34f)
   }
+
+  @Test
+  fun clearNamedOverrides_withoutManualReload_restoresBaselinesAndNotifiesListeners() {
+    val context = TerminalRemoteContext()
+    val colorListener = RecordingVariableSupport()
+    val longListener = RecordingVariableSupport()
+    val floatListener = RecordingVariableSupport()
+
+    context.loadVariableName("c", 900, NamedVariable.COLOR_TYPE)
+    context.loadVariableName("l", 901, NamedVariable.LONG_TYPE)
+    context.loadVariableName("f", 902, NamedVariable.FLOAT_TYPE)
+    context.loadColor(900, 0xFF112233.toInt())
+    LongConstant(901, 42L).apply(context)
+    context.loadFloat(902, -0.0f)
+
+    context.listensTo(900, colorListener)
+    context.listensTo(901, longListener)
+    context.listensTo(902, floatListener)
+
+    context.setNamedColorOverride("c", 0xFFFF0000.toInt())
+    context.setNamedLong("l", 999L)
+    context.setNamedFloatOverride("f", 0.0f)
+    val colorDirtyBeforeClear = colorListener.dirtyCount
+    val longDirtyBeforeClear = longListener.dirtyCount
+    val floatDirtyBeforeClear = floatListener.dirtyCount
+
+    context.clearNamedColorOverride("c")
+    context.clearNamedLongOverride("l")
+    context.clearNamedFloatOverride("f")
+
+    assertThat(context.getColor(900)).isEqualTo(0xFF112233.toInt())
+    assertThat(context.getLong(901)).isEqualTo(42L)
+    assertThat(context.getFloat(902).toRawBits()).isEqualTo((-0.0f).toRawBits())
+    assertThat(colorListener.dirtyCount).isGreaterThan(colorDirtyBeforeClear)
+    assertThat(longListener.dirtyCount).isGreaterThan(longDirtyBeforeClear)
+    assertThat(floatListener.dirtyCount).isGreaterThan(floatDirtyBeforeClear)
+
+    // Negative control: clearVariables() clears captured baselines so old values are not
+    // resurrected.
+    context.clearVariables()
+    context.loadVariableName("l", 901, NamedVariable.LONG_TYPE)
+    context.setNamedLong("l", 777L)
+    context.clearNamedLongOverride("l")
+    assertThat(context.getLong(901)).isEqualTo(777L)
+  }
 }
 
 private class RecordingTouchListener : TouchListener {

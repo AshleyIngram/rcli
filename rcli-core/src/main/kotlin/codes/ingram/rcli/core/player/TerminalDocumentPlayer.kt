@@ -102,11 +102,21 @@ public class TerminalDocumentPlayer(
       override.applyTo(name, newContext)
     }
 
-    newDocument.initializeContext(newContext)
-    if (activeMetrics != null) {
-      applyViewportGeometry(newContext, activeMetrics)
+    val initResult = runCatching {
+      newDocument.initializeContext(newContext)
+      if (activeMetrics != null) {
+        applyViewportGeometry(newContext, activeMetrics)
+      }
+      applyThemeToLoadedDocument(newDocument, newContext, mappedTheme)
     }
-    applyThemeToLoadedDocument(newDocument, newContext, mappedTheme)
+    val initFailure = initResult.exceptionOrNull()
+    if (initFailure != null) {
+      if (initFailure is Error) throw initFailure
+      throw IllegalArgumentException(
+        "Malformed RemoteCompose document: ${initFailure.message}",
+        initFailure,
+      )
+    }
 
     resetPreviousSessionState()
     document = newDocument
@@ -169,6 +179,9 @@ public class TerminalDocumentPlayer(
     val activeContext = context ?: return
     if (previous != null && previous.channel != override.channel) {
       previous.clearFrom(name, activeContext)
+      if (previous.channel == OverrideChannel.COLOR) {
+        document?.let { applyThemeToLoadedDocument(it, activeContext, theme.toRemoteTheme()) }
+      }
     }
     override.applyTo(name, activeContext)
   }
@@ -178,8 +191,9 @@ public class TerminalDocumentPlayer(
    *
    * Immediately clears the matching typed override channel on the active context across all
    * supported types (`String`, `Float`, `Int`, `Boolean`, `Long`, `TerminalColor.Rgb`, and
-   * `DecodedBitmap`) and removes [name] from stored overrides so subsequent [load] calls do not
-   * re-apply it.
+   * `DecodedBitmap`), restores any captured document baseline value (and active theme color for
+   * `ColorTheme` variables), and removes [name] from stored overrides so subsequent [load] calls do
+   * not re-apply it.
    *
    * @throws IllegalArgumentException if [name] is blank.
    */
@@ -188,6 +202,9 @@ public class TerminalDocumentPlayer(
     val removed = variableOverrides.remove(name) ?: return
     val activeContext = context ?: return
     removed.clearFrom(name, activeContext)
+    if (removed.channel == OverrideChannel.COLOR) {
+      document?.let { applyThemeToLoadedDocument(it, activeContext, theme.toRemoteTheme()) }
+    }
   }
 
   /**
@@ -468,11 +485,13 @@ private fun decodeDocument(bytes: ByteArray, clock: RemoteClock): CoreDocument {
   val decodeResult = runCatching {
     validateHeaderPrefix(bytes)
     Header.readDirect(ByteArrayInputStream(bytes))
-    val buffer = RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(bytes))
+    val wireBuffer = BoundsCheckedWireBuffer(bytes.copyOf())
+    val buffer = RemoteComposeBuffer().apply { setBuffer(wireBuffer) }
     val decoded = CoreDocument(clock).apply { initFromBuffer(buffer) }
-    val wireBuffer = buffer.buffer
-    require(wireBuffer.index <= wireBuffer.size()) {
-      "Truncated RemoteCompose stream: read index ${wireBuffer.index} > size ${wireBuffer.size()}"
+    val finalWireBuffer = buffer.buffer
+    require(finalWireBuffer.index <= finalWireBuffer.size()) {
+      "Truncated RemoteCompose stream: read index ${finalWireBuffer.index} > " +
+        "size ${finalWireBuffer.size()}"
     }
     decoded
   }

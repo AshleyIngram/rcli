@@ -4,6 +4,7 @@ import androidx.compose.remote.core.RemoteClock
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.TouchListener
 import androidx.compose.remote.core.VariableSupport
+import androidx.compose.remote.core.operations.BitmapData
 import androidx.compose.remote.core.operations.FloatExpression
 import androidx.compose.remote.core.operations.ShaderData
 import androidx.compose.remote.core.operations.utilities.ArrayAccess
@@ -49,6 +50,8 @@ public class TerminalRemoteContext(
     FONT,
   }
 
+  private data class BaselineData(val value: Any, val kind: StateKind)
+
   private val namedVariables = NamedVariableStore()
   private val fonts: MutableMap<Int, ByteArray> = HashMap()
   private val trackedKinds: MutableMap<Int, StateKind> = HashMap()
@@ -56,6 +59,11 @@ public class TerminalRemoteContext(
   private val lockedIntOverrides: MutableSet<Int> = HashSet()
   private val lockedDataOverrides: MutableSet<Int> = HashSet()
   private val overriddenLongs: MutableMap<Int, Long> = HashMap()
+  private val baselineFloats: MutableMap<Int, Float> = HashMap()
+  private val baselineInts: MutableMap<Int, Int> = HashMap()
+  private val baselineColors: MutableMap<Int, Int> = HashMap()
+  private val baselineLongs: MutableMap<Int, Long> = HashMap()
+  private val baselineData: MutableMap<Int, BaselineData> = HashMap()
 
   init {
     mRemoteComposeState.setContext(this)
@@ -104,6 +112,7 @@ public class TerminalRemoteContext(
   override fun loadColor(id: Int, color: Int) {
     if (isInvalidMapKey(id)) return
     ensureStateContext()
+    baselineColors[id] = color
     mRemoteComposeState.updateColor(id, color)
     trackedKinds[id] = StateKind.COLOR
   }
@@ -117,13 +126,22 @@ public class TerminalRemoteContext(
 
   internal fun clearNamedColorOverride(colorName: String) {
     ensureStateContext()
-    var clearedRegisteredColor = false
-    namedVariables.clearOverride(colorName, ClearKind.COLOR, ::applyNamedOverride) { _ ->
-      clearedRegisteredColor = true
+    val clearedIds = ArrayList<Int>()
+    namedVariables.clearOverride(colorName, ClearKind.COLOR, ::applyNamedOverride) { id ->
+      clearedIds.add(id)
     }
-    if (clearedRegisteredColor) {
+    if (clearedIds.isNotEmpty()) {
       mRemoteComposeState.clearColorOverride()
       namedVariables.reapplyPendingColorOverrides(::applyNamedOverride)
+      for (id in clearedIds) {
+        val baseline = baselineColors[id]
+        if (baseline != null) {
+          mRemoteComposeState.updateColor(id, baseline)
+          trackedKinds[id] = StateKind.COLOR
+        } else {
+          markVariableDirty(id)
+        }
+      }
     }
   }
 
@@ -245,6 +263,7 @@ public class TerminalRemoteContext(
     if (isInvalidMapKey(id)) return
     ensureStateContext()
     if (value is LongConstant) {
+      baselineLongs[id] = value.value
       val overridden = overriddenLongs[id]
       val stored = if (overridden != null) LongConstant(id, overridden) else value
       updateStateObject(id, stored)
@@ -252,7 +271,7 @@ public class TerminalRemoteContext(
       return
     }
     updateStateObject(id, value)
-    if (value !is FontInfo) {
+    if (value !is FontInfo && (value !is BitmapData || id !in lockedDataOverrides)) {
       trackedKinds[id] = StateKind.OBJECT
     }
   }
@@ -273,8 +292,11 @@ public class TerminalRemoteContext(
   ) {
     if (bitmap == null || isInvalidMapKey(imageId)) return
     ensureStateContext()
-    if (imageId in lockedDataOverrides) return
     val decoded = bitmapLoader.decode(encoding, type, width, height, bitmap) ?: return
+    if (isWithinOverrideBounds(imageId)) {
+      baselineData[imageId] = BaselineData(decoded, StateKind.DATA)
+    }
+    if (imageId in lockedDataOverrides) return
     if (!mRemoteComposeState.containsId(imageId) || !isWithinOverrideBounds(imageId)) {
       mRemoteComposeState.cacheData(imageId, decoded)
     } else {
@@ -300,6 +322,9 @@ public class TerminalRemoteContext(
   protected override fun onLoadText(id: Int, text: String?) {
     if (text == null || isInvalidMapKey(id)) return
     ensureStateContext()
+    if (isWithinOverrideBounds(id)) {
+      baselineData[id] = BaselineData(text, StateKind.TEXT)
+    }
     if (id in lockedDataOverrides) return
     if (!mRemoteComposeState.containsId(id) || !isWithinOverrideBounds(id)) {
       mRemoteComposeState.cacheData(id, text)
@@ -316,6 +341,7 @@ public class TerminalRemoteContext(
   override fun loadFloat(id: Int, value: Float) {
     if (!isWithinOverrideBounds(id)) return
     ensureStateContext()
+    baselineFloats[id] = value
     if (id in lockedFloatOverrides) return
     mRemoteComposeState.updateFloat(id, value)
     trackedKinds[id] = StateKind.FLOAT
@@ -335,6 +361,7 @@ public class TerminalRemoteContext(
   override fun loadInteger(id: Int, value: Int) {
     if (!isWithinOverrideBounds(id)) return
     ensureStateContext()
+    baselineInts[id] = value
     if (id in lockedIntOverrides) return
     mRemoteComposeState.updateInteger(id, value)
     trackedKinds[id] = StateKind.INTEGER
@@ -447,6 +474,11 @@ public class TerminalRemoteContext(
     lockedIntOverrides.clear()
     lockedDataOverrides.clear()
     overriddenLongs.clear()
+    baselineFloats.clear()
+    baselineInts.clear()
+    baselineColors.clear()
+    baselineLongs.clear()
+    baselineData.clear()
   }
 
   private fun applyNamedOverride(id: Int, override: OverrideValue) {
@@ -493,6 +525,11 @@ public class TerminalRemoteContext(
     ensureStateContext()
     lockedDataOverrides.remove(id)
     mRemoteComposeState.clearDataOverride(id)
+    val baseline = baselineData[id]
+    if (baseline != null) {
+      mRemoteComposeState.updateData(id, baseline.value)
+      trackedKinds[id] = baseline.kind
+    }
   }
 
   private fun clearIntegerOverrideInternal(id: Int) {
@@ -500,6 +537,11 @@ public class TerminalRemoteContext(
     ensureStateContext()
     lockedIntOverrides.remove(id)
     mRemoteComposeState.clearIntegerOverride(id)
+    val baseline = baselineInts[id]
+    if (baseline != null) {
+      mRemoteComposeState.updateInteger(id, baseline)
+      trackedKinds[id] = StateKind.INTEGER
+    }
   }
 
   private fun clearFloatOverrideInternal(id: Int) {
@@ -507,12 +549,26 @@ public class TerminalRemoteContext(
     ensureStateContext()
     lockedFloatOverrides.remove(id)
     mRemoteComposeState.clearFloatOverride(id)
+    val baseline = baselineFloats[id]
+    if (baseline != null) {
+      mRemoteComposeState.updateFloat(id, baseline)
+      if (mRemoteComposeState.getFloat(id).toRawBits() != baseline.toRawBits()) {
+        mRemoteComposeState.cacheFloat(id, baseline)
+      }
+      trackedKinds[id] = StateKind.FLOAT
+    }
   }
 
   private fun clearLongOverrideInternal(id: Int) {
     if (isInvalidMapKey(id)) return
     ensureStateContext()
     overriddenLongs.remove(id)
+    val baseline = baselineLongs[id]
+    if (baseline != null) {
+      updateStateObject(id, LongConstant(id, baseline))
+      trackedKinds[id] = StateKind.LONG
+    }
+    markVariableDirty(id)
   }
 
   private fun primeIntegerOverrideSilently(id: Int, value: Int) {
@@ -553,6 +609,11 @@ public class TerminalRemoteContext(
       lockedIntOverrides.clear()
       lockedDataOverrides.clear()
       overriddenLongs.clear()
+      baselineFloats.clear()
+      baselineInts.clear()
+      baselineColors.clear()
+      baselineLongs.clear()
+      baselineData.clear()
       fonts.clear()
       trackedKinds.clear()
       mRemoteComposeState.setContext(this)

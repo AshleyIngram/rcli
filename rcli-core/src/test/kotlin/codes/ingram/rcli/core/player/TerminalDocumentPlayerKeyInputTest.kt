@@ -380,4 +380,87 @@ class TerminalDocumentPlayerKeyInputTest {
       .isTrue()
     assertThat(secondSession.isActive).isFalse()
   }
+
+  @Test
+  fun dispatchKey_charNewlineAndCarriageReturn_commitsSingleLineAndInsertsOnMultiline() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val bytes = encodeDocument { wb ->
+      writeV8Header(
+        wb,
+        width = 160,
+        height = 128,
+        profiles = RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
+      )
+      TextData.apply(wb, 42, "")
+      TextData.apply(wb, 43, "")
+      RootLayoutComponent.apply(wb, 1)
+      ColumnLayout.apply(wb, 2, -1, 0, 0, 0f)
+      LayoutComponentContent.apply(wb, 3)
+
+      // Single-line field at y=[0..32)
+      TextInputLayout.apply(
+        wb,
+        10,
+        -1,
+        42,
+        0,
+        0,
+        TextInputLayout.FLAG_SINGLE_LINE,
+        0,
+        0,
+        0,
+        0,
+      )
+      WidthModifierOperation.apply(wb, 0, 120f)
+      HeightModifierOperation.apply(wb, 0, 32f)
+      ContainerEnd.apply(wb)
+
+      // Multi-line field at y=[32..64)
+      TextInputLayout.apply(wb, 20, -1, 43, 0, 0, 0, 0, 0, 0, 0)
+      WidthModifierOperation.apply(wb, 0, 120f)
+      HeightModifierOperation.apply(wb, 0, 32f)
+      ContainerEnd.apply(wb)
+
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+    }
+
+    player.setViewport(TerminalMetrics(columns = 20, rows = 8))
+    player.load(bytes)
+    player.renderFrame()
+
+    val singleLine = player.activeDocument!!.getComponent(10) as TextInputLayout
+    val multiLine = player.activeDocument!!.getComponent(20) as TextInputLayout
+
+    // Single-line field: KeyCode.Char('\n') ends session without inserting a newline.
+    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 1))
+    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1))
+    val session1 = checkNotNull(singleLine.session)
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('A'.code)))).isTrue()
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('\n'.code)))).isTrue()
+    assertThat(session1.isActive).isFalse()
+    assertThat(player.activeContext!!.getText(42)).isEqualTo("A")
+
+    // Single-line field: KeyCode.Char('\r') also ends session without inserting a CR/newline.
+    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 1))
+    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1))
+    val session2 = checkNotNull(singleLine.session)
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('B'.code)))).isTrue()
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('\r'.code)))).isTrue()
+    assertThat(session2.isActive).isFalse()
+    assertThat(player.activeContext!!.getText(42)).isEqualTo("AB")
+
+    // Negative control: multi-line field keeps session active and normalizes '\n' / '\r' to "\n".
+    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 3))
+    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 3))
+    val multiSession = checkNotNull(multiLine.session)
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('X'.code)))).isTrue()
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('\n'.code)))).isTrue()
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('Y'.code)))).isTrue()
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('\r'.code)))).isTrue()
+    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('Z'.code)))).isTrue()
+    assertThat(multiSession.isActive).isTrue()
+    assertThat(player.activeContext!!.getText(43)).isEqualTo("X\nY\nZ")
+  }
 }
