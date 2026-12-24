@@ -13,6 +13,7 @@ import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.UnderlineStyle
 import com.ibm.icu.lang.UCharacter
 import com.ibm.icu.text.Bidi
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -34,6 +35,23 @@ internal object StandardPaintSupport {
     }
     return true
   }
+
+  /**
+   * Returns `true` when [matrix] is singular (determinant is `0.0` or non-finite in `Double`
+   * precision), such as under zero scaling along either axis.
+   */
+  fun isSingular(matrix: Matrix2D): Boolean {
+    val det =
+      matrix.m00.toDouble() * matrix.m11.toDouble() - matrix.m01.toDouble() * matrix.m10.toDouble()
+    return !det.isFinite() || det == 0.0
+  }
+
+  /**
+   * Converts a continuous pixel coordinate to a 0-based cell index via floor division, snapping
+   * values within Float32 rounding tolerance of an integer cell boundary upward so non-integer
+   * [TerminalMetrics] multiples do not suffer off-by-one drift.
+   */
+  fun pxToCell(pixel: Float, cellSize: Float): Int = floorDivSaturating(pixel, cellSize)
 
   /**
    * Resolves the effective foreground/fill color from [paint] by combining base color alpha with
@@ -195,15 +213,25 @@ internal object StandardPaintSupport {
   }
 }
 
-private fun floorDivSaturating(value: Float, divisor: Float): Int =
-  floor(value.toDouble() / divisor.toDouble())
-    .coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
-    .toInt()
+private const val CELL_SNAP_EPSILON: Double = 1e-5
+private const val MAX_CELL_SNAP_EPSILON: Double = 1e-2
 
-private fun ceilDivSaturating(value: Float, divisor: Float): Int =
-  ceil(value.toDouble() / divisor.toDouble())
-    .coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
-    .toInt()
+private fun cellSnapEpsilon(scaled: Double): Double =
+  minOf(CELL_SNAP_EPSILON * maxOf(1.0, abs(scaled)), MAX_CELL_SNAP_EPSILON)
+
+private fun floorDivSaturating(value: Float, divisor: Float): Int {
+  if (value.isNaN()) return 0
+  val scaled = value.toDouble() / divisor.toDouble()
+  val eps = cellSnapEpsilon(scaled)
+  return floor(scaled + eps).coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble()).toInt()
+}
+
+private fun ceilDivSaturating(value: Float, divisor: Float): Int {
+  if (value.isNaN()) return 0
+  val scaled = value.toDouble() / divisor.toDouble()
+  val eps = cellSnapEpsilon(scaled)
+  return ceil(scaled - eps).coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble()).toInt()
+}
 
 private fun lowerBound(offsets: IntArray, target: Int): Int {
   var low = 0

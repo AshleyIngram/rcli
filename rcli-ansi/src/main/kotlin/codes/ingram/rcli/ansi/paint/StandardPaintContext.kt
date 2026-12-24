@@ -11,7 +11,6 @@ import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.paint.MatrixStack
 import codes.ingram.rcli.core.paint.PaintStateStack
-import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import java.util.HashMap
@@ -54,10 +53,20 @@ class StandardPaintContext(
     paintStateStack.replace(this, paintBundle)
   }
 
+  /**
+   * Resets transform, clip, and paint stacks back to their root state.
+   *
+   * Safe and idempotent even if `surface.grid.reset()` was called beforehand after a frame with
+   * unbalanced clips.
+   */
   override fun reset() {
     while (currentClipDepth > 0) {
-      surface.grid.popClip()
-      currentClipDepth--
+      try {
+        surface.grid.popClip()
+        currentClipDepth--
+      } catch (_: IllegalStateException) {
+        currentClipDepth = 0
+      }
     }
     clipDepthStack.clear()
     matrixStack.reset()
@@ -85,7 +94,7 @@ class StandardPaintContext(
 
   override fun matrixTranslate(translateX: Float, translateY: Float) {
     if (!StandardPaintSupport.allFinite(translateX, translateY)) return
-    matrixStack.translate(translateX, translateY)
+    tryUpdateMatrix { matrixStack.translate(translateX, translateY) }
   }
 
   override fun scale(scaleX: Float, scaleY: Float) {
@@ -94,17 +103,17 @@ class StandardPaintContext(
 
   override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) {
     if (!StandardPaintSupport.allFinite(scaleX, scaleY, centerX, centerY)) return
-    matrixStack.scale(scaleX, scaleY, centerX, centerY)
+    tryUpdateMatrix { matrixStack.scale(scaleX, scaleY, centerX, centerY) }
   }
 
   override fun matrixRotate(rotate: Float, pivotX: Float, pivotY: Float) {
     if (!StandardPaintSupport.allFinite(rotate, pivotX, pivotY)) return
-    matrixStack.rotate(rotate, pivotX, pivotY)
+    tryUpdateMatrix { matrixStack.rotate(rotate, pivotX, pivotY) }
   }
 
   override fun matrixSkew(skewX: Float, skewY: Float) {
     if (!StandardPaintSupport.allFinite(skewX, skewY)) return
-    matrixStack.skew(skewX, skewY)
+    tryUpdateMatrix { matrixStack.skew(skewX, skewY) }
   }
 
   override fun clipRect(left: Float, top: Float, right: Float, bottom: Float) {
@@ -145,7 +154,7 @@ class StandardPaintContext(
     radiusY: Float,
   ) {
     if (!StandardPaintSupport.allFinite(radiusX, radiusY)) return
-    val rounded = radiusX > 0f || radiusY > 0f
+    val rounded = radiusX > 0f && radiusY > 0f
     paintRectangle(left = left, top = top, right = right, bottom = bottom, rounded = rounded)
   }
 
@@ -187,7 +196,11 @@ class StandardPaintContext(
     y: Float,
     rtl: Boolean,
   ) {
-    if (!StandardPaintSupport.allFinite(x, y)) return
+    if (
+      !StandardPaintSupport.allFinite(x, y) || StandardPaintSupport.isSingular(matrixStack.current)
+    ) {
+      return
+    }
     val fg = StandardPaintSupport.resolveEffectiveColor(paintStateStack.current) ?: return
     val rawText = getText(textID) ?: return
     val sliced = UnicodeTextMeasurer.sliceText(rawText, start, end)
@@ -197,18 +210,18 @@ class StandardPaintContext(
     val matrix = matrixStack.current
     val mappedX = matrix.mapX(x, topY)
     val mappedY = matrix.mapY(x, topY)
-    if (!StandardPaintSupport.allFinite(mappedX, mappedY)) return
-
-    val graphemes =
-      StandardPaintSupport.reorderForDisplay(UnicodeTextMeasurer.graphemes(sliced), rtl)
-    StandardPaintSupport.paintGraphemeRow(
-      grid = surface.grid,
-      startCol = metrics.pxToCol(mappedX),
-      row = metrics.pxToRow(mappedY),
-      graphemes = graphemes,
-      fg = fg,
-      attrs = StandardPaintSupport.resolveTextAttrs(paintStateStack.current),
-    )
+    if (StandardPaintSupport.allFinite(mappedX, mappedY)) {
+      val graphemes =
+        StandardPaintSupport.reorderForDisplay(UnicodeTextMeasurer.graphemes(sliced), rtl)
+      StandardPaintSupport.paintGraphemeRow(
+        grid = surface.grid,
+        startCol = StandardPaintSupport.pxToCell(mappedX, metrics.cellPixelWidth),
+        row = StandardPaintSupport.pxToCell(mappedY, metrics.cellPixelHeight),
+        graphemes = graphemes,
+        fg = fg,
+        attrs = StandardPaintSupport.resolveTextAttrs(paintStateStack.current),
+      )
+    }
   }
 
   @Suppress("LongParameterList") // Mandatory 17-param override of PaintContext.layoutComplexText
@@ -254,7 +267,8 @@ class StandardPaintContext(
   }
 
   override fun drawComplexText(textLayout: RcPlatformServices.ComputedTextLayout?) {
-    if (textLayout !is TerminalTextLayout) return
+    val matrix = matrixStack.current
+    if (textLayout !is TerminalTextLayout || StandardPaintSupport.isSingular(matrix)) return
     val paint = paintStateStack.current
     val fg = StandardPaintSupport.resolveEffectiveColor(paint) ?: return
     val attrs =
@@ -263,7 +277,6 @@ class StandardPaintContext(
         underline = textLayout.useUnderline,
         strikethrough = textLayout.strikethrough,
       )
-    val matrix = matrixStack.current
     for (lineIndex in textLayout.lines.indices) {
       val line = textLayout.lines[lineIndex]
       if (line.graphemes.isNotEmpty()) {
@@ -274,8 +287,8 @@ class StandardPaintContext(
         if (StandardPaintSupport.allFinite(mappedX, mappedY)) {
           StandardPaintSupport.paintGraphemeRow(
             grid = surface.grid,
-            startCol = metrics.pxToCol(mappedX),
-            row = metrics.pxToRow(mappedY),
+            startCol = StandardPaintSupport.pxToCell(mappedX, metrics.cellPixelWidth),
+            row = StandardPaintSupport.pxToCell(mappedY, metrics.cellPixelHeight),
             graphemes = line.graphemes,
             fg = fg,
             attrs = attrs,
@@ -303,7 +316,7 @@ class StandardPaintContext(
         right = right,
         bottom = bottom,
       )
-    if (cellRect == CellRect.EMPTY || cellRect.isEmpty) return
+    if (cellRect.isEmpty) return
 
     when (paint.style) {
       PaintBundle.STYLE_STROKE -> {
@@ -327,6 +340,14 @@ class StandardPaintContext(
       else -> {
         BoxDrawingPainter.fillRect(grid = surface.grid, rect = cellRect, bg = color)
       }
+    }
+  }
+
+  private inline fun tryUpdateMatrix(mutation: () -> Unit) {
+    try {
+      mutation()
+    } catch (_: IllegalArgumentException) {
+      // Overflowing finite transforms leave matrixStack.current intact.
     }
   }
 

@@ -147,7 +147,7 @@ class StandardPaintContextTest {
 
   @Test
   fun drawRoundRect_positiveVsZeroRadiiAndInvalidInputs_choosesRoundedOrSharp() {
-    val harness = createHarness(columns = 12, rows = 4)
+    val harness = createHarness(columns = 16, rows = 8)
     harness.applyPaint {
       setStyle(PaintBundle.STYLE_STROKE)
       setColor(0xFF88CCFF.toInt())
@@ -160,15 +160,23 @@ class StandardPaintContextTest {
     assertThat(harness.grid[0, 2].grapheme).isEqualTo("╰")
     assertThat(harness.grid[3, 2].grapheme).isEqualTo("╯")
 
-    // Zero radii fall back to SHARP (or HEAVY when strokeWidth >= 3f).
+    // Zero or single-axis non-positive radii fall back to SHARP (matches Canvas.drawRoundRect).
     harness.paint.drawRoundRect(40f, 0f, 72f, 48f, 0f, 0f)
     assertThat(harness.grid[5, 0].grapheme).isEqualTo("┌")
     assertThat(harness.grid[8, 2].grapheme).isEqualTo("┘")
 
+    harness.paint.drawRoundRect(80f, 0f, 112f, 48f, 4f, 0f)
+    assertThat(harness.grid[10, 0].grapheme).isEqualTo("┌")
+    assertThat(harness.grid[13, 2].grapheme).isEqualTo("┘")
+
+    harness.paint.drawRoundRect(0f, 64f, 32f, 112f, -4f, 4f)
+    assertThat(harness.grid[0, 4].grapheme).isEqualTo("┌")
+    assertThat(harness.grid[3, 6].grapheme).isEqualTo("┘")
+
     // Negative control: non-finite radii produce a no-op.
     val snapshot = harness.grid.snapshot()
-    harness.paint.drawRoundRect(0f, 0f, 96f, 64f, Float.NaN, 4f)
-    harness.paint.drawRoundRect(0f, 0f, 96f, 64f, 4f, Float.POSITIVE_INFINITY)
+    harness.paint.drawRoundRect(0f, 0f, 128f, 128f, Float.NaN, 4f)
+    harness.paint.drawRoundRect(0f, 0f, 128f, 128f, 4f, Float.POSITIVE_INFINITY)
     assertThat(harness.grid.snapshot()).isEqualTo(snapshot)
   }
 
@@ -198,20 +206,28 @@ class StandardPaintContextTest {
     harness.paint.drawRect(0f, 0f, 80f, 80f) // clipped strictly to cols 3..7, rows 2..4
 
     harness.paint.saveLayer(0f, 0f, 48f, 64f)
+    // Shift origin to (40, 32) = (col 5, row 2); T(40, 32) * S(2, 1) * R(90) maps (x, y) to
+    // (40 - 2y, 32 + x), so local (0, 0, 16, 8) clips strictly to cols 3..5, row 2.
+    harness.paint.translate(24f, 16f)
     harness.paint.scale(2f, 1f)
     harness.paint.matrixRotate(90f, 0f, 0f)
-    harness.paint.clipRect(-32f, -32f, 32f, 32f)
+    harness.paint.clipRect(0f, 0f, 16f, 8f)
     harness.applyPaint { setColor(rotatedColor) }
-    harness.paint.drawRect(0f, 0f, 16f, 16f)
+    harness.paint.drawRect(0f, 0f, 48f, 16f) // spans cols 1..5, rows 2..5 before clipping
     harness.paint.restore() // pops nested saveLayer clip & transform
     harness.paint.restore() // pops BOTH clips pushed in outer save()
 
-    // Negative control: outer clip must NOT leak to sibling draw outside cols 3..7, rows 2..4.
+    // Rotated & scaled draw lands strictly inside nested clip (cols 3..5, row 2) without leaking.
     assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 12, 8))
+    assertThat(harness.grid[3, 2].bg).isEqualTo(TerminalColor.Rgb(rotatedColor))
+    assertThat(harness.grid[4, 2].bg).isEqualTo(TerminalColor.Rgb(rotatedColor))
+    assertThat(harness.grid[5, 2].bg).isEqualTo(TerminalColor.Rgb(innerColor))
+    assertThat(harness.grid[3, 3].bg).isEqualTo(TerminalColor.Rgb(innerColor))
+    assertThat(harness.grid[2, 2]).isEqualTo(Cell.EMPTY)
     assertThat(harness.grid[2, 1]).isEqualTo(Cell.EMPTY)
-    assertThat(harness.grid[3, 2].bg).isEqualTo(TerminalColor.Rgb(innerColor))
     assertThat(harness.grid[7, 2]).isEqualTo(Cell.EMPTY)
 
+    // Negative control: outer clip must NOT leak to sibling draw outside cols 3..7, rows 2..4.
     harness.applyPaint { setColor(siblingColor) }
     harness.paint.drawRect(0f, 0f, 16f, 16f) // cols 0..2, row 0
     assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(siblingColor))
@@ -351,9 +367,11 @@ class StandardPaintContextTest {
 
   @Test
   fun drawTextRun_wideCharsAndRtlOrdering_rendersExpectedVisualCells() {
-    val harness = createHarness(columns = 10, rows = 4)
+    val harness = createHarness(columns = 10, rows = 5)
+    val bgColor = 0xFF223344.toInt()
     harness.remoteContext.loadText(1, "A日B")
     harness.remoteContext.loadText(2, "אבג!")
+    harness.remoteContext.loadText(3, "XY")
     harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
 
     // Wide CJK occupies 2 columns with a trailing continuation cell.
@@ -364,20 +382,41 @@ class StandardPaintContextTest {
     assertThat(harness.grid[2, 0].isContinuation).isTrue()
     assertThat(harness.grid[3, 0].grapheme).isEqualTo("B")
 
+    // Overwriting a wide grapheme with narrow glyphs preserves the continuation cell's background.
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(bgColor)
+    }
+    harness.paint.drawRect(0f, 64f, 32f, 80f) // row 4, cols 0..4
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    harness.paint.drawTextRun(1, 1, 2, 1, 2, 0f, 80f, false) // "日" at cols 0..1 with bgColor
+    harness.paint.drawTextRun(3, 0, -1, 0, -1, 0f, 80f, false) // "XY" overwrites "日"
+    assertThat(harness.grid[0, 4].grapheme).isEqualTo("X")
+    assertThat(harness.grid[0, 4].bg).isEqualTo(TerminalColor.Rgb(bgColor))
+    assertThat(harness.grid[1, 4].grapheme).isEqualTo("Y")
+    assertThat(harness.grid[1, 4].bg).isEqualTo(TerminalColor.Rgb(bgColor))
+
     // BiDi ordering: rtl = true places neutral '!' on the left; rtl = false keeps it on the right.
     harness.paint.drawTextRun(2, 0, -1, 0, -1, 0f, 32f, true)
     harness.paint.drawTextRun(2, 0, -1, 0, -1, 0f, 48f, false)
     assertThat(rowText(harness.grid, row = 1, startCol = 0, endCol = 4)).isEqualTo("!גבא")
     assertThat(rowText(harness.grid, row = 2, startCol = 0, endCol = 4)).isEqualTo("גבא!")
 
-    // Negative control: text clipped to cols 0..3 does not leak into col 3+.
+    // Negative controls: wide grapheme straddling clip.right - 1 is dropped cleanly, and
+    // non-finite coordinates are strict no-ops.
     harness.paint.save()
-    harness.paint.clipRect(0f, 48f, 24f, 64f)
+    harness.paint.clipRect(0f, 48f, 16f, 64f) // cols 0..2; "日" at col 1..2 straddles right edge
     harness.paint.drawTextRun(1, 0, -1, 0, -1, 0f, 64f, false)
     harness.paint.restore()
     assertThat(harness.grid[0, 3].grapheme).isEqualTo("A")
-    assertThat(harness.grid[1, 3].grapheme).isEqualTo("日")
-    assertThat(harness.grid[3, 3]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[1, 3]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[2, 3]).isEqualTo(Cell.EMPTY)
+
+    val snapshot = harness.grid.snapshot()
+    harness.paint.drawTextRun(1, 0, -1, 0, -1, Float.NaN, 16f, false)
+    harness.paint.drawTextRun(1, 0, -1, 0, -1, 0f, Float.POSITIVE_INFINITY, false)
+    harness.paint.drawTextRun(1, 0, -1, 0, -1, Float.NEGATIVE_INFINITY, 16f, false)
+    assertThat(harness.grid.snapshot()).isEqualTo(snapshot)
   }
 
   @Test
@@ -489,7 +528,7 @@ class StandardPaintContextTest {
         ),
       )
 
-    // Negative controls: null layout and foreign ComputedTextLayout implementation are no-ops.
+    // Negative controls: null layout, foreign ComputedTextLayout, alpha = 0f, and clip bounds.
     val snapshot = harness.grid.snapshot()
     harness.paint.drawComplexText(null)
     harness.paint.drawComplexText(
@@ -503,9 +542,24 @@ class StandardPaintContextTest {
         override fun isHyphenatedText(): Boolean = false
       },
     )
+    harness.applyPaint { setAlpha(0f) }
+    harness.paint.drawComplexText(layout)
     assertThat(harness.grid.snapshot()).isEqualTo(snapshot)
-  }
 
+    // Clipping restricts drawComplexText to row 4, cols 0..3 (line 2 at row 5 is clipped out).
+    harness.applyPaint { setAlpha(1f) }
+    harness.paint.save()
+    harness.paint.translate(0f, 64f) // row 4
+    harness.paint.clipRect(0f, 0f, 24f, 16f) // cols 0..3, row 4 only
+    harness.paint.drawComplexText(layout)
+    harness.paint.restore()
+    assertThat(rowText(harness.grid, row = 4, startCol = 0, endCol = 3)).isEqualTo("Tit")
+    assertThat(harness.grid[3, 4]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[1, 5]).isEqualTo(Cell.EMPTY)
+  }
+}
+
+class StandardPaintContextEdgeCaseTest {
   @Test
   fun paintStackAndReset_saveReplaceRestoreAndReset_restoresAllState() {
     val harness = createHarness(columns = 8, rows = 4)
@@ -542,6 +596,19 @@ class StandardPaintContextTest {
     assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 8, 4))
     assertThat(harness.paint.matrixStack.current).isEqualTo(Matrix2D.IDENTITY)
     assertThat(harness.paint.paintStateStack.current).isEqualTo(PaintState.DEFAULT)
+
+    // Resilience: reset() must remain safe even if surface.grid.reset() ran first with open clips.
+    harness.paint.save()
+    harness.paint.clipRect(0f, 0f, 16f, 16f)
+    harness.grid.reset()
+    harness.paint.reset()
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 8, 4))
+    assertThat(harness.paint.matrixStack.current).isEqualTo(Matrix2D.IDENTITY)
+    harness.paint.save()
+    harness.paint.clipRect(8f, 16f, 24f, 32f)
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect(1, 1, 3, 2))
+    harness.paint.restore()
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 8, 4))
   }
 
   @Test
@@ -589,6 +656,218 @@ class StandardPaintContextTest {
     assertThat(harness.grid[10, 1]).isEqualTo(Cell.EMPTY)
     assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 16, 6))
   }
+
+  @Test
+  fun matrixTransforms_scaleRotateAndSkew_mapsRectsWithoutBleed() {
+    val harness = createHarness(columns = 10, rows = 5)
+    val fill = TerminalColor.Rgb(0xFF33AA77.toInt())
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(0xFF33AA77.toInt())
+    }
+
+    // Pivot scale: scale(2, 1) around x=8 maps [8, 16) to [8, 24) => cols 1..3, row 0.
+    harness.paint.save()
+    harness.paint.matrixScale(2f, 1f, 8f, 0f)
+    harness.paint.drawRect(8f, 0f, 16f, 16f)
+    harness.paint.restore()
+    assertThat(harness.grid[0, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[1, 0].bg).isEqualTo(fill)
+    assertThat(harness.grid[2, 0].bg).isEqualTo(fill)
+    assertThat(harness.grid[3, 0]).isEqualTo(Cell.EMPTY)
+
+    // Negative scale mirrors [0, 16) around x=48 to [32, 48) => cols 4..6, row 0.
+    harness.paint.save()
+    harness.paint.translate(48f, 0f)
+    harness.paint.scale(-1f, 1f)
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+    harness.paint.restore()
+    assertThat(harness.grid[3, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[4, 0].bg).isEqualTo(fill)
+    assertThat(harness.grid[5, 0].bg).isEqualTo(fill)
+    assertThat(harness.grid[6, 0]).isEqualTo(Cell.EMPTY)
+
+    // 90°/180°/270° rotated grid-aligned rects must NOT bleed by 1 cell from cos/sin ~1e-16 noise.
+    val rect90 =
+      StandardPaintSupport.mapRectToCellRect(
+        matrix = Matrix2D.IDENTITY.rotate(90f, 0f, 0f),
+        metrics = harness.paint.metrics,
+        left = 0f,
+        top = 0f,
+        right = 16f,
+        bottom = 16f,
+      )
+    val rect180 =
+      StandardPaintSupport.mapRectToCellRect(
+        matrix = Matrix2D.IDENTITY.rotate(180f, 0f, 0f),
+        metrics = harness.paint.metrics,
+        left = 0f,
+        top = 0f,
+        right = 16f,
+        bottom = 16f,
+      )
+    val rect270 =
+      StandardPaintSupport.mapRectToCellRect(
+        matrix = Matrix2D.IDENTITY.rotate(270f, 0f, 0f),
+        metrics = harness.paint.metrics,
+        left = 0f,
+        top = 0f,
+        right = 16f,
+        bottom = 16f,
+      )
+    assertThat(rect90).isEqualTo(CellRect(-2, 0, 0, 1))
+    assertThat(rect180).isEqualTo(CellRect(-2, -1, 0, 0))
+    assertThat(rect270).isEqualTo(CellRect(0, -1, 2, 0))
+
+    // Rendered 90° rotated rect at (32, 16) occupies exactly cols 2..4, row 1 (no bleed into 4).
+    harness.paint.save()
+    harness.paint.translate(32f, 16f)
+    harness.paint.matrixRotate(90f, 0f, 0f)
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+    harness.paint.restore()
+    assertThat(harness.grid[1, 1]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[2, 1].bg).isEqualTo(fill)
+    assertThat(harness.grid[3, 1].bg).isEqualTo(fill)
+    assertThat(harness.grid[4, 1]).isEqualTo(Cell.EMPTY)
+
+    // Skew: kx = 0.5 expands (0, 0, 8, 16) horizontally to [0, 16) => cols 0..2, row 3.
+    harness.paint.save()
+    harness.paint.translate(0f, 48f)
+    harness.paint.matrixSkew(0.5f, 0f)
+    harness.paint.drawRect(0f, 0f, 8f, 16f)
+    harness.paint.restore()
+    assertThat(harness.grid[0, 3].bg).isEqualTo(fill)
+    assertThat(harness.grid[1, 3].bg).isEqualTo(fill)
+    assertThat(harness.grid[2, 3]).isEqualTo(Cell.EMPTY)
+  }
+
+  @Test
+  fun matrixTransforms_finiteInputOverflow_ignoresAndPreservesMatrix() {
+    val harness = createHarness(columns = 6, rows = 4)
+    harness.paint.translate(8f, 16f)
+    val baseline = harness.paint.matrixStack.current
+
+    // Single-call pivot scale/rotate overflows leave matrix intact.
+    harness.paint.matrixScale(1e25f, 1f, 1e25f, 0f)
+    assertThat(harness.paint.matrixStack.current).isEqualTo(baseline)
+    harness.paint.matrixRotate(180f, Float.MAX_VALUE, 0f)
+    assertThat(harness.paint.matrixStack.current).isEqualTo(baseline)
+    harness.paint.matrixRotate(90f, Float.MAX_VALUE, Float.MAX_VALUE)
+    assertThat(harness.paint.matrixStack.current).isEqualTo(baseline)
+
+    // Chained translate overflow leaves the first valid translation intact.
+    harness.paint.save()
+    harness.paint.matrixTranslate(Float.MAX_VALUE, 0f)
+    val afterFirstTranslate = harness.paint.matrixStack.current
+    harness.paint.matrixTranslate(Float.MAX_VALUE, 0f)
+    assertThat(harness.paint.matrixStack.current).isEqualTo(afterFirstTranslate)
+    harness.paint.restore()
+
+    // Scale + skew overflow and deep repeated 2x scaling never throw and preserve finite matrices.
+    harness.paint.save()
+    harness.paint.scale(2f, 2f)
+    val afterScale = harness.paint.matrixStack.current
+    harness.paint.matrixSkew(Float.MAX_VALUE, 0f)
+    assertThat(harness.paint.matrixStack.current).isEqualTo(afterScale)
+    repeat(150) { harness.paint.scale(2f, 2f) }
+    assertThat(harness.paint.matrixStack.current.m00.isFinite()).isTrue()
+    harness.paint.restore()
+    assertThat(harness.paint.matrixStack.current).isEqualTo(baseline)
+  }
+
+  @Test
+  fun textPlacement_nonIntegerMetrics_avoidsRowAndColumnDrift() {
+    // 80x24 @ 1000x500 has cellPixelHeight = 20.833334f; row 3 (62.5f) previously fell to row 2.
+    val metrics80x24 =
+      TerminalMetrics.fromTerminalSize(80, 24, pixelWidth = 1000, pixelHeight = 500)
+    val harness = createHarness(metrics80x24)
+    val lines = (0 until 8).map { "Line$it" }
+    harness.remoteContext.loadText(1, lines.joinToString("\n"))
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    val layout = layoutComplex(harness, textId = 1, maxLines = 10, maxSize = 1000f to 500f)
+    harness.paint.drawComplexText(layout)
+    for (row in lines.indices) {
+      assertThat(rowText(harness.grid, row = row, startCol = 0, endCol = 5)).isEqualTo(lines[row])
+    }
+
+    // Stacked drawTextRun (simulating ColumnLayout translations) must place every row cleanly.
+    harness.grid.reset()
+    harness.paint.save()
+    for (row in 0 until 8) {
+      harness.remoteContext.loadText(10 + row, "Row$row")
+      harness.paint.drawTextRun(10 + row, 0, -1, 0, -1, 0f, metrics80x24.cellPixelHeight, false)
+      harness.paint.translate(0f, metrics80x24.cellPixelHeight)
+    }
+    harness.paint.restore()
+    for (row in 0 until 8) {
+      assertThat(rowText(harness.grid, row = row, startCol = 0, endCol = 4)).isEqualTo("Row$row")
+    }
+
+    // Column alignment on 13x7 @ 100x100 (cw=7.6923075f): xOffsetCells = 9 must land on col 9.
+    val metrics13x7 = TerminalMetrics.fromTerminalSize(13, 7, pixelWidth = 100, pixelHeight = 100)
+    val colHarness = createHarness(metrics13x7)
+    colHarness.remoteContext.loadText(1, "0123456789\nJ")
+    colHarness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    val rightLayout =
+      layoutComplex(
+        colHarness,
+        textId = 1,
+        alignment = CoreText.TEXT_ALIGN_RIGHT,
+        maxLines = 4,
+        maxSize = 100f to 100f,
+      )
+    colHarness.paint.drawComplexText(rightLayout)
+    assertThat(colHarness.grid[9, 1].grapheme).isEqualTo("J")
+    assertThat(colHarness.grid[8, 1]).isEqualTo(Cell.EMPTY)
+
+    // Additional non-integer ratios: 7.3x14.3 and 10/3 x 50/3.
+    assertThat(StandardPaintSupport.pxToCell(5 * 7.3f, 7.3f)).isEqualTo(5)
+    assertThat(StandardPaintSupport.pxToCell(4 * 14.3f, 14.3f)).isEqualTo(4)
+    assertThat(StandardPaintSupport.pxToCell(5 * (10f / 3f), 10f / 3f)).isEqualTo(5)
+    assertThat(StandardPaintSupport.pxToCell(4 * (50f / 3f), 50f / 3f)).isEqualTo(4)
+
+    // Negative control: genuine sub-cell pixel coordinates (7.5f on 8f cells) do NOT round up.
+    val defaultHarness = createHarness(columns = 6, rows = 3)
+    defaultHarness.remoteContext.loadText(1, "Z")
+    defaultHarness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    defaultHarness.paint.drawTextRun(1, 0, -1, 0, -1, 7.5f, 31.5f, false)
+    assertThat(defaultHarness.grid[0, 0].grapheme).isEqualTo("Z")
+    assertThat(defaultHarness.grid[1, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(defaultHarness.grid[0, 1]).isEqualTo(Cell.EMPTY)
+  }
+
+  @Test
+  fun textDrawing_singularScaleTransform_suppressesPainting() {
+    val harness = createHarness(columns = 10, rows = 4)
+    harness.remoteContext.loadText(1, "Run")
+    harness.remoteContext.loadText(2, "Line1\nLine2")
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    val layout = layoutComplex(harness, textId = 2, maxLines = 4)
+
+    // Negative controls: singular scales suppress both drawTextRun and drawComplexText.
+    val singularScales = listOf(0f to 0f, 0f to 1f, 1f to 0f)
+    for ((sx, sy) in singularScales) {
+      val before = harness.grid.snapshot()
+      harness.paint.save()
+      harness.paint.scale(sx, sy)
+      harness.paint.drawTextRun(1, 0, -1, 0, -1, 0f, 16f, false)
+      harness.paint.drawComplexText(layout)
+      harness.paint.restore()
+      assertThat(harness.grid.snapshot()).isEqualTo(before)
+    }
+
+    // Positive controls: non-singular unit and negative scales paint normally.
+    harness.paint.drawTextRun(1, 0, -1, 0, -1, 0f, 16f, false)
+    assertThat(rowText(harness.grid, row = 0, startCol = 0, endCol = 3)).isEqualTo("Run")
+
+    harness.paint.save()
+    harness.paint.translate(16f, 16f)
+    harness.paint.scale(-1f, 1f)
+    harness.paint.drawComplexText(layout)
+    harness.paint.restore()
+    assertThat(rowText(harness.grid, row = 1, startCol = 2, endCol = 7)).isEqualTo("Line1")
+    assertThat(rowText(harness.grid, row = 2, startCol = 2, endCol = 7)).isEqualTo("Line2")
+  }
 }
 
 private class TestSurfaceWriter(columns: Int, rows: Int) : TerminalSurfaceWriter {
@@ -621,10 +900,14 @@ private class PaintContextHarness(
   }
 }
 
-private fun createHarness(columns: Int, rows: Int): PaintContextHarness {
-  val metrics = TerminalMetrics(columns = columns, rows = rows)
+private fun createHarness(
+  columns: Int,
+  rows: Int,
+): PaintContextHarness = createHarness(TerminalMetrics(columns = columns, rows = rows))
+
+private fun createHarness(metrics: TerminalMetrics): PaintContextHarness {
   val remoteContext = TerminalRemoteContext()
-  val surface = TestSurfaceWriter(columns, rows)
+  val surface = TestSurfaceWriter(metrics.columns, metrics.rows)
   val paint = StandardPaintContext(remoteContext, metrics, surface)
   return PaintContextHarness(remoteContext, surface, paint)
 }
