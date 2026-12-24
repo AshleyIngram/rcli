@@ -929,6 +929,79 @@ class StandardPaintContextEdgeCaseTest {
     assertThat(harness.grid[2, 0]).isEqualTo(Cell.EMPTY)
     assertThat(harness.grid[2, 3]).isEqualTo(Cell.EMPTY)
   }
+
+  @Test
+  fun drawAndClip_float32RoundedSingularMatrices_suppressesDrawAndPushesEmptyClip() {
+    val harness = createHarness(columns = 10, rows = 6)
+    val fill = TerminalColor.Rgb(0xFF33AA77.toInt())
+    harness.remoteContext.loadText(1, "Hi")
+    harness.remoteContext.loadText(2, "Line1\nLine2")
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(0xFF33AA77.toInt())
+    }
+    val layout = layoutComplex(harness, textId = 2, maxLines = 4)
+    val before = harness.grid.snapshot()
+
+    val singularTransforms: List<StandardPaintContext.() -> Unit> =
+      listOf(
+        {
+          matrixRotate(37f, 0f, 0f)
+          scale(1f, 0f)
+          matrixRotate(23f, 0f, 0f)
+        },
+        {
+          matrixRotate(17f, 0f, 0f)
+          scale(0f, 1f)
+          matrixRotate(53f, 0f, 0f)
+        },
+        {
+          matrixRotate(13f, 0f, 0f)
+          matrixSkew(1f, 1f)
+          matrixRotate(29f, 0f, 0f)
+        },
+        { matrixSkew(3f, 1f / 3f) },
+      )
+
+    for (applyTransform in singularTransforms) {
+      harness.paint.save()
+      harness.paint.translate(32f, 16f)
+      harness.paint.applyTransform()
+      harness.paint.drawRect(0f, 0f, 32f, 32f)
+      harness.paint.drawRoundRect(0f, 0f, 32f, 32f, 4f, 4f)
+      harness.paint.drawTextRun(1, 0, -1, 0, -1, 0f, 16f, false)
+      harness.paint.drawComplexText(layout)
+      assertThat(harness.grid.snapshot()).isEqualTo(before)
+      harness.paint.clipRect(0f, 0f, 32f, 32f)
+      assertThat(harness.grid.currentClip).isEqualTo(CellRect.EMPTY)
+      harness.paint.restore()
+      assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 10, 6))
+    }
+
+    // Positive controls: scale-invariant tiny uniform/anisotropic scales remain non-singular.
+    assertThat(StandardPaintSupport.isSingular(Matrix2D.IDENTITY.scale(1e-20f, 1e-20f))).isFalse()
+    assertThat(StandardPaintSupport.isSingular(Matrix2D.IDENTITY.scale(1e-5f, 1f))).isFalse()
+
+    harness.paint.save()
+    harness.paint.scale(1e-3f, 1e-3f)
+    harness.paint.drawRect(0f, 0f, 16_000f, 16_000f)
+    harness.paint.restore()
+    assertThat(harness.grid[0, 0].bg).isEqualTo(fill)
+    assertThat(harness.grid[1, 0].bg).isEqualTo(fill)
+    assertThat(harness.grid[2, 0]).isEqualTo(Cell.EMPTY)
+
+    // Positive control: non-singular composed rotations draw rect and text cleanly.
+    harness.paint.save()
+    harness.paint.translate(32f, 16f)
+    harness.paint.matrixRotate(37f, 0f, 0f)
+    harness.paint.scale(1f, 1f)
+    harness.paint.matrixRotate(23f, 0f, 0f)
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+    harness.paint.drawTextRun(1, 0, -1, 0, -1, 0f, 16f, false)
+    harness.paint.restore()
+    assertThat(harness.grid[2, 1].bg).isEqualTo(fill)
+    assertThat(rowText(harness.grid, row = 1, startCol = 4, endCol = 6)).isEqualTo("Hi")
+  }
 }
 
 private class TestSurfaceWriter(columns: Int, rows: Int) : TerminalSurfaceWriter {

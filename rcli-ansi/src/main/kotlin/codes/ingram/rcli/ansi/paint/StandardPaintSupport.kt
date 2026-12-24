@@ -28,6 +28,7 @@ internal object StandardPaintSupport {
   private const val ALPHA_CHANNEL_MASK: Int = 0xFF
   private const val RGB_CHANNEL_MASK: Int = 0x00FFFFFF
   private const val ALPHA_SHIFT: Int = 24
+  private const val SINGULAR_DET_EPSILON: Double = 1e-6
 
   fun allFinite(vararg values: Float): Boolean {
     for (value in values) {
@@ -37,13 +38,20 @@ internal object StandardPaintSupport {
   }
 
   /**
-   * Returns `true` when [matrix] is singular (determinant is `0.0` or non-finite in `Double`
-   * precision), such as under zero scaling along either axis.
+   * Returns `true` when [matrix] is singular or numerically collapsed within Float32 rounding
+   * tolerance (relative to its squared Frobenius norm) or non-finite in `Double` precision.
    */
   fun isSingular(matrix: Matrix2D): Boolean {
-    val det =
-      matrix.m00.toDouble() * matrix.m11.toDouble() - matrix.m01.toDouble() * matrix.m10.toDouble()
-    return !det.isFinite() || det == 0.0
+    val m00 = matrix.m00.toDouble()
+    val m01 = matrix.m01.toDouble()
+    val m10 = matrix.m10.toDouble()
+    val m11 = matrix.m11.toDouble()
+    val det = m00 * m11 - m01 * m10
+    val normSq = m00 * m00 + m01 * m01 + m10 * m10 + m11 * m11
+    return !det.isFinite() ||
+      !normSq.isFinite() ||
+      normSq == 0.0 ||
+      abs(det) <= SINGULAR_DET_EPSILON * normSq
   }
 
   /**
