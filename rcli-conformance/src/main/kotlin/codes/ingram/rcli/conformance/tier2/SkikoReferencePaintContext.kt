@@ -386,22 +386,21 @@ private fun canCompose(
   b11: Double,
   b12: Double,
 ): Boolean {
-  val entries =
-    doubleArrayOf(
-      b00,
-      b01,
-      b02,
-      b10,
-      b11,
-      b12,
-      a.m00 * b00 + a.m01 * b10,
-      a.m00 * b01 + a.m01 * b11,
-      a.m00 * b02 + a.m01 * b12 + a.m02,
-      a.m10 * b00 + a.m11 * b10,
-      a.m10 * b01 + a.m11 * b11,
-      a.m10 * b02 + a.m11 * b12 + a.m12,
-    )
-  return entries.all { it.toFloat().isFinite() }
+  val f00 = b00.toFloat()
+  val f01 = b01.toFloat()
+  val f02 = b02.toFloat()
+  val f10 = b10.toFloat()
+  val f11 = b11.toFloat()
+  val f12 = b12.toFloat()
+  if (!allFinite(f00, f01, f02, f10, f11, f12)) return false
+  return allFinite(
+    (a.m00.toDouble() * f00 + a.m01.toDouble() * f10).toFloat(),
+    (a.m00.toDouble() * f01 + a.m01.toDouble() * f11).toFloat(),
+    (a.m00.toDouble() * f02 + a.m01.toDouble() * f12 + a.m02.toDouble()).toFloat(),
+    (a.m10.toDouble() * f00 + a.m11.toDouble() * f10).toFloat(),
+    (a.m10.toDouble() * f01 + a.m11.toDouble() * f11).toFloat(),
+    (a.m10.toDouble() * f02 + a.m11.toDouble() * f12 + a.m12.toDouble()).toFloat(),
+  )
 }
 
 private fun writeBounds(bounds: FloatArray, left: Float, top: Float, right: Float, bottom: Float) {
@@ -479,7 +478,7 @@ private fun computeComplexTextLayout(
 
   return Font(typeface, fontSize).use { font ->
     val m = font.metrics
-    val lineHeight = computeLineHeight(m.ascent, m.descent, mult, heightAdd)
+    val lineHeight = computeLineHeight(m.ascent, m.descent, fontSize, mult, heightAdd)
     val measure: (String) -> Float = { segment -> measureAdvance(font, segment, spacing) }
     val allLines = wrapText(slice, spec.maxWidth, measure)
     val clamped =
@@ -498,10 +497,17 @@ private fun computeComplexTextLayout(
   }
 }
 
-private fun computeLineHeight(ascent: Float, descent: Float, mult: Float, heightAdd: Float): Float {
+private fun computeLineHeight(
+  ascent: Float,
+  descent: Float,
+  fontSize: Float,
+  mult: Float,
+  heightAdd: Float,
+): Float {
   val safeAscent = clampFiniteFloat(ascent).toDouble()
   val safeDescent = clampFiniteFloat(descent).toDouble()
-  val base = (safeDescent - safeAscent).coerceAtLeast(1.0)
+  val metricSpan = safeDescent - safeAscent
+  val base = (if (metricSpan > 0.0) metricSpan else fontSize.toDouble()).coerceAtLeast(1.0)
   val scaled = base * mult.toDouble() + heightAdd.toDouble()
   return normalizeZero(scaled.coerceIn(1.0, Float.MAX_VALUE.toDouble()).toFloat())
 }

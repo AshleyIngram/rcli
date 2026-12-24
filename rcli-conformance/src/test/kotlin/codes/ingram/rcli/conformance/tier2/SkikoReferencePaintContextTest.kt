@@ -300,9 +300,15 @@ class SkikoReferencePaintContextTest {
       assertThat(layout.visibleLineCount).isAtLeast(1)
     }
 
-    // Splitting a surrogate pair in half via start/end must sanitize rather than crash Skiko.
+    // Negative control: intact emoji surrogate pair is preserved without replacement corruption.
     val emojiId = 250
     context.loadText(emojiId, "\uD83D\uDE00")
+    val intactEmojiLayout = layoutText(paintContext, emojiId, maxWidth = 200f)
+    assertThat(intactEmojiLayout.lines).containsExactly("\uD83D\uDE00")
+    assertThat(intactEmojiLayout.width).isGreaterThan(0f)
+
+    // Splitting a surrogate pair in half via start/end must sanitize in both getTextBounds and
+    // layoutComplexText rather than crash Skiko.
     val splitHighBounds = FloatArray(4)
     val splitLowBounds = FloatArray(4)
     paintContext.getTextBounds(emojiId, 0, 1, 0, splitHighBounds)
@@ -311,6 +317,13 @@ class SkikoReferencePaintContextTest {
     assertThat(splitLowBounds.all(Float::isFinite)).isTrue()
     assertThat(splitHighBounds[2]).isGreaterThan(0f)
     assertThat(splitLowBounds[2]).isGreaterThan(0f)
+
+    val splitHighLayout = layoutSlice(paintContext, emojiId, start = 0, end = 1, maxWidth = 200f)
+    val splitLowLayout = layoutSlice(paintContext, emojiId, start = 1, end = 2, maxWidth = 200f)
+    assertThat(splitHighLayout.lines).containsExactly("\uFFFD")
+    assertThat(splitLowLayout.lines).containsExactly("\uFFFD")
+    assertThat(splitHighLayout.width).isGreaterThan(0f)
+    assertThat(splitLowLayout.width).isGreaterThan(0f)
 
     // End-to-end CoreDocument with textSubtext splitting an emoji surrogate pair.
     val subtextDocBytes =
@@ -374,6 +387,8 @@ class SkikoReferencePaintContextTest {
     paintContext.save()
     paintContext.matrixScale(1e20f, 1e20f, 1e20f, 1e20f)
     assertThat(paintContext.currentMatrix).isEqualTo(Matrix2D.IDENTITY)
+    paintContext.matrixRotate(180f, Float.MAX_VALUE, 0f)
+    assertThat(paintContext.currentMatrix).isEqualTo(Matrix2D.IDENTITY)
     paintContext.matrixSkew(1e20f, 1e20f)
     val afterFirstSkew = paintContext.currentMatrix
     paintContext.matrixSkew(1e20f, 1e20f)
@@ -405,7 +420,7 @@ class SkikoReferencePaintContextTest {
     }
 
     // maxWidth <= 0, NaN, or -Infinity returns empty layout; +Infinity remains unconstrained.
-    for (badWidth in listOf(0f, -10f, Float.NaN, Float.NEGATIVE_INFINITY)) {
+    for (badWidth in listOf(0f, -0.0f, -10f, Float.NaN, Float.NEGATIVE_INFINITY)) {
       val layout = layoutText(paintContext, TEXT_ID_WRAP, maxWidth = badWidth)
       assertThat(layout.visibleLineCount).isEqualTo(0)
       assertThat(layout.lines).isEmpty()
@@ -463,9 +478,16 @@ class SkikoReferencePaintContextTest {
     paintContext.getTextBounds(TEXT_ID_WRAP, 0, -1, 0, extremeFontBounds)
     assertThat(extremeFontBounds.all(Float::isFinite)).isTrue()
     val extremeFontLayout =
-      layoutText(paintContext, TEXT_ID_WRAP, maxWidth = Float.POSITIVE_INFINITY)
+      layoutText(
+        paintContext,
+        TEXT_ID_WRAP,
+        maxWidth = Float.POSITIVE_INFINITY,
+        lineHeightMultiplier = Float.MAX_VALUE,
+        lineHeightAdd = Float.MAX_VALUE,
+      )
     assertThat(extremeFontLayout.width.isFinite()).isTrue()
     assertThat(extremeFontLayout.height.isFinite()).isTrue()
+    assertThat(extremeFontLayout.height).isEqualTo(Float.MAX_VALUE)
     paintContext.restorePaint()
   }
 }
@@ -502,6 +524,33 @@ private fun layoutText(
     letterSpacing = letterSpacing,
     lineHeightAdd = lineHeightAdd,
     lineHeightMultiplier = lineHeightMultiplier,
+    lineBreakStrategy = 0,
+    hyphenationFrequency = 0,
+    justificationMode = 0,
+    useUnderline = false,
+    strikethrough = false,
+    flags = 0,
+  ) as SkikoComputedTextLayout
+
+private fun layoutSlice(
+  paintContext: SkikoReferencePaintContext,
+  textId: Int,
+  start: Int,
+  end: Int,
+  maxWidth: Float,
+): SkikoComputedTextLayout =
+  paintContext.layoutComplexText(
+    textId = textId,
+    start = start,
+    end = end,
+    alignment = CoreText.TEXT_ALIGN_LEFT,
+    overflow = CoreText.OVERFLOW_CLIP,
+    maxLines = Int.MAX_VALUE,
+    maxWidth = maxWidth,
+    maxHeight = Float.POSITIVE_INFINITY,
+    letterSpacing = 0f,
+    lineHeightAdd = 0f,
+    lineHeightMultiplier = 1f,
     lineBreakStrategy = 0,
     hyphenationFrequency = 0,
     justificationMode = 0,
