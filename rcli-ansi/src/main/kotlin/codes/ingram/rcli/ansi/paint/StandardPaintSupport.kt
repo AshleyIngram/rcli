@@ -88,8 +88,8 @@ internal object StandardPaintSupport {
 
   /**
    * Maps a local rectangle `[left, right) x [top, bottom)` through [matrix] into an unclamped
-   * axis-aligned [CellRect] in grid coordinates, returning [CellRect.EMPTY] for non-finite or
-   * degenerate inputs.
+   * axis-aligned [CellRect] in grid coordinates, returning [CellRect.EMPTY] for non-finite,
+   * singular-transform, or degenerate inputs.
    *
    * Leaving the result unclamped preserves true geometric edges when
    * [codes.ingram.rcli.ansi.canvas.BoxDrawingPainter] draws borders partially outside the viewport,
@@ -103,6 +103,7 @@ internal object StandardPaintSupport {
     right: Float,
     bottom: Float,
   ): CellRect {
+    if (isSingular(matrix)) return CellRect.EMPTY
     if (!allFinite(left, top, right, bottom) || left >= right || top >= bottom) {
       return CellRect.EMPTY
     }

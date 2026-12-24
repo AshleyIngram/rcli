@@ -868,6 +868,67 @@ class StandardPaintContextEdgeCaseTest {
     assertThat(rowText(harness.grid, row = 1, startCol = 2, endCol = 7)).isEqualTo("Line1")
     assertThat(rowText(harness.grid, row = 2, startCol = 2, endCol = 7)).isEqualTo("Line2")
   }
+
+  @Test
+  fun drawRectAndClip_singularRotatedOrSkewedMatrix_suppressesDrawAndPushesEmptyClip() {
+    val harness = createHarness(columns = 10, rows = 6)
+    val fill = TerminalColor.Rgb(0xFF33AA77.toInt())
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(0xFF33AA77.toInt())
+    }
+    val before = harness.grid.snapshot()
+
+    // Rotated singular transform: rotate(45) + scale(0, 1) has det == 0 despite non-empty AABB.
+    harness.paint.save()
+    harness.paint.translate(32f, 16f)
+    harness.paint.matrixRotate(45f, 0f, 0f)
+    harness.paint.scale(0f, 1f)
+    harness.paint.drawRect(0f, 0f, 32f, 32f)
+    harness.paint.drawRoundRect(0f, 0f, 32f, 32f, 4f, 4f)
+    assertThat(harness.grid.snapshot()).isEqualTo(before)
+    harness.paint.clipRect(0f, 0f, 32f, 32f)
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect.EMPTY)
+    harness.paint.drawRect(0f, 0f, 32f, 32f)
+    assertThat(harness.grid.snapshot()).isEqualTo(before)
+    harness.paint.restore()
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 10, 6))
+
+    // Skewed singular transform: skew(1, 1) has det == 0 despite non-empty AABB.
+    harness.paint.save()
+    harness.paint.matrixSkew(1f, 1f)
+    harness.paint.drawRect(0f, 0f, 32f, 32f)
+    harness.paint.drawRoundRect(0f, 0f, 32f, 32f, 4f, 4f)
+    assertThat(harness.grid.snapshot()).isEqualTo(before)
+    harness.paint.clipRect(0f, 0f, 32f, 32f)
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect.EMPTY)
+    harness.paint.drawRect(0f, 0f, 32f, 32f)
+    assertThat(harness.grid.snapshot()).isEqualTo(before)
+    harness.paint.restore()
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 10, 6))
+
+    // roundedClipRect under singular transform also pushes EMPTY clip and restores cleanly.
+    harness.paint.save()
+    harness.paint.matrixSkew(1f, 1f)
+    harness.paint.roundedClipRect(32f, 32f, 4f, 4f, 4f, 4f)
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect.EMPTY)
+    harness.paint.restore()
+    assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 10, 6))
+
+    // Positive control: non-singular rotate(45) + scale(1, 1) draws normally after restore().
+    harness.paint.save()
+    harness.paint.translate(32f, 16f)
+    harness.paint.matrixRotate(45f, 0f, 0f)
+    harness.paint.scale(1f, 1f)
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+    harness.paint.restore()
+    assertThat(harness.grid[2, 1].bg).isEqualTo(fill)
+    assertThat(harness.grid[5, 2].bg).isEqualTo(fill)
+    assertThat(harness.grid[1, 1]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[6, 1]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[2, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(harness.grid[2, 3]).isEqualTo(Cell.EMPTY)
+  }
 }
 
 private class TestSurfaceWriter(columns: Int, rows: Int) : TerminalSurfaceWriter {
