@@ -9,7 +9,10 @@ import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.operations.paint.PaintBundle
 
 /** Minimal no-op [PaintContext] for driving `CoreDocument.paint` in headless unit tests. */
-internal class TestNoOpPaintContext(context: RemoteContext) : PaintContext(context) {
+internal class TestNoOpPaintContext(
+  context: RemoteContext,
+  private val onDrawRect: (RemoteContext) -> Unit = {},
+) : PaintContext(context) {
   override fun drawBitmap(
     id: Int,
     srcLeft: Int,
@@ -55,7 +58,9 @@ internal class TestNoOpPaintContext(context: RemoteContext) : PaintContext(conte
 
   override fun drawPath(id: Int, start: Float, end: Float) = Unit
 
-  override fun drawRect(left: Float, top: Float, right: Float, bottom: Float) = Unit
+  override fun drawRect(left: Float, top: Float, right: Float, bottom: Float) {
+    onDrawRect(mContext)
+  }
 
   override fun savePaint() = Unit
 
