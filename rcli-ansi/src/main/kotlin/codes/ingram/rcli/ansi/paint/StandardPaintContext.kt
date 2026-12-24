@@ -1,0 +1,418 @@
+package codes.ingram.rcli.ansi.paint
+
+import androidx.compose.remote.core.PaintContext
+import androidx.compose.remote.core.RcPlatformServices
+import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.operations.paint.PaintBundle
+import codes.ingram.rcli.ansi.canvas.BoxDrawingPainter
+import codes.ingram.rcli.ansi.text.TerminalTextLayout
+import codes.ingram.rcli.ansi.text.TextDecoration
+import codes.ingram.rcli.ansi.text.TextLayoutOptions
+import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
+import codes.ingram.rcli.core.paint.MatrixStack
+import codes.ingram.rcli.core.paint.PaintStateStack
+import codes.ingram.rcli.core.surface.TerminalMetrics
+import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
+import java.util.HashMap
+
+/**
+ * Standard ANSI [PaintContext] rendering RemoteCompose drawing commands onto a
+ * [TerminalSurfaceWriter]'s character-cell grid.
+ *
+ * Couples the transform stack ([matrixStack]) with [codes.ingram.rcli.core.surface.CellGrid]
+ * clipping inside [matrixSave] and [matrixRestore] so upstream `PaintContext.save()`, `restore()`,
+ * and `saveLayer(...)` never leak clips across sibling components.
+ */
+@Suppress("TooManyFunctions") // Mandatory subclass of upstream 40-abstract-method PaintContext
+class StandardPaintContext(
+  context: RemoteContext,
+  internal val metrics: TerminalMetrics,
+  internal val surface: TerminalSurfaceWriter,
+) : PaintContext(context) {
+  internal val paintStateStack: PaintStateStack = PaintStateStack()
+  internal val matrixStack: MatrixStack = MatrixStack()
+
+  private val clipDepthStack: ArrayDeque<Int> = ArrayDeque()
+  private var currentClipDepth: Int = 0
+
+  override fun savePaint() {
+    paintStateStack.savePaint()
+  }
+
+  override fun restorePaint() {
+    if (paintStateStack.depth > 0) {
+      paintStateStack.restorePaint()
+    }
+  }
+
+  override fun applyPaint(paintBundle: PaintBundle) {
+    paintStateStack.apply(this, paintBundle)
+  }
+
+  override fun replacePaint(paintBundle: PaintBundle) {
+    paintStateStack.replace(this, paintBundle)
+  }
+
+  /**
+   * Resets transform, clip, and paint stacks back to their root state.
+   *
+   * Safe and idempotent even if `surface.grid.reset()` was called beforehand after a frame with
+   * unbalanced clips.
+   */
+  override fun reset() {
+    while (currentClipDepth > 0) {
+      try {
+        surface.grid.popClip()
+        currentClipDepth--
+      } catch (_: IllegalStateException) {
+        currentClipDepth = 0
+      }
+    }
+    clipDepthStack.clear()
+    matrixStack.reset()
+    paintStateStack.reset()
+  }
+
+  override fun matrixSave() {
+    matrixStack.save()
+    clipDepthStack.addLast(currentClipDepth)
+  }
+
+  override fun matrixRestore() {
+    if (clipDepthStack.isEmpty()) return
+    val savedClipDepth = clipDepthStack.removeLast()
+    while (currentClipDepth > savedClipDepth) {
+      surface.grid.popClip()
+      currentClipDepth--
+    }
+    matrixStack.restore()
+  }
+
+  override fun translate(translateX: Float, translateY: Float) {
+    matrixTranslate(translateX, translateY)
+  }
+
+  override fun matrixTranslate(translateX: Float, translateY: Float) {
+    if (!StandardPaintSupport.allFinite(translateX, translateY)) return
+    tryUpdateMatrix { matrixStack.translate(translateX, translateY) }
+  }
+
+  override fun scale(scaleX: Float, scaleY: Float) {
+    matrixScale(scaleX, scaleY, 0f, 0f)
+  }
+
+  override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) {
+    if (!StandardPaintSupport.allFinite(scaleX, scaleY, centerX, centerY)) return
+    tryUpdateMatrix { matrixStack.scale(scaleX, scaleY, centerX, centerY) }
+  }
+
+  override fun matrixRotate(rotate: Float, pivotX: Float, pivotY: Float) {
+    if (!StandardPaintSupport.allFinite(rotate, pivotX, pivotY)) return
+    tryUpdateMatrix { matrixStack.rotate(rotate, pivotX, pivotY) }
+  }
+
+  override fun matrixSkew(skewX: Float, skewY: Float) {
+    if (!StandardPaintSupport.allFinite(skewX, skewY)) return
+    tryUpdateMatrix { matrixStack.skew(skewX, skewY) }
+  }
+
+  override fun clipRect(left: Float, top: Float, right: Float, bottom: Float) {
+    val clipCellRect =
+      StandardPaintSupport.mapRectToCellRect(
+        matrix = matrixStack.current,
+        metrics = metrics,
+        left = left,
+        top = top,
+        right = right,
+        bottom = bottom,
+      )
+    surface.grid.pushClip(clipCellRect)
+    currentClipDepth++
+  }
+
+  override fun roundedClipRect(
+    width: Float,
+    height: Float,
+    topStart: Float,
+    topEnd: Float,
+    bottomStart: Float,
+    bottomEnd: Float,
+  ) {
+    clipRect(0f, 0f, width, height)
+  }
+
+  override fun drawRect(x: Float, y: Float, w: Float, h: Float) {
+    paintRectangle(left = x, top = y, right = w, bottom = h, rounded = false)
+  }
+
+  override fun drawRoundRect(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    radiusX: Float,
+    radiusY: Float,
+  ) {
+    if (!StandardPaintSupport.allFinite(radiusX, radiusY)) return
+    val rounded = radiusX > 0f && radiusY > 0f
+    paintRectangle(left = left, top = top, right = right, bottom = bottom, rounded = rounded)
+  }
+
+  override fun getText(textID: Int): String? = mContext.getText(textID)
+
+  override fun getTextBounds(
+    textId: Int,
+    start: Int,
+    end: Int,
+    flags: Int,
+    bounds: FloatArray,
+  ) {
+    if (bounds.size < 4) return
+    val rawText = getText(textId)
+    val sliced = rawText?.let { UnicodeTextMeasurer.sliceText(it, start, end) }.orEmpty()
+    if (sliced.isEmpty()) {
+      bounds[0] = 0f
+      bounds[1] = 0f
+      bounds[2] = 0f
+      bounds[3] = 0f
+      return
+    }
+    UnicodeTextMeasurer.measureBounds(
+      text = sliced,
+      start = 0,
+      end = sliced.length,
+      metrics = metrics,
+      outBounds = bounds,
+    )
+  }
+
+  override fun drawTextRun(
+    textID: Int,
+    start: Int,
+    end: Int,
+    contextStart: Int,
+    contextEnd: Int,
+    x: Float,
+    y: Float,
+    rtl: Boolean,
+  ) {
+    if (
+      !StandardPaintSupport.allFinite(x, y) || StandardPaintSupport.isSingular(matrixStack.current)
+    ) {
+      return
+    }
+    val fg = StandardPaintSupport.resolveEffectiveColor(paintStateStack.current) ?: return
+    val rawText = getText(textID) ?: return
+    val sliced = UnicodeTextMeasurer.sliceText(rawText, start, end)
+    if (sliced.isEmpty()) return
+
+    val topY = y - metrics.cellPixelHeight
+    val matrix = matrixStack.current
+    val mappedX = matrix.mapX(x, topY)
+    val mappedY = matrix.mapY(x, topY)
+    if (StandardPaintSupport.allFinite(mappedX, mappedY)) {
+      val graphemes =
+        StandardPaintSupport.reorderForDisplay(UnicodeTextMeasurer.graphemes(sliced), rtl)
+      StandardPaintSupport.paintGraphemeRow(
+        grid = surface.grid,
+        startCol = StandardPaintSupport.pxToCell(mappedX, metrics.cellPixelWidth),
+        row = StandardPaintSupport.pxToCell(mappedY, metrics.cellPixelHeight),
+        graphemes = graphemes,
+        fg = fg,
+        attrs = StandardPaintSupport.resolveTextAttrs(paintStateStack.current),
+      )
+    }
+  }
+
+  @Suppress("LongParameterList") // Mandatory 17-param override of PaintContext.layoutComplexText
+  override fun layoutComplexText(
+    textId: Int,
+    start: Int,
+    end: Int,
+    alignment: Int,
+    overflow: Int,
+    maxLines: Int,
+    maxWidth: Float,
+    maxHeight: Float,
+    letterSpacing: Float,
+    lineHeightAdd: Float,
+    lineHeightMultiplier: Float,
+    lineBreakStrategy: Int,
+    hyphenationFrequency: Int,
+    justificationMode: Int,
+    underline: Boolean,
+    strikethrough: Boolean,
+    flags: Int,
+  ): RcPlatformServices.ComputedTextLayout? {
+    val rawText = getText(textId) ?: return null
+    val options =
+      TextLayoutOptions(
+        maxWidthPx = maxWidth,
+        maxHeightPx = maxHeight,
+        maxLines = maxLines,
+        alignment = alignment,
+        overflow = overflow,
+        lineHeightAdd = lineHeightAdd,
+        lineHeightMultiplier = lineHeightMultiplier,
+      )
+    val decoration = TextDecoration(useUnderline = underline, strikethrough = strikethrough)
+    return UnicodeTextMeasurer.layoutText(
+      text = rawText,
+      metrics = metrics,
+      options = options,
+      start = start,
+      end = end,
+      decoration = decoration,
+    )
+  }
+
+  override fun drawComplexText(textLayout: RcPlatformServices.ComputedTextLayout?) {
+    val matrix = matrixStack.current
+    if (textLayout !is TerminalTextLayout || StandardPaintSupport.isSingular(matrix)) return
+    val paint = paintStateStack.current
+    val fg = StandardPaintSupport.resolveEffectiveColor(paint) ?: return
+    val attrs =
+      StandardPaintSupport.resolveTextAttrs(
+        paint = paint,
+        underline = textLayout.useUnderline,
+        strikethrough = textLayout.strikethrough,
+      )
+    for (lineIndex in textLayout.lines.indices) {
+      val line = textLayout.lines[lineIndex]
+      if (line.graphemes.isNotEmpty()) {
+        val localX = line.xOffsetCells * metrics.cellPixelWidth
+        val localY = lineIndex * textLayout.lineHeightPx
+        val mappedX = matrix.mapX(localX, localY)
+        val mappedY = matrix.mapY(localX, localY)
+        if (StandardPaintSupport.allFinite(mappedX, mappedY)) {
+          StandardPaintSupport.paintGraphemeRow(
+            grid = surface.grid,
+            startCol = StandardPaintSupport.pxToCell(mappedX, metrics.cellPixelWidth),
+            row = StandardPaintSupport.pxToCell(mappedY, metrics.cellPixelHeight),
+            graphemes = line.graphemes,
+            fg = fg,
+            attrs = attrs,
+          )
+        }
+      }
+    }
+  }
+
+  private fun paintRectangle(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    rounded: Boolean,
+  ) {
+    val paint = paintStateStack.current
+    val color = StandardPaintSupport.resolveEffectiveColor(paint) ?: return
+    val cellRect =
+      StandardPaintSupport.mapRectToCellRect(
+        matrix = matrixStack.current,
+        metrics = metrics,
+        left = left,
+        top = top,
+        right = right,
+        bottom = bottom,
+      )
+    if (cellRect.isEmpty) return
+
+    when (paint.style) {
+      PaintBundle.STYLE_STROKE -> {
+        BoxDrawingPainter.drawBorder(
+          grid = surface.grid,
+          rect = cellRect,
+          style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
+          fg = color,
+          bg = null,
+        )
+      }
+      PaintBundle.STYLE_FILL_AND_STROKE -> {
+        BoxDrawingPainter.drawFilledBox(
+          grid = surface.grid,
+          rect = cellRect,
+          style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
+          borderFg = color,
+          fillBg = color,
+        )
+      }
+      else -> {
+        BoxDrawingPainter.fillRect(grid = surface.grid, rect = cellRect, bg = color)
+      }
+    }
+  }
+
+  private inline fun tryUpdateMatrix(mutation: () -> Unit) {
+    try {
+      mutation()
+    } catch (_: IllegalArgumentException) {
+      // Overflowing finite transforms leave matrixStack.current intact.
+    }
+  }
+
+  // Vector, bitmap, path, and graphics-layer stubs (vector & bitmap rendering land in M1B-5).
+
+  override fun drawLine(x1: Float, y1: Float, x2: Float, y2: Float) = Unit
+
+  override fun drawCircle(centerX: Float, centerY: Float, radius: Float) = Unit
+
+  override fun drawOval(left: Float, top: Float, right: Float, bottom: Float) = Unit
+
+  override fun drawArc(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    startAngle: Float,
+    sweepAngle: Float,
+  ) = Unit
+
+  override fun drawSector(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    startAngle: Float,
+    sweepAngle: Float,
+  ) = Unit
+
+  override fun drawPath(id: Int, start: Float, end: Float) = Unit
+
+  override fun drawTweenPath(path1Id: Int, path2Id: Int, tween: Float, start: Float, stop: Float) =
+    Unit
+
+  override fun tweenPath(out: Int, path1: Int, path2: Int, tween: Float) = Unit
+
+  override fun combinePath(out: Int, path1: Int, path2: Int, operation: Byte) = Unit
+
+  override fun drawBitmap(id: Int, left: Float, top: Float, right: Float, bottom: Float) = Unit
+
+  @Suppress("LongParameterList") // Mandatory 10-param override of PaintContext.drawBitmap
+  override fun drawBitmap(
+    id: Int,
+    srcLeft: Int,
+    srcTop: Int,
+    srcRight: Int,
+    srcBottom: Int,
+    dstLeft: Int,
+    dstTop: Int,
+    dstRight: Int,
+    dstBottom: Int,
+    cdId: Int,
+  ) = Unit
+
+  override fun drawTextOnPath(textId: Int, pathId: Int, hOffset: Float, vOffset: Float) = Unit
+
+  override fun clipPath(pathId: Int, regionOp: Int) = Unit
+
+  override fun matrixFromPath(pathId: Int, fraction: Float, vOffset: Float, flags: Int) = Unit
+
+  override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) = Unit
+
+  override fun startGraphicsLayer(w: Int, h: Int) = Unit
+
+  override fun setGraphicsLayer(attributes: HashMap<Int, Any>) = Unit
+
+  override fun endGraphicsLayer() = Unit
+}
