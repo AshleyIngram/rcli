@@ -1,0 +1,350 @@
+package codes.ingram.rcli.core.player
+
+import androidx.compose.remote.core.CoreDocument
+import androidx.compose.remote.core.Operations
+import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.operations.ColorConstant
+import androidx.compose.remote.core.operations.ColorTheme
+import androidx.compose.remote.core.operations.DrawRect
+import androidx.compose.remote.core.operations.FloatConstant
+import androidx.compose.remote.core.operations.FloatExpression
+import androidx.compose.remote.core.operations.NamedVariable
+import androidx.compose.remote.core.operations.TextData
+import androidx.compose.remote.core.operations.Theme
+import androidx.compose.remote.core.operations.WakeIn
+import androidx.compose.remote.core.operations.layout.ContainerEnd
+import androidx.compose.remote.core.operations.layout.RootLayoutComponent
+import androidx.compose.remote.core.operations.layout.managers.BoxLayout
+import androidx.compose.remote.core.operations.layout.modifiers.HeightModifierOperation
+import androidx.compose.remote.core.operations.layout.modifiers.WidthModifierOperation
+import androidx.compose.remote.core.types.IntegerConstant
+import androidx.compose.remote.core.types.LongConstant
+import codes.ingram.rcli.core.context.DecodedBitmap
+import codes.ingram.rcli.core.profile.TerminalTheme
+import codes.ingram.rcli.core.surface.Cell
+import codes.ingram.rcli.core.surface.TerminalColor
+import codes.ingram.rcli.core.surface.TerminalMetrics
+import com.google.common.truth.Truth.assertThat
+import kotlin.test.assertFailsWith
+import org.junit.jupiter.api.Test
+
+class TerminalDocumentPlayerTest {
+  @Test
+  fun load_emptyOrMalformedBytes_throwsIllegalArgumentAndPreservesPreviousDocument() {
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile)
+    val validBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 160, height = 80)
+      FloatConstant.apply(wb, 42, 7.5f)
+      DrawRect.apply(wb, 0f, 0f, 16f, 16f)
+    }
+
+    val report = player.load(validBytes)
+    player.setViewport(TerminalMetrics(columns = 20, rows = 5))
+    assertThat(report.totalOperations).isEqualTo(3)
+    assertThat(player.snapshotState()[42]).isEqualTo(7.5f)
+
+    assertFailsWith<IllegalArgumentException> { player.load(byteArrayOf()) }
+    assertFailsWith<IllegalArgumentException> { player.load(byteArrayOf(0)) }
+    assertFailsWith<IllegalArgumentException> { player.load(byteArrayOf(0xFF.toByte())) }
+    assertFailsWith<IllegalArgumentException> {
+      player.load(byteArrayOf(Operations.CONTAINER_END.toByte()))
+    }
+
+    // Previous document and rendering must remain completely intact after failed loads.
+    assertThat(player.snapshotState()[42]).isEqualTo(7.5f)
+    val result = player.renderFrame()
+    assertThat(result.frame.grid[0, 0]).isEqualTo(Cell("R"))
+  }
+
+  @Test
+  fun load_withDeterministicClock_preservesClockIdentityAndAdvancesTimeAcrossFrames() {
+    val clock = FakeTestClock(initialMillis = 1_700_000_001_250L)
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile = profile, clock = clock)
+    val bytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 80, height = 40)
+      FloatExpression.apply(wb, 50, floatArrayOf(RemoteContext.FLOAT_TIME_IN_SEC), null)
+    }
+
+    player.setViewport(TerminalMetrics(columns = 10, rows = 4))
+    player.load(bytes)
+
+    assertThat(player.activeContext?.clock).isSameInstanceAs(clock)
+    assertThat(player.activeDocument?.clock).isSameInstanceAs(clock)
+
+    val first = player.renderFrame()
+    assertThat(player.activeContext?.clock).isSameInstanceAs(clock)
+    assertThat(player.activeDocument?.clock).isSameInstanceAs(clock)
+    assertThat(first.needsRepaint).isTrue()
+    assertThat(first.nextWakeDelayMs).isEqualTo(752L)
+    assertThat(player.snapshotState()[RemoteContext.ID_ANIMATION_TIME]).isEqualTo(0f)
+    val sec1 = player.activeContext!!.getFloat(RemoteContext.ID_TIME_IN_SEC)
+    val cont1 = player.activeContext!!.getFloat(RemoteContext.ID_CONTINUOUS_SEC)
+
+    clock.advanceBy(2_500L)
+    val second = player.renderFrame()
+    val sec2 = player.activeContext!!.getFloat(RemoteContext.ID_TIME_IN_SEC)
+    val cont2 = player.activeContext!!.getFloat(RemoteContext.ID_CONTINUOUS_SEC)
+    assertThat(sec2 - sec1).isWithin(0.01f).of(2.0f)
+    assertThat(cont2 - cont1).isWithin(0.01f).of(2.5f)
+    assertThat(player.snapshotState()[RemoteContext.ID_ANIMATION_TIME]).isEqualTo(2.5f)
+    assertThat(second.needsRepaint).isTrue()
+    assertThat(second.nextWakeDelayMs).isEqualTo(252L)
+  }
+
+  @Test
+  fun renderFrame_beforeLoadOrBeforeViewport_throwsIllegalState() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val validBytes = encodeDocument { wb -> writeV8Header(wb, width = 80, height = 40) }
+
+    assertFailsWith<IllegalStateException> { player.dumpLayoutTree() }
+    assertFailsWith<IllegalStateException> { player.snapshotState() }
+    assertFailsWith<IllegalStateException> { player.renderFrame() }
+
+    player.setViewport(TerminalMetrics(columns = 10, rows = 4))
+    assertFailsWith<IllegalStateException> { player.dumpLayoutTree() }
+    assertFailsWith<IllegalStateException> { player.snapshotState() }
+    assertFailsWith<IllegalStateException> { player.renderFrame() }
+
+    val loadOnlyPlayer = TerminalDocumentPlayer(RecordingProfile())
+    loadOnlyPlayer.load(validBytes)
+    assertThat(loadOnlyPlayer.dumpLayoutTree()).isEmpty()
+    assertThat(loadOnlyPlayer.snapshotState()[RemoteContext.ID_API_LEVEL])
+      .isEqualTo(CoreDocument.getDocumentApiLevel().toFloat())
+    assertFailsWith<IllegalStateException> { loadOnlyPlayer.renderFrame() }
+  }
+
+  @Test
+  fun renderFrame_staticContinuousAndPaintRequestedRepaint_schedulesAndClearsFlags() {
+    val clock = FakeTestClock(initialMillis = 10_000L)
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile = profile, clock = clock)
+    val staticBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 80, height = 40)
+      DrawRect.apply(wb, 0f, 0f, 8f, 16f)
+    }
+    player.setViewport(TerminalMetrics(columns = 10, rows = 4))
+    player.load(staticBytes)
+
+    val idle = player.renderFrame()
+    assertThat(idle.needsRepaint).isFalse()
+    assertThat(idle.nextWakeDelayMs).isNull()
+    assertThat(profile.lastPaintContext!!.endFrameCalls).isEqualTo(1)
+    assertThat(profile.lastPaintContext!!.resetCalls).isAtLeast(1)
+
+    // Request repaint on next paint only; verify flag is cleared afterward so it does not leak.
+    profile.lastPaintContext!!.requestRepaintOnNextDraw = true
+    val dirty = player.renderFrame()
+    assertThat(dirty.needsRepaint).isTrue()
+    assertThat(dirty.nextWakeDelayMs).isEqualTo(0L)
+    assertThat(profile.lastPaintContext!!.doesNeedsRepaint()).isFalse()
+    assertThat(profile.lastPaintContext!!.endFrameCalls).isEqualTo(2)
+
+    val cleanAgain = player.renderFrame()
+    assertThat(cleanAgain.needsRepaint).isFalse()
+    assertThat(cleanAgain.nextWakeDelayMs).isNull()
+
+    // Continuous time listener yields immediate next-frame wake delay (0L).
+    val continuousBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 80, height = 40)
+      FloatExpression.apply(wb, 60, floatArrayOf(RemoteContext.FLOAT_CONTINUOUS_SEC), null)
+    }
+    player.load(continuousBytes)
+    val continuousResult = player.renderFrame()
+    assertThat(continuousResult.needsRepaint).isTrue()
+    assertThat(continuousResult.nextWakeDelayMs).isEqualTo(0L)
+  }
+
+  @Test
+  fun renderFrame_wakeInAndPaintReset_resetsEachFrameAndHonorsPositiveWakeOnly() {
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile = profile, clock = FakeTestClock(5_000L))
+    player.setViewport(TerminalMetrics(columns = 10, rows = 4))
+
+    val wakeBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 80, height = 40)
+      WakeIn.apply(wb, 0.25f)
+      DrawRect.apply(wb, 0f, 0f, 8f, 16f)
+    }
+    player.load(wakeBytes)
+    val first = player.renderFrame()
+    val resetAfterFirst = profile.lastPaintContext!!.resetCalls
+    assertThat(first.needsRepaint).isTrue()
+    assertThat(first.nextWakeDelayMs).isEqualTo(250L)
+
+    player.renderFrame()
+    assertThat(profile.lastPaintContext!!.resetCalls).isGreaterThan(resetAfterFirst)
+
+    // Negative control: negative WakeIn must never produce a negative delay or throw.
+    val negativeWakeBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 80, height = 40)
+      WakeIn.apply(wb, -1f)
+    }
+    player.load(negativeWakeBytes)
+    val negativeWakeResult = player.renderFrame()
+    assertThat(negativeWakeResult.needsRepaint).isFalse()
+    assertThat(negativeWakeResult.nextWakeDelayMs).isNull()
+  }
+
+  @Test
+  fun setViewport_beforeAndAfterLoad_appliesGeometryAndTriggersRemeasure() {
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile)
+    val bytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 100, height = 100)
+      RootLayoutComponent.apply(wb, 1)
+      BoxLayout.apply(wb, 2, -1, 0, 0)
+      WidthModifierOperation.apply(wb, 1, 1f) // MATCH_PARENT
+      HeightModifierOperation.apply(wb, 1, 1f) // MATCH_PARENT
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+    }
+
+    val metricsA =
+      TerminalMetrics(columns = 10, rows = 4, cellPixelWidth = 8f, cellPixelHeight = 16f)
+    player.setViewport(metricsA)
+    player.load(bytes)
+    val frameA = player.renderFrame().frame
+
+    assertThat(frameA.grid.columns).isEqualTo(10)
+    assertThat(frameA.grid.rows).isEqualTo(4)
+    assertThat(player.activeContext?.density).isEqualTo(metricsA.density)
+    assertThat(player.dumpLayoutTree())
+      .contains("LAYOUT id=1 type=RootLayoutComponent x=0.0 y=0.0 w=80.0 h=64.0")
+
+    val metricsB =
+      TerminalMetrics(columns = 20, rows = 6, cellPixelWidth = 10f, cellPixelHeight = 20f)
+    player.setViewport(metricsB)
+    val frameB = player.renderFrame().frame
+
+    assertThat(frameB.grid.columns).isEqualTo(20)
+    assertThat(frameB.grid.rows).isEqualTo(6)
+    assertThat(player.activeContext?.density).isEqualTo(metricsB.density)
+    assertThat(player.dumpLayoutTree())
+      .contains("LAYOUT id=1 type=RootLayoutComponent x=0.0 y=0.0 w=200.0 h=120.0")
+  }
+
+  @Test
+  fun setTheme_beforeAndAfterLoad_switchesColorThemesAndThemedSections() {
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile)
+    val lightColor = 0xFFEEEEEE.toInt()
+    val darkColor = 0xFF111111.toInt()
+    val bytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 160, height = 64)
+      TextData.apply(wb, 42, "surface")
+      ColorTheme.apply(wb, 43, 42, 0, 0, lightColor, darkColor)
+      Theme.apply(wb, Theme.LIGHT)
+      DrawRect.apply(wb, 0f, 0f, 8f, 16f) // col 0
+      Theme.apply(wb, Theme.DARK)
+      DrawRect.apply(wb, 8f, 0f, 16f, 16f) // col 1
+      Theme.apply(wb, Theme.UNSPECIFIED)
+    }
+
+    player.setTheme(TerminalTheme.LIGHT)
+    player.setViewport(TerminalMetrics(columns = 4, rows = 2))
+    player.load(bytes)
+
+    assertThat(player.activeContext?.getColor(43)).isEqualTo(lightColor)
+    val lightFrame = player.renderFrame().frame
+    assertThat(lightFrame.grid[0, 0]).isEqualTo(Cell("R"))
+    assertThat(lightFrame.grid[1, 0])
+      .isEqualTo(Cell.EMPTY) // negative control: DARK section skipped
+
+    player.setTheme(TerminalTheme.DARK)
+    assertThat(player.activeContext?.getColor(43)).isEqualTo(darkColor)
+    val darkFrame = player.renderFrame().frame
+    assertThat(darkFrame.grid[0, 0])
+      .isEqualTo(Cell.EMPTY) // negative control: LIGHT section skipped
+    assertThat(darkFrame.grid[1, 0]).isEqualTo(Cell("R"))
+
+    player.setTheme(TerminalTheme.UNKNOWN)
+    assertThat(player.activeContext?.theme).isEqualTo(Theme.UNSPECIFIED)
+    val unknownFrame = player.renderFrame().frame
+    assertThat(unknownFrame.grid[0, 0]).isEqualTo(Cell("R"))
+    assertThat(unknownFrame.grid[1, 0]).isEqualTo(Cell("R"))
+  }
+
+  @Test
+  fun setVariableOverride_supportedTypesClearAndReload_appliesClearsAndRejectsInvalid() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val bitmap = DecodedBitmap(1, 1, intArrayOf(0xFF123456.toInt()))
+    val red = TerminalColor.Rgb.of(255, 0, 0)
+    val blue = TerminalColor.Rgb.of(0, 0, 255)
+    val bytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 80, height = 40)
+      NamedVariable.apply(wb, 42, NamedVariable.STRING_TYPE, "title")
+      TextData.apply(wb, 42, "defaultTitle")
+      NamedVariable.apply(wb, 43, NamedVariable.FLOAT_TYPE, "progress")
+      FloatConstant.apply(wb, 43, 0.25f)
+      NamedVariable.apply(wb, 44, NamedVariable.INT_TYPE, "count")
+      IntegerConstant.apply(wb, 44, 1)
+      NamedVariable.apply(wb, 45, NamedVariable.INT_TYPE, "enabled")
+      IntegerConstant.apply(wb, 45, 0)
+      NamedVariable.apply(wb, 46, NamedVariable.LONG_TYPE, "stamp")
+      LongConstant.apply(wb, 46, 100L)
+      NamedVariable.apply(wb, 47, NamedVariable.COLOR_TYPE, "accent")
+      ColorConstant.apply(wb, 47, 0xFF00FF00.toInt())
+      NamedVariable.apply(wb, 48, NamedVariable.COLOR_TYPE, "secondary")
+      ColorConstant.apply(wb, 48, 0xFFAAAAAA.toInt())
+      NamedVariable.apply(wb, 49, NamedVariable.IMAGE_TYPE, "icon")
+    }
+
+    // Configure overrides BEFORE load().
+    player.setVariableOverride("title", "overrideTitle")
+    player.setVariableOverride("progress", 0.9f)
+    player.setVariableOverride("count", 42)
+    player.setVariableOverride("enabled", true)
+    player.setVariableOverride("stamp", 999L)
+    player.setVariableOverride("accent", red)
+    player.setVariableOverride("secondary", blue)
+    player.setVariableOverride("icon", bitmap)
+
+    player.load(bytes)
+    val ctx = player.activeContext!!
+    assertThat(ctx.getText(42)).isEqualTo("overrideTitle")
+    assertThat(ctx.getFloat(43)).isEqualTo(0.9f)
+    assertThat(ctx.getInteger(44)).isEqualTo(42)
+    assertThat(ctx.getInteger(45)).isEqualTo(1)
+    assertThat(ctx.getLong(46)).isEqualTo(999L)
+    assertThat(ctx.getColor(47)).isEqualTo(red.argb)
+    assertThat(ctx.getColor(48)).isEqualTo(blue.argb)
+    assertThat(ctx.getBitmap(49)).isEqualTo(bitmap)
+
+    // Clear accent color while keeping secondary color locked, and clear title/progress/stamp.
+    player.clearVariableOverride("accent")
+    player.clearVariableOverride("title")
+    player.clearVariableOverride("progress")
+    player.clearVariableOverride("stamp")
+    player.clearVariableOverride("unknownName") // safe no-op
+
+    ctx.loadColor(47, 0xFF112233.toInt())
+    ctx.loadColor(48, 0xFF445566.toInt())
+    ctx.loadText(42, "restoredTitle")
+    ctx.loadFloat(43, 0.5f)
+    assertThat(ctx.getColor(47)).isEqualTo(0xFF112233.toInt())
+    assertThat(ctx.getColor(48)).isEqualTo(blue.argb) // secondary stays overridden!
+    assertThat(ctx.getText(42)).isEqualTo("restoredTitle")
+    assertThat(ctx.getFloat(43)).isEqualTo(0.5f)
+
+    // Reloading must NOT resurrect cleared overrides, while still preserving surviving ones.
+    player.load(bytes)
+    val reloaded = player.activeContext!!
+    assertThat(reloaded.getText(42)).isEqualTo("defaultTitle")
+    assertThat(reloaded.getFloat(43)).isEqualTo(0.25f)
+    assertThat(reloaded.getLong(46)).isEqualTo(100L)
+    assertThat(reloaded.getColor(47)).isEqualTo(0xFF00FF00.toInt())
+    assertThat(reloaded.getInteger(44)).isEqualTo(42)
+    assertThat(reloaded.getColor(48)).isEqualTo(blue.argb)
+
+    // Negative controls: blank names and unsupported value types fail fast.
+    assertFailsWith<IllegalArgumentException> { player.setVariableOverride("   ", "v") }
+    assertFailsWith<IllegalArgumentException> { player.clearVariableOverride("") }
+    assertFailsWith<IllegalArgumentException> { player.setVariableOverride("x", 1.25) }
+    assertFailsWith<IllegalArgumentException> {
+      player.setVariableOverride("x", TerminalColor.Default)
+    }
+    assertFailsWith<IllegalArgumentException> { player.setVariableOverride("x", Any()) }
+  }
+}
