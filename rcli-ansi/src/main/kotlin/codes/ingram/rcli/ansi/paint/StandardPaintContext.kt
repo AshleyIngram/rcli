@@ -34,6 +34,8 @@ class StandardPaintContext(
 
   private val clipDepthStack: ArrayDeque<Int> = ArrayDeque()
   private var currentClipDepth: Int = 0
+  private val vectorDrawer: StandardVectorDrawer = StandardVectorDrawer(this)
+  private val bitmapDrawer: HalfBlockBitmapDrawer = HalfBlockBitmapDrawer(this)
 
   override fun savePaint() {
     paintStateStack.savePaint()
@@ -351,13 +353,19 @@ class StandardPaintContext(
     }
   }
 
-  // Vector, bitmap, path, and graphics-layer stubs (vector & bitmap rendering land in M1B-5).
+  // Vector, path, curved-text fallback, and half-block bitmap delegations.
 
-  override fun drawLine(x1: Float, y1: Float, x2: Float, y2: Float) = Unit
+  override fun drawLine(x1: Float, y1: Float, x2: Float, y2: Float) {
+    vectorDrawer.drawLine(x1, y1, x2, y2)
+  }
 
-  override fun drawCircle(centerX: Float, centerY: Float, radius: Float) = Unit
+  override fun drawCircle(centerX: Float, centerY: Float, radius: Float) {
+    vectorDrawer.drawCircle(centerX, centerY, radius)
+  }
 
-  override fun drawOval(left: Float, top: Float, right: Float, bottom: Float) = Unit
+  override fun drawOval(left: Float, top: Float, right: Float, bottom: Float) {
+    vectorDrawer.drawOval(left, top, right, bottom)
+  }
 
   override fun drawArc(
     left: Float,
@@ -366,7 +374,9 @@ class StandardPaintContext(
     bottom: Float,
     startAngle: Float,
     sweepAngle: Float,
-  ) = Unit
+  ) {
+    vectorDrawer.drawArc(left, top, right, bottom, startAngle, sweepAngle)
+  }
 
   override fun drawSector(
     left: Float,
@@ -375,18 +385,29 @@ class StandardPaintContext(
     bottom: Float,
     startAngle: Float,
     sweepAngle: Float,
-  ) = Unit
+  ) {
+    vectorDrawer.drawSector(left, top, right, bottom, startAngle, sweepAngle)
+  }
 
-  override fun drawPath(id: Int, start: Float, end: Float) = Unit
+  override fun drawPath(id: Int, start: Float, end: Float) {
+    vectorDrawer.drawPath(id, start, end)
+  }
 
-  override fun drawTweenPath(path1Id: Int, path2Id: Int, tween: Float, start: Float, stop: Float) =
-    Unit
+  override fun drawTweenPath(path1Id: Int, path2Id: Int, tween: Float, start: Float, stop: Float) {
+    vectorDrawer.drawTweenPath(path1Id, path2Id, tween, start, stop)
+  }
 
-  override fun tweenPath(out: Int, path1: Int, path2: Int, tween: Float) = Unit
+  override fun tweenPath(out: Int, path1: Int, path2: Int, tween: Float) {
+    vectorDrawer.tweenPath(out, path1, path2, tween)
+  }
 
-  override fun combinePath(out: Int, path1: Int, path2: Int, operation: Byte) = Unit
+  override fun combinePath(out: Int, path1: Int, path2: Int, operation: Byte) {
+    vectorDrawer.combinePath(out, path1, path2, operation)
+  }
 
-  override fun drawBitmap(id: Int, left: Float, top: Float, right: Float, bottom: Float) = Unit
+  override fun drawBitmap(id: Int, left: Float, top: Float, right: Float, bottom: Float) {
+    bitmapDrawer.drawBitmap(id, left, top, right, bottom)
+  }
 
   @Suppress("LongParameterList") // Mandatory 10-param override of PaintContext.drawBitmap
   override fun drawBitmap(
@@ -400,9 +421,49 @@ class StandardPaintContext(
     dstRight: Int,
     dstBottom: Int,
     cdId: Int,
-  ) = Unit
+  ) {
+    bitmapDrawer.drawBitmap(
+      id = id,
+      src = BitmapSourceRect(srcLeft, srcTop, srcRight, srcBottom),
+      dst =
+        BitmapDestRect(
+          dstLeft.toDouble(),
+          dstTop.toDouble(),
+          dstRight.toDouble(),
+          dstBottom.toDouble(),
+        ),
+    )
+  }
 
-  override fun drawTextOnPath(textId: Int, pathId: Int, hOffset: Float, vOffset: Float) = Unit
+  override fun drawTextOnPath(textId: Int, pathId: Int, hOffset: Float, vOffset: Float) {
+    vectorDrawer.drawTextOnPath(textId, pathId, hOffset, vOffset)
+  }
+
+  @Suppress("LongParameterList") // Mandatory 8-param override of PaintContext.drawTextOnCircle
+  override fun drawTextOnCircle(
+    textId: Int,
+    centerX: Float,
+    centerY: Float,
+    radius: Float,
+    startAngle: Float,
+    warpRadiusOffset: Float,
+    alignment: Int,
+    placement: Int,
+  ) {
+    vectorDrawer.drawTextOnCircle(
+      textId = textId,
+      spec =
+        CircleTextPlacement(
+          centerX = centerX,
+          centerY = centerY,
+          radius = radius,
+          startAngle = startAngle,
+          warpRadiusOffset = warpRadiusOffset,
+          alignment = alignment,
+          placement = placement,
+        ),
+    )
+  }
 
   override fun clipPath(pathId: Int, regionOp: Int) = Unit
 
