@@ -54,6 +54,10 @@ class StandardTerminalProfileTest {
     assertThat(profile.classifiedOpcodes.keys).isEqualTo(knownOpcodes)
     assertThat(profile.classifiedOpcodes.keys.toList()).isInOrder()
     assertThat(profile.classifiedOpcodes).isSameInstanceAs(otherProfile.classifiedOpcodes)
+    val countsByLevel = profile.classifiedOpcodes.values.groupingBy { it }.eachCount()
+    assertThat(countsByLevel[SupportLevel.SUPPORTED]).isEqualTo(114)
+    assertThat(countsByLevel[SupportLevel.APPROXIMATED]).isEqualTo(44)
+    assertThat(countsByLevel[SupportLevel.UNSUPPORTED]).isEqualTo(26)
     for ((opcode, level) in profile.classifiedOpcodes) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(level)
     }
@@ -90,7 +94,6 @@ class StandardTerminalProfileTest {
         Operations.TEXT_FROM_FLOAT,
         Operations.TEXT_MERGE,
         Operations.TEXT_SUBTEXT,
-        Operations.TEXT_MEASURE,
         Operations.TEXT_LENGTH,
         Operations.TEXT_TRANSFORM,
         Operations.TOUCH_EXPRESSION,
@@ -125,7 +128,6 @@ class StandardTerminalProfileTest {
         Operations.MODIFIER_HEIGHT,
         Operations.MODIFIER_PADDING,
         Operations.MODIFIER_VISIBILITY,
-        Operations.MODIFIER_CLIP_RECT,
         Operations.MODIFIER_CLICK,
         Operations.MODIFIER_SCROLL,
         Operations.MODIFIER_OFFSET,
@@ -137,6 +139,13 @@ class StandardTerminalProfileTest {
     for (opcode in expectedSupported) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.SUPPORTED)
     }
+
+    // Negative controls: cell-snapped clip modifiers, monospace text bounds measurement, and
+    // ignored embedded fonts must not be overstated as SUPPORTED.
+    assertThat(profile.opcodeSupport(Operations.MODIFIER_CLIP_RECT))
+      .isNotEqualTo(SupportLevel.SUPPORTED)
+    assertThat(profile.opcodeSupport(Operations.TEXT_MEASURE)).isNotEqualTo(SupportLevel.SUPPORTED)
+    assertThat(profile.opcodeSupport(Operations.DATA_FONT)).isNotEqualTo(SupportLevel.SUPPORTED)
   }
 
   @Test
@@ -147,7 +156,7 @@ class StandardTerminalProfileTest {
         Operations.CORE_TEXT,
         Operations.LAYOUT_TEXT,
         Operations.TEXT_STYLE,
-        Operations.DATA_FONT,
+        Operations.TEXT_MEASURE,
         Operations.DRAW_TEXT_RUN,
         Operations.DRAW_TEXT_ANCHOR,
         Operations.DRAW_TEXT_ON_PATH,
@@ -181,6 +190,7 @@ class StandardTerminalProfileTest {
         Operations.DRAW_BITMAP_INT,
         Operations.DRAW_BITMAP_SCALED,
         Operations.CLIP_RECT,
+        Operations.MODIFIER_CLIP_RECT,
         Operations.MATRIX_SAVE,
         Operations.MATRIX_RESTORE,
         Operations.MATRIX_TRANSLATE,
@@ -189,17 +199,22 @@ class StandardTerminalProfileTest {
         Operations.MATRIX_SKEW,
       )
 
+    assertThat(expectedApproximated).hasSize(44)
     for (opcode in expectedApproximated) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.APPROXIMATED)
     }
+    assertThat(profile.opcodeSupport(Operations.MODIFIER_CLIP_RECT))
+      .isEqualTo(profile.opcodeSupport(Operations.CLIP_RECT))
+    assertThat(profile.opcodeSupport(Operations.DATA_FONT)).isNotEqualTo(SupportLevel.APPROXIMATED)
   }
 
   @Test
-  fun opcodeSupport_shaders3dAudioHapticsAndUnknownOpcodes_returnsUnsupported() {
+  fun opcodeSupport_shadersFonts3dAudioHapticsAndUnknownOpcodes_returnsUnsupported() {
     val profile = StandardTerminalProfile()
     val expectedClassifiedUnsupported =
       listOf(
         Operations.DATA_SHADER,
+        Operations.DATA_FONT,
         Operations.CLIP_PATH,
         Operations.MODIFIER_CLIP_PATH,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN_ON_PATH,
@@ -226,10 +241,16 @@ class StandardTerminalProfileTest {
         Operations.MODIFIER_GRAPHICS_LAYER,
       )
 
+    assertThat(expectedClassifiedUnsupported).hasSize(26)
     for (opcode in expectedClassifiedUnsupported) {
       assertThat(profile.classifiedOpcodes).containsKey(opcode)
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.UNSUPPORTED)
     }
+    assertThat(profile.opcodeSupport(Operations.DATA_FONT))
+      .isEqualTo(profile.opcodeSupport(Operations.DATA_SHADER))
+    assertThat(profile.opcodeSupport(Operations.MODIFIER_CLIP_RECT))
+      .isEqualTo(SupportLevel.APPROXIMATED)
+    assertThat(profile.opcodeSupport(Operations.TEXT_MEASURE)).isEqualTo(SupportLevel.APPROXIMATED)
 
     // Negative controls: unregistered / out-of-range opcodes fall back to UNSUPPORTED without
     // polluting classifiedOpcodes.
