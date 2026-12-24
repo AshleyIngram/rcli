@@ -60,11 +60,22 @@ class StandardVectorDrawerTest {
     assertThat(harness.grid[2, 1].bg).isEqualTo(bgColor)
     assertThat(harness.grid[2, 1].fg).isEqualTo(TerminalColor.Rgb(lineColor))
 
-    // Huge finite segment passing through viewport clips safely in Double precision.
+    // Huge finite segments clip in BigDecimal precision and span the entire viewport/clip.
     val hugeHarness = createHarness(columns = 6, rows = 4)
     hugeHarness.applyPaint { setColor(lineColor) }
     hugeHarness.paint.drawLine(-Float.MAX_VALUE, -Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
-    assertThat(countBrailleCells(hugeHarness.grid, CellRect(0, 0, 6, 4))).isGreaterThan(0)
+    assertThat(countBrailleCells(hugeHarness.grid, CellRect(0, 0, 6, 4))).isAtLeast(4)
+    assertThat(countBrailleCells(hugeHarness.grid, CellRect(0, 0, 2, 2))).isGreaterThan(0)
+    assertThat(countBrailleCells(hugeHarness.grid, CellRect(4, 2, 6, 4))).isGreaterThan(0)
+
+    val horizHarness = createHarness(columns = 10, rows = 5)
+    horizHarness.applyPaint { setColor(lineColor) }
+    horizHarness.paint.save()
+    horizHarness.paint.clipRect(32f, 16f, 80f, 64f) // cols 4..10, rows 1..4
+    horizHarness.paint.drawLine(-Float.MAX_VALUE, 32f, Float.MAX_VALUE, 32f)
+    horizHarness.paint.restore()
+    assertThat(countBrailleCells(horizHarness.grid, CellRect(4, 2, 10, 3))).isEqualTo(6)
+    assertThat(countBrailleCells(horizHarness.grid, CellRect(0, 0, 4, 5))).isEqualTo(0)
 
     // Negative controls: NaN, Utils.asNan, Infinity, zero alpha, singular matrix.
     val snap = harness.grid.snapshot()
@@ -216,7 +227,9 @@ class StandardVectorDrawerTest {
     strokeHarness.paint.drawSector(112f, 16f, 16f, 112f, 0f, 90f)
     assertThat(strokeHarness.grid.snapshot()).isEqualTo(snap)
   }
+}
 
+class StandardPathAndCurvedTextTest {
   @Test
   fun drawPath_moveLineQuadConicCubicClose_decodesAllUpstreamVerbs() {
     val harness = createHarness(columns = 14, rows = 6)
@@ -467,7 +480,19 @@ class StandardVectorDrawerTest {
     assertThat(harness.grid[4, 1].grapheme).isEqualTo("K")
     assertThat(harness.grid[3, 1].fg).isEqualTo(TerminalColor.Rgb(textColor))
 
-    // Clip restricts output; missing text/path, NaN offsets, and 0-alpha are no-ops.
+    // Clip restricts output: clip to cols 3..4, row 1..2 so "K" at col 4 is clipped out.
+    val clippedHarness = createHarness(columns = 12, rows = 4)
+    clippedHarness.context.loadText(1, "OK")
+    clippedHarness.context.loadPathData(2, 0, anchorPath)
+    clippedHarness.applyPaint { setColor(textColor) }
+    clippedHarness.paint.save()
+    clippedHarness.paint.clipRect(24f, 16f, 32f, 32f) // col 3 only, row 1 only
+    clippedHarness.paint.drawTextOnPath(1, 2, 8f, 0f)
+    clippedHarness.paint.restore()
+    assertThat(clippedHarness.grid[3, 1].grapheme).isEqualTo("O")
+    assertThat(clippedHarness.grid[4, 1]).isEqualTo(Cell.EMPTY)
+
+    // Negative controls: missing text/path, NaN offsets, and 0-alpha are no-ops.
     val snap = harness.grid.snapshot()
     harness.paint.drawTextOnPath(999, 2, 0f, 0f)
     harness.paint.drawTextOnPath(1, 999, 0f, 0f)
@@ -523,6 +548,256 @@ class StandardVectorDrawerTest {
     harness.applyPaint { setAlpha(0f) }
     harness.paint.drawTextOnCircle(1, 80f, 48f, 16f, 0f, 0f, 0, 0)
     assertThat(harness.grid.snapshot()).isEqualTo(snap)
+  }
+
+  @Test
+  fun drawArc_filledChordAndLargeStartAngle_preservesGeometryAndNormalization() {
+    val arcFill = createHarness(columns = 16, rows = 8)
+    val sectorFill = createHarness(columns = 16, rows = 8)
+    val color = 0xFF55AAFF.toInt()
+    arcFill.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(color)
+    }
+    sectorFill.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(color)
+    }
+    // 0°..90° chord fill leaves center (8, 4) empty, unlike drawSector which fills to center.
+    arcFill.paint.drawArc(16f, 16f, 112f, 112f, 0f, 90f)
+    sectorFill.paint.drawSector(16f, 16f, 112f, 112f, 0f, 90f)
+    assertThat(isBraille(arcFill.grid[8, 4].grapheme)).isFalse()
+    assertThat(isBraille(sectorFill.grid[8, 4].grapheme)).isTrue()
+    assertThat(countBrailleCells(arcFill.grid, CellRect(8, 4, 15, 8))).isGreaterThan(4)
+    assertThat(countBrailleDots(sectorFill.grid, CellRect(8, 4, 15, 8)))
+      .isGreaterThan(countBrailleDots(arcFill.grid, CellRect(8, 4, 15, 8)))
+
+    // Large startAngle = 1e20f matches normalized startAngle across fill, rotated stroke, and fast
+    // path.
+    val hugeStart = 1e20f
+    val normalizedStart = (((hugeStart.toDouble() % 360.0) + 360.0) % 360.0).toFloat()
+
+    val fillHuge = createHarness(columns = 12, rows = 6)
+    val fillNorm = createHarness(columns = 12, rows = 6)
+    fillHuge.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(color)
+    }
+    fillNorm.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(color)
+    }
+    fillHuge.paint.drawArc(16f, 16f, 80f, 80f, hugeStart, 360f)
+    fillNorm.paint.drawArc(16f, 16f, 80f, 80f, normalizedStart, 360f)
+    assertThat(countBrailleDots(fillHuge.grid, CellRect(0, 0, 12, 6))).isGreaterThan(100)
+    assertThat(fillHuge.grid.snapshot()).isEqualTo(fillNorm.grid.snapshot())
+
+    val rotHuge = createHarness(columns = 12, rows = 6)
+    val rotNorm = createHarness(columns = 12, rows = 6)
+    rotHuge.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(color)
+    }
+    rotNorm.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(color)
+    }
+    rotHuge.paint.matrixRotate(45f, 48f, 48f)
+    rotNorm.paint.matrixRotate(45f, 48f, 48f)
+    rotHuge.paint.drawArc(16f, 16f, 80f, 80f, hugeStart, 180f)
+    rotNorm.paint.drawArc(16f, 16f, 80f, 80f, normalizedStart, 180f)
+    assertThat(countBrailleDots(rotHuge.grid, CellRect(0, 0, 12, 6))).isGreaterThan(15)
+    assertThat(rotHuge.grid.snapshot()).isEqualTo(rotNorm.grid.snapshot())
+
+    val fastHuge = createHarness(columns = 12, rows = 6)
+    val fastNorm = createHarness(columns = 12, rows = 6)
+    fastHuge.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(color)
+    }
+    fastNorm.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(color)
+    }
+    fastHuge.paint.drawArc(16f, 16f, 80f, 80f, hugeStart, 90f)
+    fastNorm.paint.drawArc(16f, 16f, 80f, 80f, normalizedStart, 90f)
+    assertThat(fastHuge.grid.snapshot()).isEqualTo(fastNorm.grid.snapshot())
+  }
+
+  @Test
+  fun drawSector_rotatedAndSmallScale_preservesMultiColumnGeometry() {
+    val color = 0xFF44EEAA.toInt()
+    // 90°-rotated sector moves 0°..90° wedge from bottom-right into bottom-left quadrant.
+    val rotSector = createHarness(columns = 16, rows = 8)
+    rotSector.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(color)
+    }
+    rotSector.paint.matrixRotate(90f, 64f, 64f)
+    rotSector.paint.drawSector(16f, 16f, 112f, 112f, 0f, 90f)
+    assertThat(countBrailleCells(rotSector.grid, CellRect(2, 4, 8, 8))).isGreaterThan(4)
+    assertThat(countBrailleCells(rotSector.grid, CellRect(9, 4, 15, 8))).isEqualTo(0)
+
+    // Small-scale rotated circle and sector use sampled path (not collapsed to 1 column).
+    val smallCircle = createHarness(columns = 16, rows = 10)
+    smallCircle.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(color)
+    }
+    smallCircle.paint.translate(64f, 80f)
+    smallCircle.paint.matrixRotate(45f, 0f, 0f)
+    smallCircle.paint.scale(1e-6f, 1e-6f)
+    smallCircle.paint.drawCircle(0f, 0f, 32_000_000f)
+    assertThat(brailleColumnSpan(smallCircle.grid)).isAtLeast(6)
+
+    val smallSector = createHarness(columns = 16, rows = 10)
+    smallSector.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(color)
+    }
+    smallSector.paint.translate(64f, 32f)
+    smallSector.paint.matrixRotate(45f, 0f, 0f)
+    smallSector.paint.scale(1e-6f, 1e-6f)
+    smallSector.paint.drawSector(0f, 0f, 40_000_000f, 40_000_000f, 0f, 90f)
+    assertThat(brailleColumnSpan(smallSector.grid)).isAtLeast(3)
+  }
+
+  @Test
+  fun tweenPath_rewoundPaddingAndNegativeConicWeight_acceptsPaddingAndRejectsNegativeWeight() {
+    val harness = createHarness(columns = 10, rows = 5)
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(0xFF99FF55.toInt())
+    }
+    // Rewound RemotePathBase retains stale CLOSE_NAN tokens in LINE's unused padding slots [1..2].
+    val rewound1 =
+      RemotePathBase()
+        .apply {
+          close()
+          close()
+          close()
+          rewind()
+          lineTo(40f, 32f)
+        }
+        .createFloatArray()
+    val rewound2 =
+      RemotePathBase()
+        .apply {
+          close()
+          close()
+          close()
+          rewind()
+          lineTo(64f, 48f)
+        }
+        .createFloatArray()
+    assertThat(rewound1[1].isNaN()).isTrue()
+    assertThat(rewound1[2].isNaN()).isTrue()
+
+    harness.context.loadPathData(1, 0, rewound1)
+    harness.context.loadPathData(2, 0, rewound2)
+
+    harness.paint.combinePath(out = 3, path1 = 1, path2 = 2, operation = PathCombine.OP_UNION)
+    assertThat(harness.context.getPathData(3)).isNotNull()
+
+    harness.paint.tweenPath(out = 4, path1 = 1, path2 = 2, tween = 0.5f)
+    val blended = harness.context.getPathData(4)
+    assertThat(blended).isNotNull()
+    assertThat(blended!![1]).isEqualTo(0f)
+    assertThat(blended[2]).isEqualTo(0f)
+    assertThat(blended[3]).isWithin(0.01f).of(52f)
+    assertThat(blended[4]).isWithin(0.01f).of(40f)
+
+    harness.paint.drawTweenPath(1, 2, 0.5f, 0f, 1f)
+    assertThat(countBrailleCells(harness.grid, CellRect(0, 0, 10, 5))).isGreaterThan(2)
+
+    // Negative conic weight inputs and overshoot tween producing negative weight are rejected.
+    val conicA =
+      floatArrayOf(PathData.MOVE_NAN, 0f, 0f, PathData.CONIC_NAN, 0f, 0f, 20f, 0f, 40f, 40f, 0.5f)
+    val conicB =
+      floatArrayOf(PathData.MOVE_NAN, 0f, 0f, PathData.CONIC_NAN, 0f, 0f, 20f, 0f, 40f, 40f, 2.0f)
+    val conicNeg =
+      floatArrayOf(PathData.MOVE_NAN, 0f, 0f, PathData.CONIC_NAN, 0f, 0f, 20f, 0f, 40f, 40f, -0.25f)
+    assertThat(StandardPathCodec.interpolatePathData(conicA, conicB, -1f)).isNull()
+    assertThat(StandardPathCodec.interpolatePathData(conicNeg, conicB, 0.5f)).isNull()
+
+    harness.context.loadPathData(10, 0, conicA)
+    harness.context.loadPathData(11, 0, conicB)
+    val before = harness.context.getPathData(4)!!.copyOf()
+    harness.paint.tweenPath(out = 4, path1 = 10, path2 = 11, tween = -1f)
+    assertThat(harness.context.getPathData(4)).isEqualTo(before)
+  }
+
+  @Test
+  fun combinePath_xorAndUnmovedSecondPath_insertsMovePrefixWithoutStitching() {
+    val harness = createHarness(columns = 12, rows = 5)
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(0xFFFFAA33.toInt())
+    }
+    // path1 draws far right at x=72..88, y=16; path2 omits MOVE and draws from implicit (0,0) to
+    // (0,64).
+    val p1 =
+      RemotePathBase()
+        .apply {
+          moveTo(72f, 16f)
+          lineTo(88f, 16f)
+        }
+        .createFloatArray()
+    val p2NoMove = floatArrayOf(PathData.LINE_NAN, 0f, 0f, 0f, 64f)
+    harness.context.loadPathData(1, 0, p1)
+    harness.context.loadPathData(2, 0, p2NoMove)
+
+    harness.paint.combinePath(out = 3, path1 = 1, path2 = 2, operation = PathCombine.OP_XOR)
+    val xorData = harness.context.getPathData(3)
+    assertThat(xorData).isNotNull()
+    assertThat(StandardPathCodec.parseContours(xorData!!)).hasSize(2)
+
+    harness.paint.drawPath(3, 0f, 1f)
+    // Both contours render (col 0 vertical + cols 9..11 horizontal) with zero diagonal stitch in
+    // cols 3..7.
+    assertThat(countBrailleCells(harness.grid, CellRect(0, 0, 1, 5))).isAtLeast(3)
+    assertThat(countBrailleCells(harness.grid, CellRect(9, 1, 12, 2))).isGreaterThan(0)
+    assertThat(countBrailleCells(harness.grid, CellRect(3, 0, 7, 5))).isEqualTo(0)
+
+    // OP_UNION also inserts MOVE(0, 0) prefix identically.
+    val unionData = StandardPathCodec.combinePathData(p1, p2NoMove, PathCombine.OP_UNION)
+    assertThat(unionData).isNotNull()
+    assertThat(StandardPathCodec.parseContours(unionData!!)).hasSize(2)
+  }
+
+  @Test
+  fun drawTextOnCircle_warpRadiusOffsetAndNegativeClamp_shiftsAnchorAccurately() {
+    val harness = createHarness(columns = 20, rows = 6)
+    harness.context.loadText(1, "HI")
+    harness.applyPaint { setColor(0xFF44DDFF.toInt()) }
+
+    // Positive warpRadiusOffset = +16 => effectiveRadius = 32, anchor (64+32=96, 48) => col 12, row
+    // 2.
+    harness.paint.drawTextOnCircle(
+      textId = 1,
+      centerX = 64f,
+      centerY = 48f,
+      radius = 16f,
+      startAngle = 0f,
+      warpRadiusOffset = 16f,
+      alignment = DrawTextOnCircle.Alignment.START.ordinal,
+      placement = DrawTextOnCircle.Placement.OUTSIDE.ordinal,
+    )
+    assertThat(rowText(harness.grid, row = 2, fromCol = 12, toCol = 14)).isEqualTo("HI")
+
+    // Negative warpRadiusOffset = -100 clamps effectiveRadius to 0 => anchor (64, 48) => col 8, row
+    // 3.
+    harness.paint.drawTextOnCircle(
+      textId = 1,
+      centerX = 64f,
+      centerY = 48f,
+      radius = 16f,
+      startAngle = 0f,
+      warpRadiusOffset = -100f,
+      alignment = DrawTextOnCircle.Alignment.START.ordinal,
+      placement = DrawTextOnCircle.Placement.INSIDE.ordinal,
+    )
+    assertThat(rowText(harness.grid, row = 3, fromCol = 8, toCol = 10)).isEqualTo("HI")
   }
 }
 
@@ -602,9 +877,15 @@ class HalfBlockBitmapDrawerTest {
       }
     }
 
-    // Clamped out-of-bounds src (-4, -4)..(2, 2) clamps to TL (0, 0)..(2, 2) = Red at col 0, row 0.
-    harness.paint.drawBitmap(5, -4, -4, 2, 2, 0, 0, 8, 16, 0)
-    assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(r))
+    // Partially out-of-bounds src (-2, 0, 2, 1) on 2x1 [R, B] into dst (0, 0, 32, 16) adjusts dst
+    // proportionally so cols 0..1 stay empty and cols 2..3 paint [R, B].
+    val clampHarness = createHarness(columns = 4, rows = 1)
+    loadRawBitmap(clampHarness.context, id = 6, width = 2, height = 1, intArrayOf(r, b))
+    clampHarness.paint.drawBitmap(6, -2, 0, 2, 1, 0, 0, 32, 16, 0)
+    assertThat(clampHarness.grid[0, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(clampHarness.grid[1, 0]).isEqualTo(Cell.EMPTY)
+    assertThat(clampHarness.grid[2, 0].bg).isEqualTo(TerminalColor.Rgb(r))
+    assertThat(clampHarness.grid[3, 0].bg).isEqualTo(TerminalColor.Rgb(b))
 
     // Completely out-of-bounds or inverted src/dst are safe no-ops.
     val snap = harness.grid.snapshot()
@@ -805,6 +1086,118 @@ class HalfBlockBitmapDrawerTest {
     assertThat(countBrailleCells(surface.grid, CellRect(6, 1, 15, 6))).isGreaterThan(0)
     assertThat(countBrailleCells(surface.grid, CellRect(0, 5, 16, 6))).isGreaterThan(0)
   }
+
+  @Test
+  fun drawBitmap_wideCharAndExistingHalfBlock_preservesContinuationAndCompositesHalves() {
+    // Wide CJK + emoji overwrite preserves continuation background without orphaned continuations.
+    val wideHarness = createHarness(columns = 6, rows = 1)
+    val bgBlue = TerminalColor.Rgb(0xFF0000FF.toInt())
+    wideHarness.grid.clearClipped(Cell(grapheme = " ", bg = bgBlue))
+    wideHarness.grid[0, 0] =
+      Cell(
+        grapheme = "漢",
+        fg = TerminalColor.Rgb(0xFFFFFFFF.toInt()),
+        bg = bgBlue,
+        displayWidth = 2,
+      )
+    wideHarness.grid[2, 0] =
+      Cell(
+        grapheme = "😀",
+        fg = TerminalColor.Rgb(0xFFFFFFFF.toInt()),
+        bg = bgBlue,
+        displayWidth = 2,
+      )
+
+    val opaqueRed = 0xFFFF0000.toInt()
+    val transparent = 0x00000000
+    // 4x2 bitmap: top row opaque red, bottom row transparent => bottom half preserves bgBlue.
+    val topOnlyPixels =
+      intArrayOf(
+        opaqueRed,
+        opaqueRed,
+        opaqueRed,
+        opaqueRed,
+        transparent,
+        transparent,
+        transparent,
+        transparent,
+      )
+    loadRawBitmap(wideHarness.context, id = 20, width = 4, height = 2, topOnlyPixels)
+    wideHarness.paint.drawBitmap(20, 0f, 0f, 32f, 16f)
+
+    for (col in 0 until 4) {
+      assertThat(wideHarness.grid[col, 0].isContinuation).isFalse()
+      assertThat(wideHarness.grid[col, 0].grapheme).isEqualTo("\u2580")
+      assertThat(wideHarness.grid[col, 0].fg).isEqualTo(TerminalColor.Rgb(opaqueRed))
+      assertThat(wideHarness.grid[col, 0].bg).isEqualTo(bgBlue)
+    }
+
+    // Compositing over existing upper (▀) and lower (▄) half-block cells blends/preserves each
+    // half.
+    val halfHarness = createHarness(columns = 2, rows = 1)
+    val green = TerminalColor.Rgb(0xFF00FF00.toInt())
+    val blue = TerminalColor.Rgb(0xFF0000FF.toInt())
+    val halfRed = 0x80FF0000.toInt()
+    // Col 0: existing ▀ (top=green, bot=blue); Col 1: existing ▄ (top=blue, bot=green).
+    halfHarness.grid[0, 0] = Cell(grapheme = "\u2580", fg = green, bg = blue)
+    halfHarness.grid[1, 0] = Cell(grapheme = "\u2584", fg = green, bg = blue)
+    // 2x2 bitmap: col 0 paints top-half 50% red (bot transparent); col 1 paints bot-half 50% red.
+    loadRawBitmap(
+      halfHarness.context,
+      id = 21,
+      width = 2,
+      height = 2,
+      intArrayOf(halfRed, transparent, transparent, halfRed),
+    )
+    halfHarness.paint.drawBitmap(21, 0f, 0f, 16f, 16f)
+
+    // Col 0: top blends 50% red over green => (~128, ~127, 0); bottom stays blue.
+    assertThat(halfHarness.grid[0, 0].grapheme).isEqualTo("\u2580")
+    val c0Top = halfHarness.grid[0, 0].fg as TerminalColor.Rgb
+    assertThat(c0Top.red).isIn(127..128)
+    assertThat(c0Top.green).isIn(127..128)
+    assertThat(c0Top.blue).isEqualTo(0)
+    assertThat(halfHarness.grid[0, 0].bg).isEqualTo(blue)
+
+    // Col 1: bottom blends 50% red over green => (~128, ~127, 0); top stays blue.
+    assertThat(halfHarness.grid[1, 0].grapheme).isEqualTo("\u2584")
+    val c1Bot = halfHarness.grid[1, 0].fg as TerminalColor.Rgb
+    assertThat(c1Bot.red).isIn(127..128)
+    assertThat(c1Bot.green).isIn(127..128)
+    assertThat(c1Bot.blue).isEqualTo(0)
+    assertThat(halfHarness.grid[1, 0].bg).isEqualTo(blue)
+  }
+
+  @Test
+  fun drawBitmap_largeOffsetIntAndOverflowingTransformBounds_rendersVisibleViewport() {
+    val red = 0xFFFF0000.toInt()
+    val redRgb = TerminalColor.Rgb(red)
+
+    // 10-arg Int dst at 200_000_000..200_000_008 under translate(-200_000_000f, 0f) survives Double
+    // precision without Float32 ULP collapse.
+    val offsetHarness = createHarness(columns = 4, rows = 2)
+    loadRawBitmap(offsetHarness.context, id = 30, width = 1, height = 1, intArrayOf(red))
+    offsetHarness.paint.translate(-200_000_000f, 0f)
+    offsetHarness.paint.drawBitmap(30, 0, 0, 1, 1, 200_000_000, 0, 200_000_008, 16, 0)
+    assertThat(offsetHarness.grid[0, 0].bg).isEqualTo(redRgb)
+    assertThat(offsetHarness.grid[1, 0]).isEqualTo(Cell.EMPTY)
+
+    // scale(2f, 2f) with (-2e38f..2e38f) overflows Float32 corners but renders cleanly in Double.
+    val overflowSym = createHarness(columns = 3, rows = 2)
+    loadRawBitmap(overflowSym.context, id = 31, width = 1, height = 1, intArrayOf(red))
+    overflowSym.paint.scale(2f, 2f)
+    overflowSym.paint.drawBitmap(31, -2e38f, -2e38f, 2e38f, 2e38f)
+    assertThat(overflowSym.grid[0, 0].bg).isEqualTo(redRgb)
+    assertThat(overflowSym.grid[2, 1].bg).isEqualTo(redRgb)
+
+    // scale(2f, 2f) with (0f, 0f, Float.MAX_VALUE, Float.MAX_VALUE) also paints visible cells.
+    val overflowPos = createHarness(columns = 3, rows = 2)
+    loadRawBitmap(overflowPos.context, id = 32, width = 1, height = 1, intArrayOf(red))
+    overflowPos.paint.scale(2f, 2f)
+    overflowPos.paint.drawBitmap(32, 0f, 0f, Float.MAX_VALUE, Float.MAX_VALUE)
+    assertThat(overflowPos.grid[0, 0].bg).isEqualTo(redRgb)
+    assertThat(overflowPos.grid[2, 1].bg).isEqualTo(redRgb)
+  }
 }
 
 private fun createHarness(
@@ -873,6 +1266,20 @@ private fun countBrailleDots(grid: CellGrid, rect: CellRect): Int {
     }
   }
   return dots
+}
+
+private fun brailleColumnSpan(grid: CellGrid): Int {
+  var minCol = Int.MAX_VALUE
+  var maxCol = Int.MIN_VALUE
+  for (row in 0 until grid.rows) {
+    for (col in 0 until grid.columns) {
+      if (isBraille(grid[col, row].grapheme)) {
+        minCol = minOf(minCol, col)
+        maxCol = maxOf(maxCol, col)
+      }
+    }
+  }
+  return if (minCol <= maxCol) maxCol - minCol + 1 else 0
 }
 
 private fun rowText(grid: CellGrid, row: Int, fromCol: Int, toCol: Int): String = buildString {

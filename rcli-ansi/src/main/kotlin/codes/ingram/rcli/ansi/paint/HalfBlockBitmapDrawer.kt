@@ -5,7 +5,10 @@ import codes.ingram.rcli.core.context.TerminalRemoteContext
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellGrid
+import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.TerminalColor
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
@@ -55,7 +58,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
 
   fun drawBitmap(id: Int, src: BitmapSourceRect, dst: BitmapDestRect) {
     val bitmap = lookupBitmap(id) ?: return
-    if (src.left >= src.right || src.top >= src.bottom) return
+    if (src.left >= src.right || src.top >= src.bottom || !dst.isValid) return
     val clamped =
       BitmapSourceRect(
         left = src.left.coerceIn(0, bitmap.width),
@@ -64,7 +67,22 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
         bottom = src.bottom.coerceIn(0, bitmap.height),
       )
     if (clamped.left >= clamped.right || clamped.top >= clamped.bottom) return
-    drawSampled(bitmap, clamped, dst)
+    val adjDst =
+      if (clamped == src) {
+        dst
+      } else {
+        val srcW = src.right.toDouble() - src.left.toDouble()
+        val srcH = src.bottom.toDouble() - src.top.toDouble()
+        val dstW = dst.right - dst.left
+        val dstH = dst.bottom - dst.top
+        BitmapDestRect(
+          left = dst.left + ((clamped.left.toDouble() - src.left.toDouble()) / srcW) * dstW,
+          top = dst.top + ((clamped.top.toDouble() - src.top.toDouble()) / srcH) * dstH,
+          right = dst.left + ((clamped.right.toDouble() - src.left.toDouble()) / srcW) * dstW,
+          bottom = dst.top + ((clamped.bottom.toDouble() - src.top.toDouble()) / srcH) * dstH,
+        )
+      }
+    drawSampled(bitmap, clamped, adjDst)
   }
 
   private fun lookupBitmap(id: Int): DecodedBitmap? {
@@ -78,24 +96,61 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     val matrix = owner.matrixStack.current
     val grid = owner.surface.grid
     val validAlpha = paintAlpha.isFinite() && paintAlpha > 0f
-    val validGeom = !StandardPaintSupport.isSingular(matrix) && dst.isValid
-    if (!validAlpha || !validGeom || grid.currentClip.isEmpty) return
+    val canDraw =
+      validAlpha &&
+        !StandardPaintSupport.isSingular(matrix) &&
+        StandardPaintSupport.allFinite(matrix.m02, matrix.m12)
+    if (!canDraw || !dst.isValid || grid.currentClip.isEmpty) return
 
-    val destCells =
-      StandardPaintSupport.mapRectToCellRect(
-        matrix = matrix,
-        metrics = owner.metrics,
-        left = dst.left.toFloat(),
-        top = dst.top.toFloat(),
-        right = dst.right.toFloat(),
-        bottom = dst.bottom.toFloat(),
-      )
+    val destCells = mapDestRectToCellRect(matrix, dst, grid.currentClip)
     val visible = destCells.intersect(grid.currentClip)
     if (visible.isEmpty) return
 
     val sampler = InverseBitmapSampler(matrix, bitmap, src, dst, paintAlpha.toDouble())
     for (row in visible.top until visible.bottom) {
       paintRow(grid, visible.left until visible.right, row, sampler)
+    }
+  }
+
+  private fun mapDestRectToCellRect(
+    matrix: Matrix2D,
+    dst: BitmapDestRect,
+    fallback: CellRect,
+  ): CellRect {
+    val m00 = matrix.m00.toDouble()
+    val m01 = matrix.m01.toDouble()
+    val m02 = matrix.m02.toDouble()
+    val m10 = matrix.m10.toDouble()
+    val m11 = matrix.m11.toDouble()
+    val m12 = matrix.m12.toDouble()
+    val x0 = m00 * dst.left + m01 * dst.top + m02
+    val y0 = m10 * dst.left + m11 * dst.top + m12
+    val x1 = m00 * dst.right + m01 * dst.top + m02
+    val y1 = m10 * dst.right + m11 * dst.top + m12
+    val x2 = m00 * dst.right + m01 * dst.bottom + m02
+    val y2 = m10 * dst.right + m11 * dst.bottom + m12
+    val x3 = m00 * dst.left + m01 * dst.bottom + m02
+    val y3 = m10 * dst.left + m11 * dst.bottom + m12
+    val minX = minOf(x0, x1, x2, x3)
+    val minY = minOf(y0, y1, y2, y3)
+    val maxX = maxOf(x0, x1, x2, x3)
+    val maxY = maxOf(y0, y1, y2, y3)
+    val finiteX = minX.isFinite() && maxX.isFinite()
+    val finiteY = minY.isFinite() && maxY.isFinite()
+    if (!finiteX || !finiteY) {
+      return fallback
+    }
+    if (minX >= maxX || minY >= maxY) return CellRect.EMPTY
+    val cellW = owner.metrics.cellPixelWidth.toDouble()
+    val cellH = owner.metrics.cellPixelHeight.toDouble()
+    val cellLeft = floorDivSaturatingDouble(minX, cellW)
+    val cellTop = floorDivSaturatingDouble(minY, cellH)
+    val cellRight = ceilDivSaturatingDouble(maxX, cellW)
+    val cellBottom = ceilDivSaturatingDouble(maxY, cellH)
+    return if (cellLeft >= cellRight || cellTop >= cellBottom) {
+      CellRect.EMPTY
+    } else {
+      CellRect(cellLeft, cellTop, cellRight, cellBottom)
     }
   }
 
@@ -133,7 +188,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
         savedContCol = col + 1
         savedContBg = grid[col + 1, row].bg
       }
-      grid[col, row] = composeHalfBlockCell(topSample, botSample, baseTop, baseBot)
+      composeHalfBlockCell(topSample, botSample, baseTop, baseBot)?.let { grid[col, row] = it }
     }
   }
 
@@ -142,7 +197,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     botSample: AlphaSample?,
     baseTop: TerminalColor,
     baseBot: TerminalColor,
-  ): Cell {
+  ): Cell? {
     val topRgb = topSample?.let { blendOver(it, baseTop) }
     val botRgb = botSample?.let { blendOver(it, baseBot) }
     return when {
@@ -153,7 +208,8 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
           Cell(grapheme = UPPER_HALF_BLOCK, fg = topRgb, bg = botRgb)
         }
       topRgb != null -> Cell(grapheme = UPPER_HALF_BLOCK, fg = topRgb, bg = baseBot)
-      else -> Cell(grapheme = LOWER_HALF_BLOCK, fg = botRgb!!, bg = baseTop)
+      botRgb != null -> Cell(grapheme = LOWER_HALF_BLOCK, fg = botRgb, bg = baseTop)
+      else -> null
     }
   }
 
@@ -223,4 +279,19 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     const val RGB_MASK = 0x00FFFFFF
     const val OPAQUE_ALPHA = 0xFF000000.toInt()
   }
+}
+
+private const val CELL_SNAP_EPSILON: Double = 1e-5
+private const val MAX_CELL_SNAP_EPSILON: Double = 1e-2
+
+private fun floorDivSaturatingDouble(value: Double, divisor: Double): Int {
+  val scaled = value / divisor
+  val eps = minOf(CELL_SNAP_EPSILON * maxOf(1.0, abs(scaled)), MAX_CELL_SNAP_EPSILON)
+  return floor(scaled + eps).coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble()).toInt()
+}
+
+private fun ceilDivSaturatingDouble(value: Double, divisor: Double): Int {
+  val scaled = value / divisor
+  val eps = minOf(CELL_SNAP_EPSILON * maxOf(1.0, abs(scaled)), MAX_CELL_SNAP_EPSILON)
+  return ceil(scaled - eps).coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble()).toInt()
 }

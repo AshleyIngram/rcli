@@ -79,6 +79,10 @@ internal object StandardPathCodec {
   /**
    * Combines two validated [PathData] arrays using a [PathCombine] operation byte. Returns `null`
    * if either path is malformed, exceeds size limits, or [operation] is unrecognized.
+   *
+   * Note: [PathCombine.OP_XOR], [PathCombine.OP_DIFFERENCE], [PathCombine.OP_REVERSE_DIFFERENCE],
+   * and [PathCombine.OP_INTERSECT] are pure-JVM approximations rather than exact planar CSG boolean
+   * operations.
    */
   fun combinePathData(path1: FloatArray, path2: FloatArray, operation: Byte): FloatArray? {
     val len1 = validPrefixLength(path1)
@@ -86,17 +90,32 @@ internal object StandardPathCodec {
     if (len1 < 0 || len2 < 0) return null
     return when (operation) {
       PathCombine.OP_UNION,
-      PathCombine.OP_XOR -> {
-        if (len1 + len2 > MAX_PATH_FLOATS) return null
-        FloatArray(len1 + len2).also { out ->
-          path1.copyInto(out, 0, 0, len1)
-          path2.copyInto(out, len1, 0, len2)
-        }
-      }
+      PathCombine.OP_XOR -> concatPathData(path1, len1, path2, len2)
       PathCombine.OP_DIFFERENCE -> path1.copyOf(len1)
       PathCombine.OP_REVERSE_DIFFERENCE -> path2.copyOf(len2)
       PathCombine.OP_INTERSECT -> intersectPathData(path1, len1, path2)
       else -> null
+    }
+  }
+
+  private fun concatPathData(
+    path1: FloatArray,
+    len1: Int,
+    path2: FloatArray,
+    len2: Int,
+  ): FloatArray? {
+    val needsMovePrefix = len2 > 0 && decodeVerb(path2[0]) != PathData.MOVE
+    val prefixLen = if (needsMovePrefix) MOVE_STRIDE else 0
+    val total = len1 + prefixLen + len2
+    if (total > MAX_PATH_FLOATS) return null
+    return FloatArray(total).also { out ->
+      path1.copyInto(out, 0, 0, len1)
+      if (needsMovePrefix) {
+        out[len1] = PathData.MOVE_NAN
+        out[len1 + 1] = 0f
+        out[len1 + 2] = 0f
+      }
+      path2.copyInto(out, len1 + prefixLen, 0, len2)
     }
   }
 
@@ -282,13 +301,20 @@ private fun interpolatePathLoop(
 ): Int {
   var i = 0
   while (i < path1.size) {
-    val verb1 = decodeVerb(path1[i])
-    val verb2 = decodeVerb(path2[i])
-    val stride = if (verb1 != null && verb1 == verb2) verbStride(verb1) else -1
-    if (stride < 0 || i + stride > path1.size) return -1
+    val verb = decodeVerb(path1[i])
+    val stride = if (verb != null && verb == decodeVerb(path2[i])) verbStride(verb) else -1
+    if (verb == null || stride < 0 || i + stride > path1.size) return -1
     out[i] = path1[i]
-    if (!interpolateOperands(path1, path2, out, i + 1, i + stride, t)) return -1
-    if (verb1 == PathData.DONE) return i + 1
+    val opStart = firstOperandOffset(verb)
+    if (opStart == PADDED_OPERAND_OFFSET) {
+      out[i + 1] = 0f
+      out[i + 2] = 0f
+    }
+    val operandsOk =
+      interpolateOperands(path1, path2, out, i + opStart, i + stride, t) &&
+        (verb != PathData.CONIC || (path1[i + 7] >= 0f && path2[i + 7] >= 0f && out[i + 7] >= 0f))
+    if (!operandsOk) return -1
+    if (verb == PathData.DONE) return i + 1
     i += stride
   }
   return path1.size
@@ -309,7 +335,7 @@ private fun validPrefixLength(data: FloatArray): Int {
 
 private fun operandsValid(verb: Int, data: FloatArray, index: Int): Boolean {
   val stride = verbStride(verb)
-  for (k in 1 until stride) {
+  for (k in firstOperandOffset(verb) until stride) {
     if (!data[index + k].isFinite()) return false
   }
   return verb != PathData.CONIC || data[index + 7] >= 0f
@@ -340,6 +366,16 @@ private fun decodeVerb(token: Float): Int? {
   return if (verb in PathData.MOVE..PathData.DONE) verb else null
 }
 
+private fun firstOperandOffset(verb: Int): Int =
+  when (verb) {
+    PathData.MOVE -> 1
+    PathData.LINE,
+    PathData.QUADRATIC,
+    PathData.CONIC,
+    PathData.CUBIC -> PADDED_OPERAND_OFFSET
+    else -> verbStride(verb)
+  }
+
 private fun verbStride(verb: Int): Int =
   when (verb) {
     PathData.MOVE -> MOVE_STRIDE
@@ -349,6 +385,8 @@ private fun verbStride(verb: Int): Int =
     PathData.CUBIC -> CUBIC_STRIDE
     else -> 1
   }
+
+private const val PADDED_OPERAND_OFFSET = 3
 
 private fun computeTotalLength(contours: List<PathContour>): Double {
   var total = 0.0

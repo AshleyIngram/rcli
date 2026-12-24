@@ -3,11 +3,16 @@ package codes.ingram.rcli.ansi.paint
 import androidx.compose.remote.core.operations.DrawTextOnCircle
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.ansi.canvas.BrailleCanvas
+import codes.ingram.rcli.ansi.canvas.HIGH_PRECISION_MC
+import codes.ingram.rcli.ansi.canvas.LARGE_COORD_THRESHOLD
+import codes.ingram.rcli.ansi.canvas.clipBigDecimalSegment
+import codes.ingram.rcli.ansi.text.GraphemeCluster
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
+import java.math.BigDecimal
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -37,9 +42,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
   fun drawLine(x1: Float, y1: Float, x2: Float, y2: Float) {
     if (!StandardPaintSupport.allFinite(x1, y1, x2, y2)) return
     withBrailleSession { session ->
-      val p0 = session.toDot(x1.toDouble(), y1.toDouble())
-      val p1 = session.toDot(x2.toDouble(), y2.toDouble())
-      session.drawClippedSegment(p0[0], p0[1], p1[0], p1[1])
+      session.drawLocalSegment(x1.toDouble(), y1.toDouble(), x2.toDouble(), y2.toDouble())
     }
   }
 
@@ -135,7 +138,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     if (!validInput || !validContext) return
     val localX = anchor.xs[0] + hOffset.toDouble()
     val localTopY = anchor.ys[0] + vOffset.toDouble() - owner.metrics.cellPixelHeight.toDouble()
-    paintLinearText(text, localX, localTopY, fg, matrix)
+    paintLinearText(UnicodeTextMeasurer.graphemes(text), localX, localTopY, fg, matrix)
   }
 
   private fun firstPathAnchor(pathId: Int): PathContour? {
@@ -162,7 +165,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     if (text.isNullOrEmpty()) return
     val effectiveRadius = max(0.0, spec.radius.toDouble() + spec.warpRadiusOffset.toDouble())
     if (!effectiveRadius.isFinite()) return
-    val radians = Math.toRadians(spec.startAngle.toDouble())
+    val radians = Math.toRadians(normalizeAngleDeg(spec.startAngle.toDouble()))
     val anchorX = spec.centerX.toDouble() + effectiveRadius * cos(radians)
     val anchorY = spec.centerY.toDouble() + effectiveRadius * sin(radians)
     val graphemes = UnicodeTextMeasurer.graphemes(text)
@@ -179,11 +182,11 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       } else {
         anchorY - owner.metrics.cellPixelHeight.toDouble()
       }
-    paintLinearText(text, localX, localTopY, fg, matrix)
+    paintLinearText(graphemes, localX, localTopY, fg, matrix)
   }
 
   private fun paintLinearText(
-    text: String,
+    graphemes: List<GraphemeCluster>,
     localX: Double,
     localTopY: Double,
     fg: TerminalColor.Rgb,
@@ -195,7 +198,6 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val fx = wx.toFloat()
     val fy = wy.toFloat()
     if (!StandardPaintSupport.allFinite(fx, fy)) return
-    val graphemes = UnicodeTextMeasurer.graphemes(text)
     StandardPaintSupport.paintGraphemeRow(
       grid = owner.surface.grid,
       startCol = StandardPaintSupport.pxToCell(fx, owner.metrics.cellPixelWidth),
@@ -209,7 +211,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
   private fun drawEllipseBounds(left: Double, top: Double, right: Double, bottom: Double) {
     val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
     withBrailleSession { session ->
-      if (session.matrix.isAxisAlignedScaleAndTranslate) {
+      if (isScaleRelativeAxisAligned(session.matrix)) {
         val p0 = session.toDot(left, top)
         val p1 = session.toDot(right, bottom)
         val minX = min(p0[0], p1[0])
@@ -250,9 +252,11 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     useCenter: Boolean,
   ) {
     val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
+    val normalizedStartDeg = normalizeAngleDeg(startAngle.toDouble())
+    val normalizedStartFloat = normalizedStartDeg.toFloat()
     withBrailleSession { session ->
       val positiveAxisAligned =
-        session.matrix.isAxisAlignedScaleAndTranslate &&
+        isScaleRelativeAxisAligned(session.matrix) &&
           session.matrix.m00 > 0f &&
           session.matrix.m11 > 0f
       if (positiveAxisAligned && (useCenter || !filled)) {
@@ -264,16 +268,19 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
           val r = p1[0].toFloat()
           val b = p1[1].toFloat()
           when {
-            !useCenter -> session.canvas.drawArc(l, t, r, b, startAngle, sweepAngle, session.color)
-            filled -> session.canvas.fillSector(l, t, r, b, startAngle, sweepAngle, session.color)
-            else -> session.canvas.drawSector(l, t, r, b, startAngle, sweepAngle, session.color)
+            !useCenter ->
+              session.canvas.drawArc(l, t, r, b, normalizedStartFloat, sweepAngle, session.color)
+            filled ->
+              session.canvas.fillSector(l, t, r, b, normalizedStartFloat, sweepAngle, session.color)
+            else ->
+              session.canvas.drawSector(l, t, r, b, normalizedStartFloat, sweepAngle, session.color)
           }
         }
       } else {
         val spec =
           SampledArcSpec(
             bounds = ArcBounds(left, top, right, bottom),
-            startDeg = startAngle.toDouble(),
+            startDeg = normalizedStartDeg,
             sweepDeg = sweepAngle.toDouble(),
             useCenter = useCenter,
             filled = filled,
@@ -290,6 +297,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val rx = (b.right - b.left) * 0.5
     val ry = (b.bottom - b.top) * 0.5
     if (!allFiniteDoubles(cx, cy, rx, ry)) return
+    val baseStartDeg = normalizeAngleDeg(spec.startDeg)
     val clampedSweep = spec.sweepDeg.coerceIn(-FULL_CIRCLE_DEG, FULL_CIRCLE_DEG)
     val isFullCircle = abs(spec.sweepDeg) >= FULL_CIRCLE_DEG
     val steps = max(MIN_ARC_STEPS, ceil(abs(clampedSweep) / DEG_PER_STEP).toInt())
@@ -299,21 +307,19 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val ys = DoubleArray(count)
     var idx = 0
     if (includeCenter) {
-      val centerDot = session.toDot(cx, cy)
-      xs[idx] = centerDot[0]
-      ys[idx] = centerDot[1]
+      xs[idx] = cx
+      ys[idx] = cy
       idx++
     }
     for (step in 0..steps) {
-      val rad = Math.toRadians(spec.startDeg + clampedSweep * (step.toDouble() / steps))
-      val pt = session.toDot(cx + rx * cos(rad), cy + ry * sin(rad))
-      xs[idx] = pt[0]
-      ys[idx] = pt[1]
+      val rad = Math.toRadians(baseStartDeg + clampedSweep * (step.toDouble() / steps))
+      xs[idx] = cx + rx * cos(rad)
+      ys[idx] = cy + ry * sin(rad)
       idx++
     }
     session.drawPolylineAndFill(
-      xs = xs,
-      ys = ys,
+      localXs = xs,
+      localYs = ys,
       closed = isFullCircle || includeCenter,
       filled = spec.filled,
     )
@@ -327,16 +333,9 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val filled = isFullRange && owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
     withBrailleSession { session ->
       for (contour in trimmed) {
-        val xs = DoubleArray(contour.size)
-        val ys = DoubleArray(contour.size)
-        for (i in 0 until contour.size) {
-          val pt = session.toDot(contour.xs[i], contour.ys[i])
-          xs[i] = pt[0]
-          ys[i] = pt[1]
-        }
         session.drawPolylineAndFill(
-          xs = xs,
-          ys = ys,
+          localXs = contour.xs,
+          localYs = contour.ys,
           closed = contour.closed && isFullRange,
           filled = filled,
         )
@@ -346,7 +345,12 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
 
   private inline fun withBrailleSession(block: (BrailleSession) -> Unit) {
     val matrix = owner.matrixStack.current
-    if (StandardPaintSupport.isSingular(matrix)) return
+    if (
+      StandardPaintSupport.isSingular(matrix) ||
+        !StandardPaintSupport.allFinite(matrix.m02, matrix.m12)
+    ) {
+      return
+    }
     val color = StandardPaintSupport.resolveEffectiveColor(owner.paintStateStack.current) ?: return
     val grid = owner.surface.grid
     val clip = grid.currentClip
@@ -389,16 +393,28 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       return allFitInFloat(minX, minY, maxX, maxY)
     }
 
-    fun drawClippedSegment(x0: Double, y0: Double, x1: Double, y1: Double) {
-      if (!allFiniteDoubles(x0, y0, x1, y1)) return
+    fun drawLocalSegment(lx0: Double, ly0: Double, lx1: Double, ly1: Double) {
+      if (!allFiniteDoubles(lx0, ly0, lx1, ly1)) return
+      val maxLocal = max(max(abs(lx0), abs(ly0)), max(abs(lx1), abs(ly1)))
+      if (maxLocal <= LARGE_COORD_THRESHOLD) {
+        val p0 = toDot(lx0, ly0)
+        val p1 = toDot(lx1, ly1)
+        val finiteDots = allFiniteDoubles(p0[0], p0[1], p1[0], p1[1])
+        val maxDot = max(max(abs(p0[0]), abs(p0[1])), max(abs(p1[0]), abs(p1[1])))
+        if (finiteDots && maxDot <= LARGE_COORD_THRESHOLD) {
+          canvas.drawClippedLine(p0[0], p0[1], p1[0], p1[1], color)
+          return
+        }
+      }
+      val d0 = toDotBigDecimal(lx0, ly0)
+      val d1 = toDotBigDecimal(lx1, ly1)
       val clipped =
-        clipDoubleSegment(
-          x0 = x0,
-          y0 = y0,
-          x1 = x1,
-          y1 = y1,
-          maxX = canvas.pixelWidth.toDouble(),
-          maxY = canvas.pixelHeight.toDouble(),
+        clipBigDecimalSegment(
+          coords = arrayOf(d0[0], d0[1], d1[0], d1[1]),
+          minX = -1.0,
+          minY = -1.0,
+          maxX = canvas.pixelWidth + 1.0,
+          maxY = canvas.pixelHeight + 1.0,
         ) ?: return
       canvas.drawLine(
         clipped[0].toFloat(),
@@ -409,44 +425,93 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       )
     }
 
-    fun drawPolylineAndFill(xs: DoubleArray, ys: DoubleArray, closed: Boolean, filled: Boolean) {
-      if (xs.isEmpty()) return
-      if (xs.size == 1) {
-        drawClippedSegment(xs[0], ys[0], xs[0], ys[0])
+    private fun toDotBigDecimal(localX: Double, localY: Double): Array<BigDecimal> {
+      val bx = BigDecimal.valueOf(localX)
+      val by = BigDecimal.valueOf(localY)
+      val wx =
+        BigDecimal.valueOf(matrix.m00.toDouble())
+          .multiply(bx, HIGH_PRECISION_MC)
+          .add(
+            BigDecimal.valueOf(matrix.m01.toDouble()).multiply(by, HIGH_PRECISION_MC),
+            HIGH_PRECISION_MC,
+          )
+          .add(BigDecimal.valueOf(matrix.m02.toDouble()), HIGH_PRECISION_MC)
+      val wy =
+        BigDecimal.valueOf(matrix.m10.toDouble())
+          .multiply(bx, HIGH_PRECISION_MC)
+          .add(
+            BigDecimal.valueOf(matrix.m11.toDouble()).multiply(by, HIGH_PRECISION_MC),
+            HIGH_PRECISION_MC,
+          )
+          .add(BigDecimal.valueOf(matrix.m12.toDouble()), HIGH_PRECISION_MC)
+      val invW =
+        BigDecimal.valueOf(2.0)
+          .divide(BigDecimal.valueOf(metrics.cellPixelWidth.toDouble()), HIGH_PRECISION_MC)
+      val invH =
+        BigDecimal.valueOf(4.0)
+          .divide(BigDecimal.valueOf(metrics.cellPixelHeight.toDouble()), HIGH_PRECISION_MC)
+      val dotX =
+        wx
+          .multiply(invW, HIGH_PRECISION_MC)
+          .subtract(BigDecimal.valueOf(originDotX), HIGH_PRECISION_MC)
+      val dotY =
+        wy
+          .multiply(invH, HIGH_PRECISION_MC)
+          .subtract(BigDecimal.valueOf(originDotY), HIGH_PRECISION_MC)
+      return arrayOf(dotX, dotY)
+    }
+
+    fun drawPolylineAndFill(
+      localXs: DoubleArray,
+      localYs: DoubleArray,
+      closed: Boolean,
+      filled: Boolean,
+    ) {
+      if (localXs.isEmpty()) return
+      if (localXs.size == 1) {
+        drawLocalSegment(localXs[0], localYs[0], localXs[0], localYs[0])
         return
       }
-      if (filled && xs.size >= 3) {
-        fillBoundedPolygon(xs, ys)
+      if (filled && localXs.size >= 3) {
+        fillBoundedPolygon(localXs, localYs)
       }
-      for (i in 0 until xs.size - 1) {
-        drawClippedSegment(xs[i], ys[i], xs[i + 1], ys[i + 1])
+      for (i in 0 until localXs.size - 1) {
+        drawLocalSegment(localXs[i], localYs[i], localXs[i + 1], localYs[i + 1])
       }
       if (closed) {
-        drawClippedSegment(xs[xs.lastIndex], ys[ys.lastIndex], xs[0], ys[0])
+        drawLocalSegment(
+          localXs[localXs.lastIndex],
+          localYs[localYs.lastIndex],
+          localXs[0],
+          localYs[0],
+        )
       }
     }
 
-    private fun fillBoundedPolygon(xs: DoubleArray, ys: DoubleArray) {
-      val fxs = FloatArray(xs.size)
-      val fys = FloatArray(ys.size)
-      for (i in xs.indices) {
-        val x = xs[i]
-        val y = ys[i]
+    private fun fillBoundedPolygon(localXs: DoubleArray, localYs: DoubleArray) {
+      val fxs = FloatArray(localXs.size)
+      val fys = FloatArray(localYs.size)
+      for (i in localXs.indices) {
+        val pt = toDot(localXs[i], localYs[i])
+        val x = pt[0]
+        val y = pt[1]
         if (!fitsInFloat(x) || !fitsInFloat(y)) return
         fxs[i] = x.toFloat()
         fys[i] = y.toFloat()
       }
-      canvas.fillPolygon(fxs, fys, xs.size, color)
+      canvas.fillPolygon(fxs, fys, localXs.size, color)
     }
   }
 
   private companion object {
     const val MAX_BRAILLE_CELLS = 1_000_000L
-    const val FULL_CIRCLE_DEG = 360.0
     const val DEG_PER_STEP = 6.0
     const val MIN_ARC_STEPS = 12
   }
 }
+
+private const val FULL_CIRCLE_DEG = 360.0
+private const val AXIS_ALIGN_EPS = 1e-5
 
 private class ArcBounds(val left: Double, val top: Double, val right: Double, val bottom: Double)
 
@@ -457,6 +522,16 @@ private class SampledArcSpec(
   val useCenter: Boolean,
   val filled: Boolean,
 )
+
+private fun normalizeAngleDeg(angle: Double): Double =
+  ((angle % FULL_CIRCLE_DEG) + FULL_CIRCLE_DEG) % FULL_CIRCLE_DEG
+
+private fun isScaleRelativeAxisAligned(matrix: Matrix2D): Boolean {
+  val diagScale = max(abs(matrix.m00.toDouble()), abs(matrix.m11.toDouble()))
+  return diagScale > 0.0 &&
+    abs(matrix.m01.toDouble()) <= AXIS_ALIGN_EPS * diagScale &&
+    abs(matrix.m10.toDouble()) <= AXIS_ALIGN_EPS * diagScale
+}
 
 private fun allFiniteDoubles(vararg values: Double): Boolean {
   for (value in values) {
@@ -479,47 +554,3 @@ private fun mapXDouble(matrix: Matrix2D, x: Double, y: Double): Double =
 
 private fun mapYDouble(matrix: Matrix2D, x: Double, y: Double): Double =
   matrix.m10.toDouble() * x + matrix.m11.toDouble() * y + matrix.m12.toDouble()
-
-private fun clipDoubleSegment(
-  x0: Double,
-  y0: Double,
-  x1: Double,
-  y1: Double,
-  maxX: Double,
-  maxY: Double,
-): DoubleArray? {
-  val dx = x1 - x0
-  val dy = y1 - y0
-  val t = doubleArrayOf(0.0, 1.0)
-  val inside =
-    clipEdge(-dx, x0 + 1.0, t) &&
-      clipEdge(dx, maxX - x0, t) &&
-      clipEdge(-dy, y0 + 1.0, t) &&
-      clipEdge(dy, maxY - y0, t)
-  if (!inside) return null
-  val cx0 = x0 + dx * t[0]
-  val cy0 = y0 + dy * t[0]
-  val cx1 = x0 + dx * t[1]
-  val cy1 = y0 + dy * t[1]
-  return if (allFiniteDoubles(cx0, cy0, cx1, cy1)) doubleArrayOf(cx0, cy0, cx1, cy1) else null
-}
-
-private fun clipEdge(p: Double, q: Double, t: DoubleArray): Boolean {
-  if (p == 0.0) return q >= 0.0
-  val r = q / p
-  return if (p < 0.0) {
-    if (r > t[1]) {
-      false
-    } else {
-      if (r > t[0]) t[0] = r
-      true
-    }
-  } else {
-    if (r < t[0]) {
-      false
-    } else {
-      if (r < t[1]) t[1] = r
-      true
-    }
-  }
-}

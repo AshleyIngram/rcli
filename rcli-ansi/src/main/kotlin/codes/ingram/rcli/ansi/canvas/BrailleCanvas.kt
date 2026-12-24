@@ -398,13 +398,14 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
     }
   }
 
-  private fun drawClippedLine(
+  internal fun drawClippedLine(
     x0: Double,
     y0: Double,
     x1: Double,
     y1: Double,
     color: TerminalColor?,
   ) {
+    if (isEmpty || !allFiniteDoubles(x0, y0, x1, y1)) return
     val seg = doubleArrayOf(x0, y0, x1, y1)
     if (!clipSegment(seg, (pixelWidth - 1).toDouble(), (pixelHeight - 1).toDouble())) return
     var x = seg[0].roundToInt().coerceIn(0, pixelWidth - 1)
@@ -446,12 +447,12 @@ private const val MAX_CELLS = 1_000_000L
 private const val FULL_CIRCLE_DEG = 360f
 private const val EPS = 1e-9
 private const val ANGLE_EPS = 1e-6
-private const val LARGE_COORD_THRESHOLD = 1e12
+internal const val LARGE_COORD_THRESHOLD = 1e12
 private const val CLIP_LEFT = 1
 private const val CLIP_RIGHT = 2
 private const val CLIP_BOTTOM = 4
 private const val CLIP_TOP = 8
-private val HIGH_PRECISION_MC = MathContext(64, RoundingMode.HALF_EVEN)
+internal val HIGH_PRECISION_MC = MathContext(64, RoundingMode.HALF_EVEN)
 private val SQRT_HALF = sqrt(0.5)
 private val DOT_BITS = intArrayOf(0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80)
 
@@ -478,6 +479,8 @@ private class Ellipse(val x0: Double, val y0: Double, val x1: Double, val y1: Do
 }
 
 private fun allFinite(vararg values: Float): Boolean = values.all { it.isFinite() }
+
+private fun allFiniteDoubles(vararg values: Double): Boolean = values.all { it.isFinite() }
 
 private fun trigDeg(deg: Double): DoubleArray {
   val norm = ((deg % 360.0) + 360.0) % 360.0
@@ -548,7 +551,16 @@ private fun outCode(x: Double, y: Double, maxX: Double, maxY: Double): Int {
 
 private fun clipSegment(seg: DoubleArray, maxX: Double, maxY: Double): Boolean {
   if (max(max(abs(seg[0]), abs(seg[1])), max(abs(seg[2]), abs(seg[3]))) > LARGE_COORD_THRESHOLD) {
-    return clipSegmentHighPrecision(seg, maxX, maxY)
+    val coords =
+      arrayOf(
+        BigDecimal.valueOf(seg[0]),
+        BigDecimal.valueOf(seg[1]),
+        BigDecimal.valueOf(seg[2]),
+        BigDecimal.valueOf(seg[3]),
+      )
+    val clipped = clipBigDecimalSegment(coords, 0.0, 0.0, maxX, maxY) ?: return false
+    clipped.copyInto(seg)
+    return true
   }
   var c0 = outCode(seg[0], seg[1], maxX, maxY)
   var c1 = outCode(seg[2], seg[3], maxX, maxY)
@@ -571,28 +583,45 @@ private fun clipSegment(seg: DoubleArray, maxX: Double, maxY: Double): Boolean {
   return false
 }
 
-private fun clipSegmentHighPrecision(seg: DoubleArray, maxX: Double, maxY: Double): Boolean {
-  val x0 = BigDecimal.valueOf(seg[0])
-  val y0 = BigDecimal.valueOf(seg[1])
-  val dx = BigDecimal.valueOf(seg[2]).subtract(x0, HIGH_PRECISION_MC)
-  val dy = BigDecimal.valueOf(seg[3]).subtract(y0, HIGH_PRECISION_MC)
+/**
+ * Clips a high-precision [BigDecimal] segment `[x0, y0, x1, y1]` to `[minX, maxX] x [minY, maxY]`
+ * using 64-digit Liang-Barsky arithmetic, preventing IEEE-754 cancellation on huge coordinates.
+ */
+internal fun clipBigDecimalSegment(
+  coords: Array<BigDecimal>,
+  minX: Double,
+  minY: Double,
+  maxX: Double,
+  maxY: Double,
+): DoubleArray? {
+  val x0 = coords[0]
+  val y0 = coords[1]
+  val dx = coords[2].subtract(x0, HIGH_PRECISION_MC)
+  val dy = coords[3].subtract(y0, HIGH_PRECISION_MC)
   val range = arrayOf(BigDecimal.ZERO, BigDecimal.ONE)
   val inside =
-    clipEdgeHighPrecision(dx.negate(), x0, range) &&
+    clipEdgeHighPrecision(
+      dx.negate(),
+      x0.subtract(BigDecimal.valueOf(minX), HIGH_PRECISION_MC),
+      range,
+    ) &&
       clipEdgeHighPrecision(dx, BigDecimal.valueOf(maxX).subtract(x0, HIGH_PRECISION_MC), range) &&
-      clipEdgeHighPrecision(dy.negate(), y0, range) &&
+      clipEdgeHighPrecision(
+        dy.negate(),
+        y0.subtract(BigDecimal.valueOf(minY), HIGH_PRECISION_MC),
+        range,
+      ) &&
       clipEdgeHighPrecision(dy, BigDecimal.valueOf(maxY).subtract(y0, HIGH_PRECISION_MC), range)
-  if (!inside) return false
+  if (!inside) return null
   val nx0 = x0.add(dx.multiply(range[0], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
   val ny0 = y0.add(dy.multiply(range[0], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
   val nx1 = x0.add(dx.multiply(range[1], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
   val ny1 = y0.add(dy.multiply(range[1], HIGH_PRECISION_MC), HIGH_PRECISION_MC).toDouble()
-  if (!doubleArrayOf(nx0, ny0, nx1, ny1).all { it.isFinite() }) return false
-  seg[0] = nx0
-  seg[1] = ny0
-  seg[2] = nx1
-  seg[3] = ny1
-  return true
+  return if (allFiniteDoubles(nx0, ny0, nx1, ny1)) {
+    doubleArrayOf(nx0, ny0, nx1, ny1)
+  } else {
+    null
+  }
 }
 
 private fun clipEdgeHighPrecision(
