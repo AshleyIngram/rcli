@@ -117,7 +117,6 @@ class StandardTerminalProfile(
         Operations.IMPULSE_PROCESS,
         Operations.FUNCTION_CALL,
         Operations.FUNCTION_DEFINE,
-        Operations.ATTRIBUTE_TEXT,
         Operations.ATTRIBUTE_IMAGE,
         Operations.ATTRIBUTE_TIME,
         Operations.CONDITIONAL_OPERATIONS,
@@ -204,10 +203,10 @@ class StandardTerminalProfile(
       )
 
     /**
-     * Text layout/measurement/drawing (fixed monospace cell-grid metrics + SGR attributes),
-     * bitmap-font text (drawn via half-block RGB glyphs), rectangles/borders (solid fills + Unicode
-     * box-drawing), rounded rectangular clips (rectangular cell fallback), and ripple overlays
-     * (Braille circle).
+     * Text layout, measurement/bounds attributes, and drawing (fixed monospace cell-grid metrics +
+     * SGR attributes), bitmap-font text (drawn via half-block RGB glyphs), rectangles/borders
+     * (solid fills + Unicode box-drawing), rounded rectangular clips (rectangular cell fallback),
+     * and ripple overlays (Braille circle).
      */
     private val APPROXIMATED_TEXT_AND_SHAPE_OPCODES: IntArray =
       intArrayOf(
@@ -222,6 +221,7 @@ class StandardTerminalProfile(
         Operations.MODIFIER_BORDER,
         Operations.DRAW_TEXT_ANCHOR,
         Operations.TEXT_MEASURE,
+        Operations.ATTRIBUTE_TEXT,
         Operations.DATA_BITMAP_FONT,
         Operations.BITMAP_TEXT_MEASURE,
         Operations.DRAW_BITMAP_TEXT_ANCHORED,

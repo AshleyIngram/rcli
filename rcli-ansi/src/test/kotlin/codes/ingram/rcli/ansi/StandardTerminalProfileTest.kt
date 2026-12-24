@@ -55,8 +55,8 @@ class StandardTerminalProfileTest {
     assertThat(profile.classifiedOpcodes.keys.toList()).isInOrder()
     assertThat(profile.classifiedOpcodes).isSameInstanceAs(otherProfile.classifiedOpcodes)
     val countsByLevel = profile.classifiedOpcodes.values.groupingBy { it }.eachCount()
-    assertThat(countsByLevel[SupportLevel.SUPPORTED]).isEqualTo(114)
-    assertThat(countsByLevel[SupportLevel.APPROXIMATED]).isEqualTo(44)
+    assertThat(countsByLevel[SupportLevel.SUPPORTED]).isEqualTo(113)
+    assertThat(countsByLevel[SupportLevel.APPROXIMATED]).isEqualTo(45)
     assertThat(countsByLevel[SupportLevel.UNSUPPORTED]).isEqualTo(26)
     for ((opcode, level) in profile.classifiedOpcodes) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(level)
@@ -140,11 +140,13 @@ class StandardTerminalProfileTest {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.SUPPORTED)
     }
 
-    // Negative controls: cell-snapped clip modifiers, monospace text bounds measurement, and
-    // ignored embedded fonts must not be overstated as SUPPORTED.
+    // Negative controls: cell-snapped clip modifiers, monospace text bounds measurement/attributes,
+    // and ignored embedded fonts must not be overstated as SUPPORTED.
     assertThat(profile.opcodeSupport(Operations.MODIFIER_CLIP_RECT))
       .isNotEqualTo(SupportLevel.SUPPORTED)
     assertThat(profile.opcodeSupport(Operations.TEXT_MEASURE)).isNotEqualTo(SupportLevel.SUPPORTED)
+    assertThat(profile.opcodeSupport(Operations.ATTRIBUTE_TEXT))
+      .isNotEqualTo(SupportLevel.SUPPORTED)
     assertThat(profile.opcodeSupport(Operations.DATA_FONT)).isNotEqualTo(SupportLevel.SUPPORTED)
   }
 
@@ -157,6 +159,7 @@ class StandardTerminalProfileTest {
         Operations.LAYOUT_TEXT,
         Operations.TEXT_STYLE,
         Operations.TEXT_MEASURE,
+        Operations.ATTRIBUTE_TEXT,
         Operations.DRAW_TEXT_RUN,
         Operations.DRAW_TEXT_ANCHOR,
         Operations.DRAW_TEXT_ON_PATH,
@@ -199,12 +202,19 @@ class StandardTerminalProfileTest {
         Operations.MATRIX_SKEW,
       )
 
-    assertThat(expectedApproximated).hasSize(44)
+    assertThat(expectedApproximated).hasSize(45)
     for (opcode in expectedApproximated) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.APPROXIMATED)
     }
     assertThat(profile.opcodeSupport(Operations.MODIFIER_CLIP_RECT))
       .isEqualTo(profile.opcodeSupport(Operations.CLIP_RECT))
+    assertThat(profile.opcodeSupport(Operations.ATTRIBUTE_TEXT))
+      .isEqualTo(SupportLevel.APPROXIMATED)
+    assertThat(profile.opcodeSupport(Operations.ATTRIBUTE_TEXT))
+      .isEqualTo(profile.opcodeSupport(Operations.TEXT_MEASURE))
+    assertThat(profile.opcodeSupport(Operations.ATTRIBUTE_TEXT))
+      .isNotEqualTo(SupportLevel.SUPPORTED)
+    assertThat(profile.opcodeSupport(Operations.TEXT_LENGTH)).isEqualTo(SupportLevel.SUPPORTED)
     assertThat(profile.opcodeSupport(Operations.DATA_FONT)).isNotEqualTo(SupportLevel.APPROXIMATED)
   }
 
@@ -251,6 +261,8 @@ class StandardTerminalProfileTest {
     assertThat(profile.opcodeSupport(Operations.MODIFIER_CLIP_RECT))
       .isEqualTo(SupportLevel.APPROXIMATED)
     assertThat(profile.opcodeSupport(Operations.TEXT_MEASURE)).isEqualTo(SupportLevel.APPROXIMATED)
+    assertThat(profile.opcodeSupport(Operations.ATTRIBUTE_TEXT))
+      .isEqualTo(SupportLevel.APPROXIMATED)
 
     // Negative controls: unregistered / out-of-range opcodes fall back to UNSUPPORTED without
     // polluting classifiedOpcodes.
