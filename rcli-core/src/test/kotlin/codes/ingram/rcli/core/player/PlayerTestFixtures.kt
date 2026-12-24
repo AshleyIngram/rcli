@@ -7,8 +7,18 @@ import androidx.compose.remote.core.RcProfiles
 import androidx.compose.remote.core.RemoteClock
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.WireBuffer
+import androidx.compose.remote.core.operations.FloatConstant
+import androidx.compose.remote.core.operations.FloatExpression
 import androidx.compose.remote.core.operations.Header
+import androidx.compose.remote.core.operations.NamedVariable
+import androidx.compose.remote.core.operations.Utils
+import androidx.compose.remote.core.operations.layout.ContainerEnd
+import androidx.compose.remote.core.operations.layout.RootLayoutComponent
+import androidx.compose.remote.core.operations.layout.managers.BoxLayout
+import androidx.compose.remote.core.operations.layout.modifiers.HeightModifierOperation
+import androidx.compose.remote.core.operations.layout.modifiers.WidthModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
+import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression
 import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.profile.ProfileCapabilities
 import codes.ingram.rcli.core.profile.SupportLevel
@@ -45,6 +55,46 @@ private fun writeIntProperty(wb: WireBuffer, key: Short, value: Int) {
   wb.writeShort(key.toInt())
   wb.writeShort(Int.SIZE_BYTES)
   wb.writeInt(value)
+}
+
+internal fun encodeResponsiveViewportBoxDocument(
+  headerWidth: Int = 640,
+  headerHeight: Int = 384,
+): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = headerWidth, height = headerHeight)
+  FloatExpression.apply(
+    wb,
+    42,
+    floatArrayOf(RemoteContext.FLOAT_WINDOW_WIDTH, 0.5f, AnimatedFloatExpression.MUL),
+    null,
+  )
+  FloatExpression.apply(
+    wb,
+    43,
+    floatArrayOf(RemoteContext.FLOAT_DENSITY, 40f, AnimatedFloatExpression.MUL),
+    null,
+  )
+  RootLayoutComponent.apply(wb, 1)
+  BoxLayout.apply(wb, 2, -1, 0, 0)
+  WidthModifierOperation.apply(wb, 0, Utils.asNan(42))
+  HeightModifierOperation.apply(wb, 0, Utils.asNan(43))
+  ContainerEnd.apply(wb)
+  ContainerEnd.apply(wb)
+}
+
+internal fun encodeNamedWidthBoxDocument(
+  varName: String = "boxWidth",
+  initialWidth: Float = 100f,
+): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 640, height = 384)
+  NamedVariable.apply(wb, 44, NamedVariable.FLOAT_TYPE, varName)
+  FloatConstant.apply(wb, 44, initialWidth)
+  RootLayoutComponent.apply(wb, 1)
+  BoxLayout.apply(wb, 2, -1, 0, 0)
+  WidthModifierOperation.apply(wb, 0, Utils.asNan(44))
+  HeightModifierOperation.apply(wb, 0, 40f)
+  ContainerEnd.apply(wb)
+  ContainerEnd.apply(wb)
 }
 
 internal class FakeTestClock(initialMillis: Long) : RemoteClock {

@@ -251,34 +251,55 @@ public class TerminalDocumentPlayer(
       lastMeasuredWidth != widthPx ||
         lastMeasuredHeight != heightPx ||
         lastMeasuredDensity != density
-    val needsMeasurePass = measureNeeded || activeDocument.needsMeasure() || viewportChanged
+    val root = activeDocument.rootLayoutComponent
+    val forcedMeasure = root != null && (measureNeeded || viewportChanged)
     val prevAnimEnabled = activeContext.isAnimationEnabled
     if (viewportChanged) {
       activeContext.isAnimationEnabled = false
     }
+    val rootNeedsRepaintAfterPaint: Boolean
     try {
-      if (needsMeasurePass) {
-        layoutRootIfPresent(activeDocument, activeContext, activePaintContext, viewportChanged)
-        lastMeasuredWidth = widthPx
-        lastMeasuredHeight = heightPx
-        lastMeasuredDensity = density
-        measureNeeded = false
+      if (root != null && forcedMeasure) {
+        root.invalidateMeasure()
       }
 
       activeSurface.reset()
       activePaintContext.reset()
       activeDocument.paint(activeContext, theme.toRemoteTheme())
+      rootNeedsRepaintAfterPaint = root?.doesNeedsRepaint() == true
+
+      if (root != null && viewportChanged && root.needsMeasure()) {
+        // DimensionModifierOperation.updateVariables() calls root.invalidateMeasure() when a
+        // responsive expression changes mOutValue during paint()'s layout pass. Settle the
+        // trailing dirty flag while animations are still disabled so Frame 1 reflects final
+        // bounds and subsequent frames do not leak a post-resize animation.
+        root.layout(activeContext)
+        root.mNeedsRepaint = rootNeedsRepaintAfterPaint
+      }
+
+      lastMeasuredWidth = widthPx
+      lastMeasuredHeight = heightPx
+      lastMeasuredDensity = density
+      measureNeeded = false
     } finally {
       activeContext.isAnimationEnabled = prevAnimEnabled
     }
 
     val paintRequestedRepaint = activePaintContext.doesNeedsRepaint()
     activePaintContext.clearNeedsRepaint()
+    val stateWakeMs = activeContext.updateOps()
+    val docRepaint =
+      resolveDocumentRepaint(
+        document = activeDocument,
+        forcedMeasure = forcedMeasure,
+        paintRequestedRepaint = paintRequestedRepaint,
+        rootNeedsRepaintAfterPaint = rootNeedsRepaintAfterPaint,
+      )
     val nextWakeDelayMs =
       resolveNextWakeDelayMs(
         paintRequestedRepaint = paintRequestedRepaint,
-        docRepaint = activeDocument.needsRepaint(),
-        stateWakeMs = activeContext.updateOps(),
+        docRepaint = docRepaint,
+        stateWakeMs = stateWakeMs,
       )
 
     return RenderResult(
@@ -318,22 +339,6 @@ public class TerminalDocumentPlayer(
       onHostAction(HostActionEvent.NamedAction(name, value))
     }
     targetDocument.setHapticEngine { hapticType -> onHaptic(hapticType) }
-  }
-
-  private fun layoutRootIfPresent(
-    targetDocument: CoreDocument,
-    targetContext: TerminalRemoteContext,
-    targetPaintContext: PaintContext,
-    viewportChanged: Boolean,
-  ) {
-    targetPaintContext.reset()
-    targetPaintContext.setMeasureVersion(targetDocument.measureVersion)
-    val root = targetDocument.rootLayoutComponent ?: return
-    if (viewportChanged) {
-      root.invalidateMeasure()
-    }
-    root.layout(targetContext)
-    root.mNeedsRepaint = false
   }
 
   private fun createConfiguredPaintContext(
@@ -398,6 +403,24 @@ public class TerminalDocumentPlayer(
   private companion object {
     private const val MILLIS_PER_SECOND: Float = 1000f
   }
+}
+
+private fun resolveDocumentRepaint(
+  document: CoreDocument,
+  forcedMeasure: Boolean,
+  paintRequestedRepaint: Boolean,
+  rootNeedsRepaintAfterPaint: Boolean,
+): Int {
+  val rawRepaint = document.needsRepaint()
+  val root = document.rootLayoutComponent
+  val spuriousPrePaintMeasureRepaint =
+    forcedMeasure &&
+      rawRepaint == 1 &&
+      !paintRequestedRepaint &&
+      !rootNeedsRepaintAfterPaint &&
+      root?.needsBoundsAnimation() != true &&
+      !document.needsMeasure()
+  return if (spuriousPrePaintMeasureRepaint) 0 else rawRepaint
 }
 
 private fun resolveNextWakeDelayMs(

@@ -566,4 +566,85 @@ class TerminalDocumentPlayerTest {
     assertThat(afterFrame.grid.rows).isEqualTo(4)
     assertThat(afterFrame.grid[0, 0]).isEqualTo(Cell("R"))
   }
+
+  @Test
+  fun renderFrame_responsiveViewportAndDensityExpressions_snapsFrameOneWithoutLeakedAnimation() {
+    val clock = FakeTestClock(initialMillis = 1_000L)
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile = profile, clock = clock)
+    val smallMetrics =
+      TerminalMetrics(columns = 20, rows = 10, cellPixelWidth = 8f, cellPixelHeight = 16f)
+    val largeMetrics =
+      TerminalMetrics(columns = 80, rows = 24, cellPixelWidth = 8f, cellPixelHeight = 16f)
+
+    // Initial render at non-header viewport (160x160 d=1 on 640x384 doc) snaps on Frame 1.
+    player.setViewport(smallMetrics)
+    player.load(encodeResponsiveViewportBoxDocument())
+    val initial = player.renderFrame()
+    assertThat(initial.needsRepaint).isFalse()
+    assertThat(initial.nextWakeDelayMs).isNull()
+    assertThat(player.dumpLayoutTree())
+      .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=80.0 h=40.0 vis=VISIBLE")
+
+    // Growing resize (160x160 -> 640x384) snaps on Frame 1 and never leaks a post-resize animation.
+    clock.advanceBy(16L)
+    player.setViewport(largeMetrics)
+    val grown = player.renderFrame()
+    assertThat(grown.needsRepaint).isFalse()
+    assertThat(grown.nextWakeDelayMs).isNull()
+    assertThat(player.dumpLayoutTree())
+      .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=320.0 h=40.0 vis=VISIBLE")
+
+    for (deltaMs in longArrayOf(16L, 100L)) {
+      clock.advanceBy(deltaMs)
+      val followUp = player.renderFrame()
+      assertThat(followUp.needsRepaint).isFalse()
+      assertThat(followUp.nextWakeDelayMs).isNull()
+      assertThat(player.dumpLayoutTree())
+        .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=320.0 h=40.0 vis=VISIBLE")
+    }
+
+    // Shrinking resize (640x384 -> 160x160) snaps immediately on Frame 1.
+    clock.advanceBy(16L)
+    player.setViewport(smallMetrics)
+    val shrunk = player.renderFrame()
+    assertThat(shrunk.needsRepaint).isFalse()
+    assertThat(shrunk.nextWakeDelayMs).isNull()
+    assertThat(player.dumpLayoutTree())
+      .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=80.0 h=40.0 vis=VISIBLE")
+
+    // Density-only change (160x160 d=1 -> d=2) snaps immediately on Frame 1.
+    clock.advanceBy(16L)
+    player.setViewport(smallMetrics.copy(density = 2.0f))
+    val dense = player.renderFrame()
+    assertThat(dense.needsRepaint).isFalse()
+    assertThat(dense.nextWakeDelayMs).isNull()
+    assertThat(player.dumpLayoutTree())
+      .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=80.0 h=80.0 vis=VISIBLE")
+
+    // Negative control: non-resize state-driven variable change still animates with animations on.
+    player.setViewport(largeMetrics)
+    player.load(encodeNamedWidthBoxDocument(varName = "boxWidth", initialWidth = 100f))
+    assertThat(player.renderFrame().nextWakeDelayMs).isNull()
+    assertThat(player.dumpLayoutTree())
+      .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=100.0 h=40.0 vis=VISIBLE")
+
+    player.setVariableOverride("boxWidth", 150f)
+    clock.advanceBy(16L)
+    val triggerFrame = player.renderFrame()
+    assertThat(profile.lastPaintContext!!.lastPaintAnimationEnabled).isTrue()
+    assertThat(triggerFrame.needsRepaint).isTrue()
+    assertThat(triggerFrame.nextWakeDelayMs).isEqualTo(0L)
+
+    clock.advanceBy(16L)
+    val animStart = player.renderFrame()
+    assertThat(profile.lastPaintContext!!.lastPaintAnimationEnabled).isTrue()
+    assertThat(animStart.needsRepaint).isTrue()
+    assertThat(animStart.nextWakeDelayMs).isEqualTo(0L)
+
+    clock.advanceBy(1_000L)
+    player.renderFrame()
+    assertThat(player.dumpLayoutTree())
+      .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=150.0 h=40.0 vis=VISIBLE")
+  }
 }
