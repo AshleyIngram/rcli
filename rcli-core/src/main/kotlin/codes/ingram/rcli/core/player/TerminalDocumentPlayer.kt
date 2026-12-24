@@ -1,6 +1,7 @@
 package codes.ingram.rcli.core.player
 
 import androidx.compose.remote.core.CoreDocument
+import androidx.compose.remote.core.Operations
 import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.RemoteClock
 import androidx.compose.remote.core.RemoteComposeBuffer
@@ -20,6 +21,7 @@ import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.MutableTerminalSurface
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import java.io.ByteArrayInputStream
+import java.io.DataInputStream
 
 /**
  * Protocol-agnostic RemoteCompose playback engine driving [CoreDocument] decoding, layout
@@ -47,6 +49,7 @@ public class TerminalDocumentPlayer(
   private var measureNeeded: Boolean = false
   private var lastMeasuredWidth: Float = Float.NaN
   private var lastMeasuredHeight: Float = Float.NaN
+  private var lastMeasuredDensity: Float = Float.NaN
 
   private val variableOverrides: LinkedHashMap<String, VariableOverride> = LinkedHashMap()
   private val pointerTracker = PointerGestureTracker()
@@ -113,6 +116,7 @@ public class TerminalDocumentPlayer(
     measureNeeded = true
     lastMeasuredWidth = Float.NaN
     lastMeasuredHeight = Float.NaN
+    lastMeasuredDensity = Float.NaN
     return DocumentInspector.buildCompatibilityReport(newDocument, profile)
   }
 
@@ -122,10 +126,14 @@ public class TerminalDocumentPlayer(
    * loaded and marks layout measurement as needed.
    */
   public fun setViewport(metrics: TerminalMetrics) {
-    this.metrics = metrics
-    val activeContext = context ?: return
+    val activeContext = context
+    if (activeContext == null) {
+      this.metrics = metrics
+      return
+    }
     val newSurface = MutableTerminalSurface(metrics.columns, metrics.rows)
     val newPaintContext = createConfiguredPaintContext(activeContext, metrics, newSurface)
+    this.metrics = metrics
     applyViewportGeometry(activeContext, metrics)
     surface = newSurface
     paintContext = newPaintContext
@@ -160,7 +168,7 @@ public class TerminalDocumentPlayer(
     val previous = variableOverrides.put(name, override)
     val activeContext = context ?: return
     if (previous != null && previous.channel != override.channel) {
-      previous.clearFrom(name, activeContext, variableOverrides)
+      previous.clearFrom(name, activeContext)
     }
     override.applyTo(name, activeContext)
   }
@@ -168,9 +176,10 @@ public class TerminalDocumentPlayer(
   /**
    * Clears any host override previously configured for [name] via [setVariableOverride].
    *
-   * Clears the matching typed override channel on the active context (`String`, `Float`, `Int`,
-   * `Boolean`, `DecodedBitmap`, and `TerminalColor.Rgb` via color-override rebuild) and removes
-   * [name] from stored overrides so subsequent [load] calls do not re-apply it.
+   * Immediately clears the matching typed override channel on the active context across all
+   * supported types (`String`, `Float`, `Int`, `Boolean`, `Long`, `TerminalColor.Rgb`, and
+   * `DecodedBitmap`) and removes [name] from stored overrides so subsequent [load] calls do not
+   * re-apply it.
    *
    * @throws IllegalArgumentException if [name] is blank.
    */
@@ -178,7 +187,7 @@ public class TerminalDocumentPlayer(
     require(name.isNotBlank()) { "Variable name must not be blank" }
     val removed = variableOverrides.remove(name) ?: return
     val activeContext = context ?: return
-    removed.clearFrom(name, activeContext, variableOverrides)
+    removed.clearFrom(name, activeContext)
   }
 
   /**
@@ -200,9 +209,11 @@ public class TerminalDocumentPlayer(
    * Key [codes.ingram.rcli.core.events.KeyEventType.RELEASE] transitions are ignored and return
    * `false`. During an active text input session, unmodified character keys insert Unicode scalar
    * code points at the caret, `Backspace`/`Delete` edit by full code point (handling surrogate
-   * pairs cleanly), `Left`/`Right`/`Home`/`End` move the caret, `Enter` commits single-line inputs
-   * or inserts a newline for multi-line inputs, `Escape` ends the session, and `Tab` ends the
-   * session before advancing focus. Returns `false` when no document is loaded.
+   * pairs cleanly), `Left`/`Right`/`Home`/`End` move the caret, `Up`/`Down`/`PageUp`/`PageDown` are
+   * consumed without shifting focus, `Enter` commits single-line inputs or inserts a newline for
+   * multi-line inputs, `Escape` ends the session, `Tab` ends the session before advancing focus,
+   * and command-modified keys (`Ctrl`/`Alt`/`Meta`) return `false` without mutating focus or editor
+   * state. Returns `false` when no document is loaded.
    */
   public fun dispatchKey(event: TerminalInputEvent.Key): Boolean {
     val activeDocument = document ?: return false
@@ -235,27 +246,31 @@ public class TerminalDocumentPlayer(
 
     val widthPx = activeMetrics.viewportPixelWidth
     val heightPx = activeMetrics.viewportPixelHeight
-    val viewportChanged = lastMeasuredWidth != widthPx || lastMeasuredHeight != heightPx
+    val density = activeMetrics.density
+    val viewportChanged =
+      lastMeasuredWidth != widthPx ||
+        lastMeasuredHeight != heightPx ||
+        lastMeasuredDensity != density
     val needsMeasurePass = measureNeeded || activeDocument.needsMeasure() || viewportChanged
-    if (needsMeasurePass) {
-      activePaintContext.reset()
-      val prevAnimEnabled = activeContext.isAnimationEnabled
-      if (viewportChanged) {
-        activeContext.isAnimationEnabled = false
-      }
-      try {
-        activeDocument.measure(activeContext, 0f, widthPx, 0f, heightPx)
-      } finally {
-        activeContext.isAnimationEnabled = prevAnimEnabled
-      }
-      lastMeasuredWidth = widthPx
-      lastMeasuredHeight = heightPx
-      measureNeeded = false
+    val prevAnimEnabled = activeContext.isAnimationEnabled
+    if (viewportChanged) {
+      activeContext.isAnimationEnabled = false
     }
+    try {
+      if (needsMeasurePass) {
+        layoutRootIfPresent(activeDocument, activeContext, activePaintContext, viewportChanged)
+        lastMeasuredWidth = widthPx
+        lastMeasuredHeight = heightPx
+        lastMeasuredDensity = density
+        measureNeeded = false
+      }
 
-    activeSurface.reset()
-    activePaintContext.reset()
-    activeDocument.paint(activeContext, theme.toRemoteTheme())
+      activeSurface.reset()
+      activePaintContext.reset()
+      activeDocument.paint(activeContext, theme.toRemoteTheme())
+    } finally {
+      activeContext.isAnimationEnabled = prevAnimEnabled
+    }
 
     val paintRequestedRepaint = activePaintContext.doesNeedsRepaint()
     activePaintContext.clearNeedsRepaint()
@@ -305,6 +320,22 @@ public class TerminalDocumentPlayer(
     targetDocument.setHapticEngine { hapticType -> onHaptic(hapticType) }
   }
 
+  private fun layoutRootIfPresent(
+    targetDocument: CoreDocument,
+    targetContext: TerminalRemoteContext,
+    targetPaintContext: PaintContext,
+    viewportChanged: Boolean,
+  ) {
+    targetPaintContext.reset()
+    targetPaintContext.setMeasureVersion(targetDocument.measureVersion)
+    val root = targetDocument.rootLayoutComponent ?: return
+    if (viewportChanged) {
+      root.invalidateMeasure()
+    }
+    root.layout(targetContext)
+    root.mNeedsRepaint = false
+  }
+
   private fun createConfiguredPaintContext(
     targetContext: TerminalRemoteContext,
     targetMetrics: TerminalMetrics,
@@ -327,6 +358,7 @@ public class TerminalDocumentPlayer(
     targetContext.mViewportWidth = widthPx
     targetContext.mViewportHeight = heightPx
     targetContext.density = targetMetrics.density
+    targetContext.loadFloat(RemoteContext.ID_DENSITY, targetMetrics.density)
     targetContext.mRemoteComposeState.setWindowWidth(widthPx)
     targetContext.mRemoteComposeState.setWindowHeight(heightPx)
   }
@@ -381,8 +413,37 @@ private fun resolveNextWakeDelayMs(
     else -> null
   }
 
+private const val HEADER_VERSION_PREFIX_BYTES: Int = 13
+private const val HEADER_MAGIC_THRESHOLD: Int = 0x10000
+private const val HEADER_MAJOR_VERSION_MASK: Int = 0xFFFF
+
+private fun validateHeaderPrefix(bytes: ByteArray) {
+  require(bytes.size >= HEADER_VERSION_PREFIX_BYTES) {
+    "Truncated RemoteCompose header: expected at least $HEADER_VERSION_PREFIX_BYTES bytes, " +
+      "got ${bytes.size}"
+  }
+  val input = DataInputStream(ByteArrayInputStream(bytes))
+  val opCode = input.readUnsignedByte()
+  require(opCode == Operations.HEADER) {
+    "Invalid RemoteCompose header opcode: expected ${Operations.HEADER}, got $opCode"
+  }
+  val rawMajor = input.readInt()
+  val minor = input.readInt()
+  val patch = input.readInt()
+  val major =
+    if (rawMajor < HEADER_MAGIC_THRESHOLD) {
+      rawMajor
+    } else {
+      rawMajor and HEADER_MAJOR_VERSION_MASK
+    }
+  require(major >= 1 && minor >= 0 && patch >= 0) {
+    "Invalid RemoteCompose header version: $major.$minor.$patch"
+  }
+}
+
 private fun decodeDocument(bytes: ByteArray, clock: RemoteClock): CoreDocument {
   val decodeResult = runCatching {
+    validateHeaderPrefix(bytes)
     Header.readDirect(ByteArrayInputStream(bytes))
     val buffer = RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(bytes))
     val decoded = CoreDocument(clock).apply { initFromBuffer(buffer) }
@@ -401,8 +462,11 @@ private fun decodeDocument(bytes: ByteArray, clock: RemoteClock): CoreDocument {
     )
   }
   val decoded = decodeResult.getOrThrow()
-  require(decoded.operations.any { it is Header }) {
-    "Invalid RemoteCompose document: missing Header operation"
+  require(decoded.operations.firstOrNull() is Header) {
+    "Invalid RemoteCompose document: missing leading Header operation"
+  }
+  require(decoded.operations.count { it is Header } == 1) {
+    "Invalid RemoteCompose document: unexpected duplicate Header operations"
   }
   return decoded
 }

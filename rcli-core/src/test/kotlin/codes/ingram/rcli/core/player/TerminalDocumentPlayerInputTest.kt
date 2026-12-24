@@ -1,17 +1,20 @@
 package codes.ingram.rcli.core.player
 
-import androidx.compose.remote.core.RcProfiles
+import androidx.compose.remote.core.CoreDocument
+import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.TouchListener
 import androidx.compose.remote.core.operations.ClickArea
 import androidx.compose.remote.core.operations.HapticFeedback
 import androidx.compose.remote.core.operations.TextData
 import androidx.compose.remote.core.operations.layout.ClickModifierOperation
+import androidx.compose.remote.core.operations.layout.Component
 import androidx.compose.remote.core.operations.layout.ContainerEnd
 import androidx.compose.remote.core.operations.layout.LayoutComponentContent
-import androidx.compose.remote.core.operations.layout.PropertyBundleModifierOperation
 import androidx.compose.remote.core.operations.layout.RootLayoutComponent
+import androidx.compose.remote.core.operations.layout.TouchCancelModifierOperation
+import androidx.compose.remote.core.operations.layout.TouchDownModifierOperation
 import androidx.compose.remote.core.operations.layout.managers.BoxLayout
 import androidx.compose.remote.core.operations.layout.managers.ColumnLayout
-import androidx.compose.remote.core.operations.layout.managers.TextInputLayout
 import androidx.compose.remote.core.operations.layout.modifiers.HeightModifierOperation
 import androidx.compose.remote.core.operations.layout.modifiers.HostActionMetadataOperation
 import androidx.compose.remote.core.operations.layout.modifiers.HostActionOperation
@@ -20,9 +23,6 @@ import androidx.compose.remote.core.operations.layout.modifiers.ScrollModifierOp
 import androidx.compose.remote.core.operations.layout.modifiers.WidthModifierOperation
 import androidx.compose.remote.core.types.IntegerConstant
 import codes.ingram.rcli.core.events.HostActionEvent
-import codes.ingram.rcli.core.events.KeyCode
-import codes.ingram.rcli.core.events.KeyEventType
-import codes.ingram.rcli.core.events.KeyModifiers
 import codes.ingram.rcli.core.events.MouseButton
 import codes.ingram.rcli.core.events.PointerKind
 import codes.ingram.rcli.core.events.TerminalInputEvent
@@ -221,6 +221,7 @@ class TerminalDocumentPlayerInputTest {
       WidthModifierOperation.apply(wb, 0, 80f)
       HeightModifierOperation.apply(wb, 0, 40f)
       ScrollModifierOperation.apply(wb, 0, 0f, 100f, 0f)
+      ContainerEnd.apply(wb)
       LayoutComponentContent.apply(wb, 3)
       BoxLayout.apply(wb, 4, -1, 0, 0)
       WidthModifierOperation.apply(wb, 0, 80f)
@@ -235,46 +236,63 @@ class TerminalDocumentPlayerInputTest {
     player.load(bytes)
     player.renderFrame()
 
+    assertThat(player.dumpLayoutTree())
+      .contains("LAYOUT id=4 type=BoxLayout x=0.0 y=0.0 w=80.0 h=120.0 vis=VISIBLE")
+    val column = player.activeDocument!!.getComponent(2) as ColumnLayout
+    assertThat(column.scrollY).isEqualTo(0f)
+
     assertThat(
         player.dispatchPointer(
           TerminalInputEvent.Pointer(PointerKind.SCROLL, col = 1, row = 1, scrollDeltaY = 0),
         ),
       )
       .isFalse()
-    val scrolled =
+    assertThat(column.scrollY).isEqualTo(0f)
+
+    val scrolledDown =
       player.dispatchPointer(
         TerminalInputEvent.Pointer(PointerKind.SCROLL, col = 1, row = 1, scrollDeltaY = 2),
       )
-    assertThat(scrolled).isTrue()
-    val column = player.activeDocument!!.getComponent(2) as ColumnLayout
-    assertThat(column.scrollY).isLessThan(0f)
+    assertThat(scrolledDown).isTrue()
+    assertThat(column.scrollY).isEqualTo(-32f)
 
-    // Negative control: scroll outside scrollable column returns false.
+    val scrolledUp =
+      player.dispatchPointer(
+        TerminalInputEvent.Pointer(PointerKind.SCROLL, col = 1, row = 1, scrollDeltaY = -1),
+      )
+    assertThat(scrolledUp).isTrue()
+    assertThat(column.scrollY).isEqualTo(-16f)
+
+    // Negative control: scroll outside scrollable column returns false and leaves offset unchanged.
     assertThat(
         player.dispatchPointer(
           TerminalInputEvent.Pointer(PointerKind.SCROLL, col = 18, row = 4, scrollDeltaY = 2),
         ),
       )
       .isFalse()
+    assertThat(column.scrollY).isEqualTo(-16f)
   }
 
   @Test
-  fun dispatchKey_textInputSessionTypingSurrogatesCaretAndEscape_editsAndEndsSession() {
-    val player = TerminalDocumentPlayer(RecordingProfile())
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('a'.code)))).isFalse()
-
+  fun dispatchPointer_buttonMismatchAndOverlappingDown_enforcesButtonAndCancelsPrior() {
+    val actions = mutableListOf<HostActionEvent>()
+    val player =
+      TerminalDocumentPlayer(profile = RecordingProfile(), onHostAction = { actions.add(it) })
     val bytes = encodeDocument { wb ->
-      writeV8Header(
-        wb,
-        width = 160,
-        height = 80,
-        profiles = RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
-      )
-      TextData.apply(wb, 42, "")
+      writeV8Header(wb, width = 160, height = 80)
       RootLayoutComponent.apply(wb, 1)
-      TextInputLayout.apply(wb, 2, -1, 42, 0, 0, 0, 0, 0, 0, 0)
-      WidthModifierOperation.apply(wb, 0, 120f)
+      BoxLayout.apply(wb, 2, -1, 0, 0)
+      WidthModifierOperation.apply(wb, 0, 64f)
       HeightModifierOperation.apply(wb, 0, 32f)
+      TouchDownModifierOperation.apply(wb)
+      HostActionOperation.apply(wb, 201)
+      ContainerEnd.apply(wb)
+      TouchCancelModifierOperation.apply(wb)
+      HostActionOperation.apply(wb, 202)
+      ContainerEnd.apply(wb)
+      ClickModifierOperation.apply(wb)
+      HostActionOperation.apply(wb, 203)
+      ContainerEnd.apply(wb)
       ContainerEnd.apply(wb)
       ContainerEnd.apply(wb)
     }
@@ -283,219 +301,148 @@ class TerminalDocumentPlayerInputTest {
     player.load(bytes)
     player.renderFrame()
 
-    // Negative control: typing before starting session does nothing.
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('Z'.code)))).isFalse()
-    assertThat(player.activeContext!!.getText(42)).isEmpty()
-
-    // Click TextInputLayout to start TextInputSession.
-    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 1))
-    val started =
-      player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1))
-    assertThat(started).isTrue()
-
-    val rocket = 0x1F680 // supplementary plane code point (UTF-16 surrogate pair)
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('H'.code)))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('i'.code)))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char(rocket)))).isTrue()
-
-    // Negative controls: RELEASE event and Ctrl-modified char are NOT appended.
+    // Button mismatch: DOWN(LEFT) + UP(RIGHT) returns false without firing click;
+    // subsequent UP(LEFT) completes the intact gesture and fires click.
+    player.dispatchPointer(
+      TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1, button = MouseButton.LEFT),
+    )
     assertThat(
-        player.dispatchKey(
-          TerminalInputEvent.Key(KeyCode.Char('Q'.code), type = KeyEventType.RELEASE),
+        player.dispatchPointer(
+          TerminalInputEvent.Pointer(PointerKind.UP, col = 1, row = 1, button = MouseButton.RIGHT),
         ),
       )
       .isFalse()
+    assertThat(actions).containsExactly(HostActionEvent.IdAction(201, ""))
+
     assertThat(
-        player.dispatchKey(
-          TerminalInputEvent.Key(KeyCode.Char('a'.code), modifiers = KeyModifiers(ctrl = true)),
+        player.dispatchPointer(
+          TerminalInputEvent.Pointer(PointerKind.UP, col = 1, row = 1, button = MouseButton.LEFT),
         ),
-      )
-      .isFalse()
-    assertThat(player.activeContext!!.getText(42)).isEqualTo("Hi\uD83D\uDE80")
-
-    // Left moves across full surrogate pair; Delete removes it cleanly without a lone surrogate.
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Left))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Delete))).isTrue()
-    assertThat(player.activeContext!!.getText(42)).isEqualTo("Hi")
-
-    // Home/Right/End caret navigation and mid-string insertion + multi-line Enter.
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Home))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('!'.code)))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.End))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Enter))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('2'.code)))).isTrue()
-    assertThat(player.activeContext!!.getText(42)).isEqualTo("!Hi\n2")
-
-    // Backspace deletes last char; Escape ends session; subsequent char is not appended.
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Backspace))).isTrue()
-    assertThat(player.activeContext!!.getText(42)).isEqualTo("!Hi\n")
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Escape))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('X'.code)))).isFalse()
-    assertThat(player.activeContext!!.getText(42)).isEqualTo("!Hi\n")
-
-    // Re-open session then reload document -> previous session must be cleanly ended.
-    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 1))
-    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1))
-    val oldInputLayout = player.activeDocument!!.getComponent(2) as TextInputLayout
-    val oldSession = checkNotNull(oldInputLayout.session)
-    assertThat(oldSession.isActive).isTrue()
-
-    player.load(bytes)
-    assertThat(oldSession.isActive).isFalse()
-  }
-
-  @Test
-  fun dispatchKey_textInputSingleLineMaxLengthAndTabExit_commitsLimitsAndMovesFocus() {
-    val actions = mutableListOf<HostActionEvent>()
-    val player =
-      TerminalDocumentPlayer(profile = RecordingProfile(), onHostAction = { actions.add(it) })
-    val bytes = encodeDocument { wb ->
-      writeV8Header(
-        wb,
-        width = 160,
-        height = 128,
-        profiles = RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
-      )
-      TextData.apply(wb, 42, "")
-      RootLayoutComponent.apply(wb, 1)
-      ColumnLayout.apply(wb, 2, -1, 0, 0, 0f)
-      LayoutComponentContent.apply(wb, 3)
-
-      TextInputLayout.apply(
-        wb,
-        10,
-        -1,
-        42,
-        0,
-        0,
-        TextInputLayout.FLAG_SINGLE_LINE,
-        3,
-        0,
-        0,
-        0,
-      )
-      WidthModifierOperation.apply(wb, 0, 120f)
-      HeightModifierOperation.apply(wb, 0, 32f)
-      ContainerEnd.apply(wb)
-
-      BoxLayout.apply(wb, 20, -1, 0, 0)
-      WidthModifierOperation.apply(wb, 0, 80f)
-      HeightModifierOperation.apply(wb, 0, 32f)
-      PropertyBundleModifierOperation.apply(wb, 200, -1, intArrayOf(1, 34), intArrayOf(0, 1))
-      ClickModifierOperation.apply(wb)
-      HostActionOperation.apply(wb, 707)
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-    }
-
-    player.setViewport(TerminalMetrics(columns = 20, rows = 8))
-    player.load(bytes)
-    player.renderFrame()
-
-    // Start single-line session with maxLength = 3; 4th character is ignored.
-    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 1))
-    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1))
-    player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('A'.code)))
-    player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('B'.code)))
-    player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('C'.code)))
-    player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char('D'.code)))
-    assertThat(player.activeContext!!.getText(42)).isEqualTo("ABC")
-
-    // Single-line Enter commits and ends session instead of inserting newline.
-    val inputLayout = player.activeDocument!!.getComponent(10) as TextInputLayout
-    val firstSession = checkNotNull(inputLayout.session)
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Enter))).isTrue()
-    assertThat(firstSession.isActive).isFalse()
-    assertThat(player.activeContext!!.getText(42)).isEqualTo("ABC")
-
-    // Re-open session then press Tab: session ends cleanly AND focus moves to focusable BoxLayout.
-    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 1))
-    player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1))
-    val secondSession = checkNotNull(inputLayout.session)
-    assertThat(secondSession.isActive).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Tab))).isTrue()
-    assertThat(secondSession.isActive).isFalse()
-
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Enter))).isTrue()
-    assertThat(actions).containsExactly(HostActionEvent.IdAction(707, ""))
-  }
-
-  @Test
-  fun dispatchKey_focusNavigationAndActivation_traversesAndClicksFocusedComponent() {
-    val actions = mutableListOf<HostActionEvent>()
-    val player =
-      TerminalDocumentPlayer(profile = RecordingProfile(), onHostAction = { actions.add(it) })
-    val bytes = encodeDocument { wb ->
-      writeV8Header(
-        wb,
-        width = 160,
-        height = 128,
-        profiles = RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
-      )
-      RootLayoutComponent.apply(wb, 1)
-      ColumnLayout.apply(wb, 2, -1, 0, 0, 0f)
-      LayoutComponentContent.apply(wb, 3)
-
-      BoxLayout.apply(wb, 10, -1, 0, 0)
-      WidthModifierOperation.apply(wb, 0, 80f)
-      HeightModifierOperation.apply(wb, 0, 32f)
-      PropertyBundleModifierOperation.apply(wb, 100, -1, intArrayOf(1, 34), intArrayOf(0, 1))
-      ClickModifierOperation.apply(wb)
-      HostActionOperation.apply(wb, 101)
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-
-      BoxLayout.apply(wb, 20, -1, 0, 0)
-      WidthModifierOperation.apply(wb, 0, 80f)
-      HeightModifierOperation.apply(wb, 0, 32f)
-      PropertyBundleModifierOperation.apply(wb, 200, -1, intArrayOf(1, 34), intArrayOf(0, 1))
-      ClickModifierOperation.apply(wb)
-      HostActionOperation.apply(wb, 102)
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-    }
-
-    player.setViewport(TerminalMetrics(columns = 20, rows = 8))
-    player.load(bytes)
-    player.renderFrame()
-
-    // Negative control: Enter and Escape before focusing anything return false and fire no actions.
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Enter))).isFalse()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Escape))).isFalse()
-    assertThat(actions).isEmpty()
-
-    // Tab focuses first box; Enter activates it.
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Tab))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Enter))).isTrue()
-    assertThat(actions).containsExactly(HostActionEvent.IdAction(101, ""))
-
-    // Down moves focus to second box; Space activates it.
-    actions.clear()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Down))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char(' '.code)))).isTrue()
-    assertThat(actions).containsExactly(HostActionEvent.IdAction(102, ""))
-
-    // Shift+Tab moves back to first box; Enter activates it again.
-    actions.clear()
-    assertThat(
-        player.dispatchKey(TerminalInputEvent.Key(KeyCode.Tab, KeyModifiers(shift = true))),
       )
       .isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Enter))).isTrue()
-    assertThat(actions).containsExactly(HostActionEvent.IdAction(101, ""))
+    assertThat(actions)
+      .containsExactly(HostActionEvent.IdAction(201, ""), HostActionEvent.IdAction(203, ""))
+      .inOrder()
 
-    // Escape clears focus; subsequent Enter fires no actions.
+    // Legacy X10 release (MouseButton.NONE) still completes an active LEFT press.
     actions.clear()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Escape))).isTrue()
-    assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Enter))).isFalse()
-    assertThat(actions).isEmpty()
+    player.dispatchPointer(
+      TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1, button = MouseButton.LEFT),
+    )
+    assertThat(
+        player.dispatchPointer(
+          TerminalInputEvent.Pointer(PointerKind.UP, col = 1, row = 1, button = MouseButton.NONE),
+        ),
+      )
+      .isTrue()
+    assertThat(actions)
+      .containsExactly(HostActionEvent.IdAction(201, ""), HostActionEvent.IdAction(203, ""))
+      .inOrder()
+
+    // Overlapping DOWN emits touchCancel on the previous active gesture before starting the next.
+    actions.clear()
+    player.dispatchPointer(
+      TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1, button = MouseButton.LEFT),
+    )
+    player.dispatchPointer(
+      TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1, button = MouseButton.LEFT),
+    )
+    assertThat(actions)
+      .containsExactly(
+        HostActionEvent.IdAction(201, ""),
+        HostActionEvent.IdAction(202, ""),
+        HostActionEvent.IdAction(201, ""),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun dispatchPointer_extremeFinitePixelDeltas_emitsFiniteUpAndCancelDeltas() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val bytes = encodeDocument { wb -> writeV8Header(wb, width = 160, height = 80) }
+    player.setViewport(TerminalMetrics(columns = 20, rows = 5))
+    player.load(bytes)
+    player.renderFrame()
+
+    val observedUpDeltas = mutableListOf<Pair<Float, Float>>()
+    player.activeDocument!!.addTouchListener(
+      object : TouchListener {
+        override fun touchDown(context: RemoteContext, x: Float, y: Float) = Unit
+
+        override fun touchDrag(context: RemoteContext, x: Float, y: Float) = Unit
+
+        override fun touchUp(context: RemoteContext, x: Float, y: Float, dx: Float, dy: Float) {
+          observedUpDeltas.add(dx to dy)
+        }
+
+        override fun setComponent(component: Component?) = Unit
+      },
+    )
+
+    player.dispatchPointer(
+      TerminalInputEvent.Pointer(
+        PointerKind.DOWN,
+        col = 0,
+        row = 0,
+        pixelX = Float.MAX_VALUE,
+        pixelY = Float.MAX_VALUE,
+      ),
+    )
+    player.dispatchPointer(
+      TerminalInputEvent.Pointer(
+        PointerKind.UP,
+        col = 0,
+        row = 0,
+        pixelX = -Float.MAX_VALUE,
+        pixelY = -Float.MAX_VALUE,
+      ),
+    )
+    assertThat(observedUpDeltas).containsExactly(-Float.MAX_VALUE to -Float.MAX_VALUE)
+
+    // Verify PointerGestureTracker.handleCancel also clamps opposite-extreme finite deltas.
+    val observedCancelDeltas = mutableListOf<Pair<Float, Float>>()
+    val recordingDoc =
+      object : CoreDocument() {
+        override fun touchCancel(
+          context: RemoteContext,
+          x: Float,
+          y: Float,
+          dx: Float,
+          dy: Float,
+        ): Boolean {
+          observedCancelDeltas.add(dx to dy)
+          return true
+        }
+      }
+    val tracker = PointerGestureTracker()
+    val metrics = TerminalMetrics(columns = 20, rows = 5)
+    tracker.dispatch(
+      TerminalInputEvent.Pointer(
+        PointerKind.DOWN,
+        col = 0,
+        row = 0,
+        pixelX = -Float.MAX_VALUE,
+        pixelY = -Float.MAX_VALUE,
+      ),
+      recordingDoc,
+      player.activeContext!!,
+      metrics,
+    )
+    assertThat(
+        tracker.dispatch(
+          TerminalInputEvent.Pointer(
+            PointerKind.CANCEL,
+            col = 0,
+            row = 0,
+            pixelX = Float.MAX_VALUE,
+            pixelY = Float.MAX_VALUE,
+          ),
+          recordingDoc,
+          player.activeContext!!,
+          metrics,
+        ),
+      )
+      .isTrue()
+    assertThat(observedCancelDeltas).containsExactly(Float.MAX_VALUE to Float.MAX_VALUE)
   }
 }

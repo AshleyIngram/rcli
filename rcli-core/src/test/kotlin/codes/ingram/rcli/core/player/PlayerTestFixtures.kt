@@ -43,7 +43,7 @@ internal fun writeV8Header(
 
 private fun writeIntProperty(wb: WireBuffer, key: Short, value: Int) {
   wb.writeShort(key.toInt())
-  wb.writeShort(0)
+  wb.writeShort(Int.SIZE_BYTES)
   wb.writeInt(value)
 }
 
@@ -96,13 +96,21 @@ internal class RecordingProfile : TerminalProfile {
   var lastPaintContext: RecordingPaintContext? = null
     private set
 
+  var failNextCreatePaintContext: Boolean = false
+
   override fun opcodeSupport(opcode: Int): SupportLevel = SupportLevel.SUPPORTED
 
   override fun createPaintContext(
     context: RemoteContext,
     metrics: TerminalMetrics,
     surface: TerminalSurfaceWriter,
-  ): PaintContext = RecordingPaintContext(context, metrics, surface).also { lastPaintContext = it }
+  ): PaintContext {
+    if (failNextCreatePaintContext) {
+      failNextCreatePaintContext = false
+      error("Simulated createPaintContext failure")
+    }
+    return RecordingPaintContext(context, metrics, surface).also { lastPaintContext = it }
+  }
 }
 
 @Suppress("TooManyFunctions", "LongParameterList") // Required to implement upstream PaintContext.
@@ -119,7 +127,11 @@ internal class RecordingPaintContext(
 
   var requestRepaintOnNextDraw: Boolean = false
 
+  var lastPaintAnimationEnabled: Boolean? = null
+    private set
+
   override fun drawRect(left: Float, top: Float, right: Float, bottom: Float) {
+    lastPaintAnimationEnabled = mContext.isAnimationEnabled
     val col = metrics.pxToCol(left)
     val row = metrics.pxToRow(top)
     surface.grid[col, row] = Cell("R")
@@ -130,6 +142,7 @@ internal class RecordingPaintContext(
   }
 
   override fun endFrame() {
+    lastPaintAnimationEnabled = mContext.isAnimationEnabled
     endFrameCalls++
     super.endFrame()
   }

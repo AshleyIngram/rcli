@@ -8,6 +8,7 @@ import androidx.compose.remote.core.operations.ColorTheme
 import androidx.compose.remote.core.operations.DrawRect
 import androidx.compose.remote.core.operations.FloatConstant
 import androidx.compose.remote.core.operations.FloatExpression
+import androidx.compose.remote.core.operations.Header
 import androidx.compose.remote.core.operations.NamedVariable
 import androidx.compose.remote.core.operations.TextData
 import androidx.compose.remote.core.operations.Theme
@@ -346,5 +347,223 @@ class TerminalDocumentPlayerTest {
       player.setVariableOverride("x", TerminalColor.Default)
     }
     assertFailsWith<IllegalArgumentException> { player.setVariableOverride("x", Any()) }
+  }
+
+  @Test
+  fun clearVariableOverride_longAndColorActiveContext_clearsWithoutResurrection() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val red = TerminalColor.Rgb.of(255, 0, 0)
+    val blue = TerminalColor.Rgb.of(0, 0, 255)
+    val bytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 80, height = 40)
+      NamedVariable.apply(wb, 46, NamedVariable.LONG_TYPE, "stamp")
+      LongConstant.apply(wb, 46, 100L)
+      NamedVariable.apply(wb, 47, NamedVariable.COLOR_TYPE, "accent")
+      ColorConstant.apply(wb, 47, 0xFF00FF00.toInt())
+      NamedVariable.apply(wb, 48, NamedVariable.COLOR_TYPE, "secondary")
+      ColorConstant.apply(wb, 48, 0xFFAAAAAA.toInt())
+    }
+
+    player.setVariableOverride("stamp", 999L)
+    player.setVariableOverride("accent", red)
+    player.setVariableOverride("secondary", blue)
+    player.load(bytes)
+
+    val ctx = player.activeContext!!
+    assertThat(ctx.getLong(46)).isEqualTo(999L)
+    assertThat(ctx.getColor(47)).isEqualTo(red.argb)
+    assertThat(ctx.getColor(48)).isEqualTo(blue.argb)
+
+    // Clearing Long unblocks subsequent LongConstant updates immediately on the active context.
+    player.clearVariableOverride("stamp")
+    ctx.putObject(46, LongConstant(46, 555L))
+    ctx.loadVariableName("stamp", 46, NamedVariable.LONG_TYPE)
+    assertThat(ctx.getLong(46)).isEqualTo(555L)
+
+    // Clearing Color removes pending entry so re-registering does NOT resurrect red,
+    // while sibling color override "secondary" remains active.
+    player.clearVariableOverride("accent")
+    ctx.loadColor(47, 0xFF112233.toInt())
+    ctx.loadVariableName("accent", 47, NamedVariable.COLOR_TYPE)
+    assertThat(ctx.getColor(47)).isEqualTo(0xFF112233.toInt())
+
+    ctx.loadColor(48, 0xFF445566.toInt())
+    ctx.loadVariableName("secondary", 48, NamedVariable.COLOR_TYPE)
+    assertThat(ctx.getColor(48)).isEqualTo(blue.argb)
+
+    // Switching override type on the same name clears the previous Long/Color lock on live context.
+    player.setVariableOverride("stamp", 777L)
+    assertThat(ctx.getLong(46)).isEqualTo(777L)
+    player.setVariableOverride("stamp", 12)
+    ctx.putObject(46, LongConstant(46, 333L))
+    assertThat(ctx.getLong(46)).isEqualTo(333L)
+  }
+
+  @Test
+  fun renderFrame_nonMatchParentResizeAndDensityChange_snapsWithoutSpuriousAnimation() {
+    val clock = FakeTestClock(initialMillis = 1_000L)
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile = profile, clock = clock)
+    val bytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 200, height = 200)
+      RootLayoutComponent.apply(wb, 1)
+      BoxLayout.apply(wb, 2, -1, 0, 0)
+      WidthModifierOperation.apply(wb, 0, 200f)
+      HeightModifierOperation.apply(wb, 0, 200f)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+    }
+
+    player.setViewport(
+      TerminalMetrics(columns = 80, rows = 24, cellPixelWidth = 8f, cellPixelHeight = 16f),
+    )
+    player.load(bytes)
+
+    val frame1 = player.renderFrame()
+    assertThat(frame1.needsRepaint).isFalse()
+    assertThat(frame1.nextWakeDelayMs).isNull()
+    assertThat(profile.lastPaintContext!!.lastPaintAnimationEnabled).isFalse()
+    assertThat(player.activeContext!!.isAnimationEnabled).isTrue()
+    assertThat(player.dumpLayoutTree())
+      .contains("LAYOUT id=1 type=RootLayoutComponent x=0.0 y=0.0 w=640.0 h=384.0 vis=VISIBLE")
+    assertThat(player.dumpLayoutTree())
+      .contains("  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=200.0 h=200.0 vis=VISIBLE")
+
+    // Non-resize frame keeps animations enabled during paint and bounds stable.
+    clock.advanceBy(16L)
+    val frame2 = player.renderFrame()
+    assertThat(frame2.needsRepaint).isFalse()
+    assertThat(frame2.nextWakeDelayMs).isNull()
+    assertThat(profile.lastPaintContext!!.lastPaintAnimationEnabled).isTrue()
+    assertThat(player.dumpLayoutTree())
+      .contains("LAYOUT id=1 type=RootLayoutComponent x=0.0 y=0.0 w=640.0 h=384.0 vis=VISIBLE")
+
+    // Viewport resize snaps immediately on the resized frame with zero spurious animation.
+    clock.advanceBy(16L)
+    player.setViewport(
+      TerminalMetrics(columns = 20, rows = 10, cellPixelWidth = 8f, cellPixelHeight = 16f),
+    )
+    val frame3 = player.renderFrame()
+    assertThat(frame3.needsRepaint).isFalse()
+    assertThat(frame3.nextWakeDelayMs).isNull()
+    assertThat(profile.lastPaintContext!!.lastPaintAnimationEnabled).isFalse()
+    assertThat(player.activeContext!!.isAnimationEnabled).isTrue()
+    assertThat(player.dumpLayoutTree())
+      .contains("LAYOUT id=1 type=RootLayoutComponent x=0.0 y=0.0 w=160.0 h=160.0 vis=VISIBLE")
+
+    // Density-only change (identical pixel dimensions) also triggers immediate snap.
+    clock.advanceBy(16L)
+    player.setViewport(
+      TerminalMetrics(
+        columns = 20,
+        rows = 10,
+        cellPixelWidth = 8f,
+        cellPixelHeight = 16f,
+        density = 2.0f,
+      ),
+    )
+    val frame4 = player.renderFrame()
+    assertThat(frame4.needsRepaint).isFalse()
+    assertThat(frame4.nextWakeDelayMs).isNull()
+    assertThat(profile.lastPaintContext!!.lastPaintAnimationEnabled).isFalse()
+    assertThat(player.activeContext!!.density).isEqualTo(2.0f)
+    assertThat(player.activeContext!!.isAnimationEnabled).isTrue()
+  }
+
+  @Test
+  fun load_truncatedAllZeroAndCompressedStreams_validatesAndPreservesPreviousDocument() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val validBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 160, height = 80)
+      FloatConstant.apply(wb, 42, 9.5f)
+      TextData.apply(wb, 43, "compressed-ok")
+      DrawRect.apply(wb, 0f, 0f, 16f, 16f)
+    }
+
+    player.setViewport(TerminalMetrics(columns = 20, rows = 5))
+    player.load(validBytes)
+    assertThat(player.snapshotState()[42]).isEqualTo(9.5f)
+
+    // Mid-operation truncation exercises the wireBuffer.index <= wireBuffer.size() guard.
+    assertFailsWith<IllegalArgumentException> {
+      player.load(validBytes.copyOf(validBytes.size - 4))
+    }
+    // All-zero 29N-byte legacy-sized buffers and zero/negative header versions must be rejected.
+    assertFailsWith<IllegalArgumentException> { player.load(ByteArray(29)) }
+    assertFailsWith<IllegalArgumentException> { player.load(ByteArray(58)) }
+    val zeroMajorV7 = encodeDocument { wb ->
+      wb.start(Operations.HEADER)
+      wb.writeInt(0x048C0000)
+      wb.writeInt(1)
+      wb.writeInt(0)
+      wb.writeInt(0)
+    }
+    assertFailsWith<IllegalArgumentException> { player.load(zeroMajorV7) }
+    val negativeMajorLegacy = encodeDocument { wb ->
+      wb.start(Operations.HEADER)
+      wb.writeInt(-1)
+      wb.writeInt(0)
+      wb.writeInt(0)
+      wb.writeInt(100)
+      wb.writeInt(100)
+      wb.writeLong(0L)
+    }
+    assertFailsWith<IllegalArgumentException> { player.load(negativeMajorLegacy) }
+
+    // Previous document remains completely intact after all rejected loads.
+    assertThat(player.snapshotState()[42]).isEqualTo(9.5f)
+    assertThat(player.renderFrame().frame.grid[0, 0]).isEqualTo(Cell("R"))
+
+    // DEFLATE-compressed document round-trips cleanly.
+    val compressed = Header.compressDocument(validBytes, validBytes.size)
+    val compressedReport = player.load(compressed)
+    assertThat(compressedReport.totalOperations).isEqualTo(4)
+    assertThat(player.snapshotState()[42]).isEqualTo(9.5f)
+    assertThat(player.activeContext!!.getText(43)).isEqualTo("compressed-ok")
+    assertThat(player.renderFrame().frame.grid[0, 0]).isEqualTo(Cell("R"))
+
+    // Negative controls: truncated & corrupted compressed streams fail and preserve loaded doc.
+    assertFailsWith<IllegalArgumentException> {
+      player.load(compressed.copyOf(compressed.size - 4))
+    }
+    val corruptedCompressed = compressed.copyOf()
+    corruptedCompressed[corruptedCompressed.lastIndex] =
+      (corruptedCompressed.last().toInt() xor 0xFF).toByte()
+    assertFailsWith<IllegalArgumentException> { player.load(corruptedCompressed) }
+    assertThat(player.snapshotState()[42]).isEqualTo(9.5f)
+    assertThat(player.renderFrame().frame.grid[0, 0]).isEqualTo(Cell("R"))
+  }
+
+  @Test
+  fun setViewport_createPaintContextThrows_preservesPreviousViewportAtomically() {
+    val profile = RecordingProfile()
+    val player = TerminalDocumentPlayer(profile)
+    val bytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 160, height = 80)
+      DrawRect.apply(wb, 0f, 0f, 8f, 16f)
+    }
+
+    val initialMetrics = TerminalMetrics(columns = 10, rows = 4)
+    player.setViewport(initialMetrics)
+    player.load(bytes)
+    val initialPaintContext = profile.lastPaintContext!!
+    val beforeFrame = player.renderFrame().frame
+    assertThat(beforeFrame.grid.columns).isEqualTo(10)
+    assertThat(beforeFrame.grid.rows).isEqualTo(4)
+    assertThat(beforeFrame.grid[0, 0]).isEqualTo(Cell("R"))
+
+    profile.failNextCreatePaintContext = true
+    assertFailsWith<IllegalStateException> {
+      player.setViewport(TerminalMetrics(columns = 30, rows = 12))
+    }
+
+    // Metrics, surface, paintContext, and rendering must remain untouched on the initial viewport.
+    assertThat(profile.lastPaintContext).isSameInstanceAs(initialPaintContext)
+    assertThat(player.activeContext!!.mWidth).isEqualTo(initialMetrics.viewportPixelWidth)
+    assertThat(player.activeContext!!.mHeight).isEqualTo(initialMetrics.viewportPixelHeight)
+    val afterFrame = player.renderFrame().frame
+    assertThat(afterFrame.grid.columns).isEqualTo(10)
+    assertThat(afterFrame.grid.rows).isEqualTo(4)
+    assertThat(afterFrame.grid[0, 0]).isEqualTo(Cell("R"))
   }
 }

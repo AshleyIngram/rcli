@@ -115,6 +115,18 @@ public class TerminalRemoteContext(
     namedVariables.setOverride(colorName, OverrideValue.ColorValue(color), ::applyNamedOverride)
   }
 
+  internal fun clearNamedColorOverride(colorName: String) {
+    ensureStateContext()
+    var clearedRegisteredColor = false
+    namedVariables.clearOverride(colorName, ClearKind.COLOR, ::applyNamedOverride) { _ ->
+      clearedRegisteredColor = true
+    }
+    if (clearedRegisteredColor) {
+      mRemoteComposeState.clearColorOverride()
+      namedVariables.reapplyPendingColorOverrides(::applyNamedOverride)
+    }
+  }
+
   protected override fun onSetNamedStringOverride(stringName: String?, value: String?) {
     if (stringName == null || value == null) return
     namedVariables.setOverride(stringName, OverrideValue.StringValue(value), ::applyNamedOverride)
@@ -178,6 +190,15 @@ public class TerminalRemoteContext(
   protected override fun onSetNamedLong(name: String?, value: Long) {
     if (name == null) return
     namedVariables.setOverride(name, OverrideValue.LongValue(value), ::applyNamedOverride)
+  }
+
+  internal fun clearNamedLongOverride(name: String) {
+    namedVariables.clearOverride(
+      name,
+      ClearKind.LONG,
+      ::applyNamedOverride,
+      ::clearLongOverrideInternal,
+    )
   }
 
   protected override fun onSetNamedDataOverride(dataName: String?, value: Any?) {
@@ -486,6 +507,12 @@ public class TerminalRemoteContext(
     ensureStateContext()
     lockedFloatOverrides.remove(id)
     mRemoteComposeState.clearFloatOverride(id)
+  }
+
+  private fun clearLongOverrideInternal(id: Int) {
+    if (isInvalidMapKey(id)) return
+    ensureStateContext()
+    overriddenLongs.remove(id)
   }
 
   private fun primeIntegerOverrideSilently(id: Int, value: Int) {

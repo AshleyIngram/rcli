@@ -9,6 +9,7 @@ import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.context.TerminalRemoteContext
 import codes.ingram.rcli.core.events.KeyCode
 import codes.ingram.rcli.core.events.KeyEventType
+import codes.ingram.rcli.core.events.KeyModifiers
 import codes.ingram.rcli.core.events.MouseButton
 import codes.ingram.rcli.core.events.PointerKind
 import codes.ingram.rcli.core.events.TerminalInputEvent
@@ -39,26 +40,15 @@ internal data class VariableOverride(val channel: OverrideChannel, val value: An
     }
   }
 
-  fun clearFrom(
-    name: String,
-    context: TerminalRemoteContext,
-    remainingOverrides: Map<String, VariableOverride>,
-  ) {
+  fun clearFrom(name: String, context: TerminalRemoteContext) {
     when (channel) {
       OverrideChannel.STRING -> context.clearNamedStringOverride(name)
       OverrideChannel.FLOAT -> context.clearNamedFloatOverride(name)
       OverrideChannel.INT -> context.clearNamedIntegerOverride(name)
       OverrideChannel.BOOLEAN -> context.clearNamedBooleanOverride(name)
+      OverrideChannel.LONG -> context.clearNamedLongOverride(name)
+      OverrideChannel.COLOR -> context.clearNamedColorOverride(name)
       OverrideChannel.DATA -> context.clearNamedDataOverride(name)
-      OverrideChannel.LONG -> Unit // No clearNamedLongOverride on RemoteContext; omitted on reload.
-      OverrideChannel.COLOR -> {
-        context.mRemoteComposeState.clearColorOverride()
-        for ((otherName, other) in remainingOverrides) {
-          if (other.channel == OverrideChannel.COLOR) {
-            context.setNamedColorOverride(otherName, (other.value as TerminalColor.Rgb).argb)
-          }
-        }
-      }
     }
   }
 }
@@ -79,6 +69,13 @@ internal fun parseVariableOverride(name: String, value: Any): VariableOverride {
         )
     }
   return VariableOverride(channel, value)
+}
+
+internal enum class TextInputKeyOutcome {
+  NOT_ACTIVE,
+  CONSUMED,
+  IGNORED_WHILE_ACTIVE,
+  ENDED_AND_PASS_THROUGH,
 }
 
 internal class TextInputController : TextInputSupport {
@@ -114,56 +111,77 @@ internal class TextInputController : TextInputSupport {
     }
   }
 
-  fun dispatchKey(event: TerminalInputEvent.Key): Boolean {
-    val session = activeSession ?: return false
+  fun dispatchKey(event: TerminalInputEvent.Key): TextInputKeyOutcome {
+    val session = activeSession ?: return TextInputKeyOutcome.NOT_ACTIVE
     if (!session.isActive) {
       clearLocalState()
-      return false
+      return TextInputKeyOutcome.NOT_ACTIVE
     }
-    if (event.modifiers.ctrl || event.modifiers.alt || event.modifiers.meta) {
-      return false
+    if (hasCommandModifier(event.modifiers)) {
+      return TextInputKeyOutcome.IGNORED_WHILE_ACTIVE
     }
     val text = syncedText(session)
     return handleEditingKey(event.code, text, session)
   }
 
-  private fun handleEditingKey(code: KeyCode, text: String, session: TextInputSession): Boolean =
+  private fun handleEditingKey(
+    code: KeyCode,
+    text: String,
+    session: TextInputSession,
+  ): TextInputKeyOutcome =
     when (code) {
       is KeyCode.Char -> {
         insertText(session, text, String(Character.toChars(code.codePoint)))
-        true
+        TextInputKeyOutcome.CONSUMED
       }
-      KeyCode.Enter -> handleEnter(session, text)
-      KeyCode.Backspace -> deleteBackward(session, text)
-      KeyCode.Delete -> deleteForward(session, text)
-      KeyCode.Left -> moveCaretByCodePoints(text, -1)
-      KeyCode.Right -> moveCaretByCodePoints(text, 1)
+      KeyCode.Enter -> {
+        handleEnter(session, text)
+        TextInputKeyOutcome.CONSUMED
+      }
+      KeyCode.Backspace -> {
+        deleteBackward(session, text)
+        TextInputKeyOutcome.CONSUMED
+      }
+      KeyCode.Delete -> {
+        deleteForward(session, text)
+        TextInputKeyOutcome.CONSUMED
+      }
+      KeyCode.Left -> {
+        moveCaretByCodePoints(text, -1)
+        TextInputKeyOutcome.CONSUMED
+      }
+      KeyCode.Right -> {
+        moveCaretByCodePoints(text, 1)
+        TextInputKeyOutcome.CONSUMED
+      }
       KeyCode.Home -> {
         caretIndex = 0
-        true
+        TextInputKeyOutcome.CONSUMED
       }
       KeyCode.End -> {
         caretIndex = text.length
-        true
+        TextInputKeyOutcome.CONSUMED
       }
       KeyCode.Escape -> {
         endActiveSession()
-        true
+        TextInputKeyOutcome.CONSUMED
       }
       KeyCode.Tab -> {
         endActiveSession()
-        false
+        TextInputKeyOutcome.ENDED_AND_PASS_THROUGH
       }
-      else -> false
+      KeyCode.Up,
+      KeyCode.Down,
+      KeyCode.PageUp,
+      KeyCode.PageDown -> TextInputKeyOutcome.CONSUMED
     }
 
-  private fun handleEnter(session: TextInputSession, text: String): Boolean {
+  private fun handleEnter(session: TextInputSession, text: String) {
     if (session.layout.hasInputFlag(TextInputLayout.FLAG_SINGLE_LINE)) {
       endActiveSession()
     } else {
       insertText(session, text, "\n")
     }
-    return true
   }
 
   private fun insertText(session: TextInputSession, text: String, insertion: String) {
@@ -177,7 +195,7 @@ internal class TextInputController : TextInputSupport {
     session.setText(updated)
   }
 
-  private fun deleteBackward(session: TextInputSession, text: String): Boolean {
+  private fun deleteBackward(session: TextInputSession, text: String) {
     if (caretIndex > 0) {
       val cutIndex = text.offsetByCodePoints(caretIndex, -1)
       val updated = text.substring(0, cutIndex) + text.substring(caretIndex)
@@ -185,26 +203,23 @@ internal class TextInputController : TextInputSupport {
       lastKnownText = updated
       session.setText(updated)
     }
-    return true
   }
 
-  private fun deleteForward(session: TextInputSession, text: String): Boolean {
+  private fun deleteForward(session: TextInputSession, text: String) {
     if (caretIndex < text.length) {
       val nextIndex = text.offsetByCodePoints(caretIndex, 1)
       val updated = text.substring(0, caretIndex) + text.substring(nextIndex)
       lastKnownText = updated
       session.setText(updated)
     }
-    return true
   }
 
-  private fun moveCaretByCodePoints(text: String, delta: Int): Boolean {
+  private fun moveCaretByCodePoints(text: String, delta: Int) {
     if (delta < 0 && caretIndex > 0) {
       caretIndex = text.offsetByCodePoints(caretIndex, -1)
     } else if (delta > 0 && caretIndex < text.length) {
       caretIndex = text.offsetByCodePoints(caretIndex, 1)
     }
-    return true
   }
 
   private fun attachSession(session: TextInputSession) {
@@ -263,7 +278,7 @@ internal class PointerGestureTracker {
     return when (event.kind) {
       PointerKind.DOWN -> handleDown(event, x, y, document, context)
       PointerKind.MOVE -> handleMove(x, y, document, context)
-      PointerKind.UP -> handleUp(x, y, document, context)
+      PointerKind.UP -> handleUp(event, x, y, document, context)
       PointerKind.CANCEL -> handleCancel(x, y, document, context)
       PointerKind.SCROLL -> handleScroll(event, x, y, document, context, metrics)
     }
@@ -276,6 +291,9 @@ internal class PointerGestureTracker {
     document: CoreDocument,
     context: TerminalRemoteContext,
   ): Boolean {
+    if (active) {
+      document.touchCancel(context, lastX, lastY, 0f, 0f)
+    }
     active = true
     downButton = event.button
     downX = x
@@ -302,14 +320,16 @@ internal class PointerGestureTracker {
   }
 
   private fun handleUp(
+    event: TerminalInputEvent.Pointer,
     x: Float,
     y: Float,
     document: CoreDocument,
     context: TerminalRemoteContext,
   ): Boolean {
     if (!active) return false
-    val dx = x - lastX
-    val dy = y - lastY
+    if (event.button != MouseButton.NONE && event.button != downButton) return false
+    val dx = finiteDelta(x, lastX)
+    val dy = finiteDelta(y, lastY)
     val isPrimaryTap =
       downButton == MouseButton.LEFT &&
         !exceededTouchSlop &&
@@ -327,8 +347,8 @@ internal class PointerGestureTracker {
     context: TerminalRemoteContext,
   ): Boolean {
     if (!active) return false
-    val dx = x - lastX
-    val dy = y - lastY
+    val dx = finiteDelta(x, lastX)
+    val dy = finiteDelta(y, lastY)
     reset()
     return document.touchCancel(context, x, y, dx, dy)
   }
@@ -357,10 +377,15 @@ internal class PointerGestureTracker {
 
   private fun isOutsideTouchSlop(x: Float, y: Float, touchSlop: Float): Boolean {
     val slop = if (touchSlop.isFinite() && touchSlop >= 0f) touchSlop.toDouble() else 0.0
-    val dx = (x - downX).toDouble()
-    val dy = (y - downY).toDouble()
+    val dx = x.toDouble() - downX.toDouble()
+    val dy = y.toDouble() - downY.toDouble()
     return dx * dx + dy * dy > slop * slop
   }
+
+  private fun finiteDelta(current: Float, previous: Float): Float =
+    (current.toDouble() - previous.toDouble())
+      .coerceIn(-Float.MAX_VALUE.toDouble(), Float.MAX_VALUE.toDouble())
+      .toFloat()
 }
 
 internal object PlayerKeyRouter {
@@ -373,8 +398,15 @@ internal object PlayerKeyRouter {
     textInput: TextInputController,
   ): Boolean {
     if (event.type == KeyEventType.RELEASE) return false
-    if (textInput.dispatchKey(event)) return true
-    return dispatchToFocus(event, document, context)
+    return when (textInput.dispatchKey(event)) {
+      TextInputKeyOutcome.CONSUMED -> true
+      TextInputKeyOutcome.IGNORED_WHILE_ACTIVE -> false
+      TextInputKeyOutcome.ENDED_AND_PASS_THROUGH -> {
+        dispatchToFocus(event, document, context)
+        true
+      }
+      TextInputKeyOutcome.NOT_ACTIVE -> dispatchToFocus(event, document, context)
+    }
   }
 
   private fun dispatchToFocus(
@@ -382,6 +414,7 @@ internal object PlayerKeyRouter {
     document: CoreDocument,
     context: TerminalRemoteContext,
   ): Boolean {
+    if (hasCommandModifier(event.modifiers)) return false
     val focusManager = document.focusManager
     val direction = focusDirectionFor(event)
     if (direction != null) {
@@ -396,7 +429,7 @@ internal object PlayerKeyRouter {
   }
 
   private fun focusDirectionFor(event: TerminalInputEvent.Key): Int? {
-    if (event.modifiers.ctrl || event.modifiers.alt || event.modifiers.meta) return null
+    if (hasCommandModifier(event.modifiers)) return null
     return when (event.code) {
       KeyCode.Tab ->
         if (event.modifiers.shift) FocusManager.FOCUS_PREVIOUS else FocusManager.FOCUS_NEXT
@@ -409,7 +442,7 @@ internal object PlayerKeyRouter {
   }
 
   private fun isFocusActivationKey(event: TerminalInputEvent.Key): Boolean {
-    if (event.modifiers.ctrl || event.modifiers.alt || event.modifiers.meta) return false
+    if (hasCommandModifier(event.modifiers)) return false
     return when (val code = event.code) {
       KeyCode.Enter -> true
       is KeyCode.Char -> code.codePoint == SPACE_CODE_POINT
@@ -431,3 +464,6 @@ internal object PlayerKeyRouter {
     return document.onClick(context, centerX, centerY)
   }
 }
+
+private fun hasCommandModifier(modifiers: KeyModifiers): Boolean =
+  modifiers.ctrl || modifiers.alt || modifiers.meta
