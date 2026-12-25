@@ -1,14 +1,34 @@
 package codes.ingram.rcli.conformance.report
 
+import androidx.compose.remote.core.Operations
+import androidx.compose.remote.core.PaintContext
+import androidx.compose.remote.core.RemoteContext
+import codes.ingram.rcli.ansi.StandardTerminalProfile
+import codes.ingram.rcli.conformance.corpus.CuratedCorpusLoader
 import codes.ingram.rcli.conformance.schema.OperationSchemaEntry
 import codes.ingram.rcli.conformance.schema.OperationsSchema
+import codes.ingram.rcli.conformance.schema.OperationsSchemaLoader
+import codes.ingram.rcli.conformance.schema.SchemaAuditResult
+import codes.ingram.rcli.conformance.schema.SchemaAuditor
+import codes.ingram.rcli.conformance.tier1.FrameTraceDiff
+import codes.ingram.rcli.conformance.tier1.StateTraceRunner
+import codes.ingram.rcli.conformance.tier1.StateTraceSuiteResult
+import codes.ingram.rcli.conformance.tier1.TestNoOpPaintContext
+import codes.ingram.rcli.conformance.tier2.LayoutBoundsRunner
+import codes.ingram.rcli.conformance.tier2.LayoutBoundsSuiteResult
 import codes.ingram.rcli.core.profile.SupportLevel
+import codes.ingram.rcli.core.profile.TerminalProfile
+import codes.ingram.rcli.core.surface.TerminalMetrics
+import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import com.google.common.truth.Truth.assertThat
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
 import java.util.Properties
+import kotlin.test.assertFailsWith
 import kotlinx.serialization.json.Json
+import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.Image
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 
@@ -83,25 +103,47 @@ class ConformanceReportGeneratorTest {
   }
 
   @Test
-  fun buildReport_defaultParameters_usesLiveSchemaAndBaselineTiers() {
+  fun buildReport_defaultParameters_wiresLiveStandardProfileAndTiersZeroToTwo() {
     val report =
       ConformanceReportGenerator.buildReport(
         gitSha = "live123",
         generatedAtIso = "2026-12-22T00:00:00Z",
       )
+    val standardProfile = StandardTerminalProfile()
 
-    assertThat(report.totalSchemaOpcodes).isGreaterThan(100)
+    assertThat(report.totalSchemaOpcodes).isEqualTo(174)
     assertThat(report.profiles.map { it.profileId }).containsExactly("standard", "kitty").inOrder()
-    for (profile in report.profiles) {
-      assertThat(profile.supportedCount + profile.approximatedCount + profile.unsupportedCount)
-        .isEqualTo(report.totalSchemaOpcodes)
-      assertThat(profile.opcodes).hasSize(report.totalSchemaOpcodes)
+
+    val standard = report.profiles.first { it.profileId == "standard" }
+    assertThat(standard.supportedCount).isEqualTo(113)
+    assertThat(standard.approximatedCount).isEqualTo(45)
+    assertThat(standard.unsupportedCount).isEqualTo(16)
+    assertThat(standard.opcodes).hasSize(174)
+    for (entry in standard.opcodes) {
+      assertThat(entry.supportLevel).isEqualTo(standardProfile.opcodeSupport(entry.id))
     }
 
-    val tier0 = report.tiers.first { it.tierId == "Tier 0" }
-    assertThat(tier0.passed).isEqualTo(report.totalSchemaOpcodes)
-    assertThat(tier0.total).isEqualTo(report.totalSchemaOpcodes)
-    assertThat(tier0.status).isEqualTo("ACTIVE")
+    val kitty = report.profiles.first { it.profileId == "kitty" }
+    assertThat(kitty.supportedCount).isEqualTo(0)
+    assertThat(kitty.approximatedCount).isEqualTo(0)
+    assertThat(kitty.unsupportedCount).isEqualTo(174)
+
+    val tiersById = report.tiers.associateBy { it.tierId }
+    assertThat(tiersById.keys)
+      .containsExactly("Tier 0", "Tier 1", "Tier 2", "Tier 3", "Tier 4")
+      .inOrder()
+    assertThat(tiersById.getValue("Tier 0"))
+      .isEqualTo(TierSummary("Tier 0", "Schema & Opcode Audit", 184, 184, "PASS"))
+    assertThat(tiersById.getValue("Tier 1"))
+      .isEqualTo(TierSummary("Tier 1", "State-Trace Differential", 81, 81, "PASS"))
+    assertThat(tiersById.getValue("Tier 2"))
+      .isEqualTo(
+        TierSummary("Tier 2", "Layout-Tree Bounds", 81, 81, "PASS (79 exact, 2 approx)"),
+      )
+    assertThat(tiersById.getValue("Tier 3"))
+      .isEqualTo(TierSummary("Tier 3", "Visual & VT100 Parity", 0, 0, "PENDING (Wave 3)"))
+    assertThat(tiersById.getValue("Tier 4"))
+      .isEqualTo(TierSummary("Tier 4", "Interactive Input & Focus", 0, 0, "PENDING (Wave 3)"))
   }
 
   @Test
@@ -126,7 +168,7 @@ class ConformanceReportGeneratorTest {
                 }
               },
           ),
-        tiers = listOf(TierSummary("Tier 0", "Audit", passed = 3, total = 3, status = "ACTIVE")),
+        tiers = listOf(TierSummary("Tier 0", "Audit", passed = 3, total = 3, status = "PASS")),
         gitSha = "deadbeef",
         generatedAtIso = "2026-12-22T00:00:00Z",
       )
@@ -139,25 +181,235 @@ class ConformanceReportGeneratorTest {
       Locale.setDefault(previousLocale)
     }
 
-    // Full JSON serialization/deserialization round-trip fidelity check.
     val rawJson = Files.readString(tempDir.resolve("conformance-report.json"))
     val decoded = Json.decodeFromString(ConformanceReport.serializer(), rawJson)
     assertThat(decoded).isEqualTo(report)
 
-    val pngBytes = Files.readAllBytes(tempDir.resolve("screenshots/wave0-terminal-preview.png"))
-    assertThat(pngBytes.take(4).map { it.toInt() and 0xFF })
-      .containsExactly(0x89, 0x50, 0x4E, 0x47)
-      .inOrder()
+    val expectedDimensions =
+      mapOf(
+        "standard-pie-chart.png" to (800 to 520),
+        "standard-modifier-border.png" to (240 to 320),
+        "standard-c-text.png" to (320 to 160),
+      )
+    for ((fileName, expectedSize) in expectedDimensions) {
+      val pngBytes = Files.readAllBytes(tempDir.resolve("screenshots").resolve(fileName))
+      assertThat(pngBytes.take(4).map { it.toInt() and 0xFF })
+        .containsExactly(0x89, 0x50, 0x4E, 0x47)
+        .inOrder()
+      Image.makeFromEncoded(pngBytes).use { image ->
+        assertThat(image.width to image.height).isEqualTo(expectedSize)
+      }
+    }
 
-    // standard: 1/3 -> 33.3%; kitty: (1 supported + 1 approximated)/3 -> 66.7% (dot, not comma).
     val md = Files.readString(tempDir.resolve("CONFORMANCE_MATRIX.md"))
     assertThat(md).contains("| `standard` | 1 | 0 | 2 | 33.3% |")
     assertThat(md).contains("| `kitty` | 1 | 1 | 1 | 66.7% |")
     assertThat(md).doesNotContain("33,3%")
     assertThat(md).doesNotContain("66,7%")
-
-    // Negative control: empty schema formats cleanly as 0.0% without dividing by zero.
     assertThat(ConformanceReportGenerator.formatCoveragePct(0, 0, 0)).isEqualTo("0.0")
+  }
+
+  @Test
+  fun buildTierSummaries_failingTierZeroOneAndTwo_propagatesFailStatusAndReducedPassedCount() {
+    val schema = OperationsSchemaLoader.load()
+    val profile = StandardTerminalProfile()
+    val reducedMap =
+      profile.classifiedOpcodes.filterKeys {
+        it != Operations.CORE_TEXT && it != Operations.DRAW_MESH_3D
+      }
+    val missingOpsAudit = SchemaAuditor.audit(profile = profile, classifiedOpcodes = reducedMap)
+    val apiMismatchAudit =
+      SchemaAuditor.audit(
+        profile = profile,
+        schema = schema,
+        runtimeApiLevel = schema.targetApiLevel - 1,
+        knownRuntimeOpcodes = SchemaAuditor.loadKnownRuntimeOpcodes(),
+      )
+    val emptyTier0Audit =
+      SchemaAuditResult(
+        profileId = profile.id,
+        schemaVersion = schema.schemaVersion,
+        schemaApiLevel = schema.targetApiLevel,
+        runtimeApiLevel = schema.targetApiLevel,
+        schemaOpcodeCount = 0,
+        runtimeOpcodeCount = 0,
+        classifiedOpcodeCount = 0,
+        missingFromRuntime = emptyList(),
+        missingSchemaOpcodes = emptyList(),
+        missingRuntimeOpcodes = emptyList(),
+        staleClassifiedOpcodes = emptyList(),
+        mismatchedSupportOpcodes = emptyList(),
+        countsBySupportLevel = emptyMap(),
+        schemaCountsBySupportLevel = emptyMap(),
+      )
+
+    val textFixture = CuratedCorpusLoader.loadById("c_text")
+    val passTier1 = StateTraceRunner.runCuratedFixture(textFixture, profile)
+    val failTier1 =
+      passTier1.copy(
+        diffs = listOf(FrameTraceDiff(0, 0L, "ref", "cand", "synthetic divergence")),
+      )
+    val mixedTier1 = StateTraceSuiteResult(profile.id, listOf(passTier1, failTier1))
+    val emptyTier1 = StateTraceSuiteResult(profile.id, emptyList())
+
+    val passTier2 = LayoutBoundsRunner.runCuratedFixture(textFixture, profile)
+    val failTier2 = LayoutBoundsRunner.runCuratedFixture(textFixture, noOpMeasuringProfile())
+    assertThat(failTier2.passed).isFalse()
+    val mixedTier2 = LayoutBoundsSuiteResult(profile.id, listOf(passTier2, failTier2))
+    val emptyTier2 = LayoutBoundsSuiteResult(profile.id, emptyList())
+
+    val failingSummaries =
+      ConformanceReportGenerator.buildTierSummaries(missingOpsAudit, mixedTier1, mixedTier2)
+    assertThat(failingSummaries[0])
+      .isEqualTo(TierSummary("Tier 0", "Schema & Opcode Audit", 182, 184, "FAIL"))
+    assertThat(failingSummaries[1])
+      .isEqualTo(TierSummary("Tier 1", "State-Trace Differential", 1, 2, "FAIL"))
+    assertThat(failingSummaries[2])
+      .isEqualTo(TierSummary("Tier 2", "Layout-Tree Bounds", 1, 2, "FAIL (1 failed)"))
+
+    val apiMismatchSummary =
+      ConformanceReportGenerator.buildTierSummaries(apiMismatchAudit, emptyTier1, emptyTier2)
+    assertThat(apiMismatchSummary[0])
+      .isEqualTo(TierSummary("Tier 0", "Schema & Opcode Audit", 183, 184, "FAIL"))
+    assertThat(apiMismatchSummary[1])
+      .isEqualTo(TierSummary("Tier 1", "State-Trace Differential", 0, 0, "FAIL"))
+    assertThat(apiMismatchSummary[2].passed).isEqualTo(0)
+    assertThat(apiMismatchSummary[2].total).isEqualTo(0)
+    assertThat(apiMismatchSummary[2].status).startsWith("FAIL")
+
+    val emptyTier0Summary =
+      ConformanceReportGenerator.buildTierSummaries(emptyTier0Audit, emptyTier1, emptyTier2)
+    assertThat(emptyTier0Summary[0])
+      .isEqualTo(TierSummary("Tier 0", "Schema & Opcode Audit", 0, 0, "FAIL"))
+  }
+
+  @Test
+  fun buildReport_repeatedInvocationsWithFixedTimestamp_producesByteIdenticalJsonAndPreviews(
+    @TempDir tempDir: Path,
+  ) {
+    val dirA = tempDir.resolve("runA")
+    val dirB = tempDir.resolve("runB")
+    val reportA =
+      ConformanceReportGenerator.buildReport(
+        gitSha = "det123",
+        generatedAtIso = "2026-12-24T00:00:00Z",
+      )
+    val reportB =
+      ConformanceReportGenerator.buildReport(
+        gitSha = "det123",
+        generatedAtIso = "2026-12-24T00:00:00Z",
+      )
+    ConformanceReportGenerator.writeReportBundle(reportA, dirA)
+    ConformanceReportGenerator.writeReportBundle(reportB, dirB)
+
+    assertThat(Files.readAllBytes(dirA.resolve("conformance-report.json")))
+      .isEqualTo(Files.readAllBytes(dirB.resolve("conformance-report.json")))
+    assertThat(Files.readAllBytes(dirA.resolve("CONFORMANCE_MATRIX.md")))
+      .isEqualTo(Files.readAllBytes(dirB.resolve("CONFORMANCE_MATRIX.md")))
+    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS) {
+      assertThat(Files.readAllBytes(dirA.resolve("screenshots").resolve(spec.fileName)))
+        .isEqualTo(Files.readAllBytes(dirB.resolve("screenshots").resolve(spec.fileName)))
+    }
+  }
+
+  @Test
+  fun renderAll_defaultGalleryAndInvalidSpecs_emitsValidAnsiNonBlankPngsAndRejectsUnsafeInputs() {
+    val rendered = StandardPreviewGallery.renderAll()
+    assertThat(rendered.map { it.spec.id })
+      .containsExactly("pie_chart", "c_modifier_border", "c_text")
+      .inOrder()
+
+    // Defensive copy & unmodifiability invariants.
+    val firstCopy = rendered.first().pngBytes()
+    val originalFirstByte = firstCopy[0]
+    firstCopy[0] = (originalFirstByte.toInt() xor 0xFF).toByte()
+    assertThat(rendered.first().pngBytes()[0]).isEqualTo(originalFirstByte)
+    assertFailsWith<UnsupportedOperationException> { (rendered as MutableList<*>).clear() }
+    assertFailsWith<UnsupportedOperationException> {
+      (StandardPreviewGallery.DEFAULT_PREVIEWS as MutableList<*>).clear()
+    }
+
+    val byId = rendered.associateBy { it.spec.id }
+    for (preview in rendered) {
+      assertThat(preview.ansiOutput).contains("\u001B[")
+      assertThat(preview.pngByteCount).isGreaterThan(100)
+      assertThat(distinctPixelColors(preview.pngBytes())).isGreaterThan(2)
+    }
+
+    val pieText = gridText(byId.getValue("pie_chart"))
+    assertThat(pieText.any { it.code in 0x2801..0x28FF }).isTrue()
+    assertThat(pieText).contains("Android")
+    assertThat(gridText(byId.getValue("c_modifier_border"))).contains("╭")
+    val cTextGrid = gridText(byId.getValue("c_text"))
+    assertThat(cTextGrid).contains("Basic Text")
+    assertThat(cTextGrid).contains("Italic Blue")
+
+    // Negative controls: unsafe filenames, blank fields, and duplicate filenames.
+    val validMetrics = TerminalMetrics(columns = 20, rows = 10)
+    for (badFileName in
+      listOf("../escape.png", "a..b.png", "sub/file.png", "sub\\file.png", "a.jpg")) {
+      assertFailsWith<IllegalArgumentException> {
+        StandardPreviewSpec("id", "c_text", "Title", badFileName, validMetrics)
+      }
+    }
+    assertFailsWith<IllegalArgumentException> {
+      StandardPreviewSpec(" ", "c_text", "Title", "ok.png", validMetrics)
+    }
+    assertFailsWith<IllegalArgumentException> {
+      StandardPreviewSpec("id", "", "Title", "ok.png", validMetrics)
+    }
+    assertFailsWith<IllegalArgumentException> {
+      StandardPreviewSpec("id", "c_text", "  ", "ok.png", validMetrics)
+    }
+    val dupA = StandardPreviewSpec("a", "c_text", "A", "dup.png", validMetrics)
+    val dupB = StandardPreviewSpec("b", "c_text", "B", "dup.png", validMetrics)
+    assertFailsWith<IllegalArgumentException> {
+      StandardPreviewGallery.renderAll(listOf(dupA, dupB))
+    }
+  }
+
+  private fun noOpMeasuringProfile(): TerminalProfile =
+    object : TerminalProfile {
+      private val delegate = StandardTerminalProfile()
+      override val id: String = "noop-test"
+      override val capabilities = delegate.capabilities
+
+      override fun opcodeSupport(opcode: Int): SupportLevel = delegate.opcodeSupport(opcode)
+
+      override fun createPaintContext(
+        context: RemoteContext,
+        metrics: TerminalMetrics,
+        surface: TerminalSurfaceWriter,
+      ): PaintContext = TestNoOpPaintContext(context)
+    }
+
+  private fun gridText(preview: RenderedPreview): String = buildString {
+    val grid = preview.frame.grid
+    for (row in 0 until grid.rows) {
+      for (col in 0 until grid.columns) {
+        append(grid[col, row].grapheme)
+      }
+      append('\n')
+    }
+  }
+
+  private fun distinctPixelColors(pngBytes: ByteArray): Int =
+    Image.makeFromEncoded(pngBytes).use { image ->
+      Bitmap().use { bitmap ->
+        bitmap.allocPixels(image.imageInfo)
+        assertThat(image.readPixels(bitmap, 0, 0)).isTrue()
+        sampleDistinctColorCount(bitmap)
+      }
+    }
+
+  private fun sampleDistinctColorCount(bitmap: Bitmap): Int {
+    val colors = HashSet<Int>()
+    for (y in 0 until bitmap.height step 2) {
+      for (x in 0 until bitmap.width step 2) {
+        colors.add(bitmap.getColor(x, y))
+      }
+    }
+    return colors.size
   }
 
   private fun expectedRemoteComposeVersion(): String {

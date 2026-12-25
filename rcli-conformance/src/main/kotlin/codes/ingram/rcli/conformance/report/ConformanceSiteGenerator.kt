@@ -1,8 +1,10 @@
 package codes.ingram.rcli.conformance.report
 
+import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.core.profile.SupportLevel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Locale
 
 /**
  * Generates a static HTML GitHub Pages conformance dashboard (`index.html`,
@@ -53,41 +55,77 @@ object ConformanceSiteGenerator {
     .SUPPORTED { background: #1b4721; color: #56d364; }
     .APPROXIMATED { background: #4d3800; color: #e3b341; }
     .UNSUPPORTED { background: #30363d; color: #8b949e; }
-    .preview img { max-width: 100%; border: 1px solid #30363d; border-radius: 8px; }
+    .FAIL { background: #490202; color: #f85149; }
+    .previews {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-bottom: 2rem;
+    }
+    .preview-card {
+      margin: 0;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 0.75rem;
+    }
+    .preview-card img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+    }
+    .preview-card figcaption {
+      margin-top: 0.6rem;
+      color: #8b949e;
+      font-size: 0.9rem;
+    }
     code { font-family: ui-monospace, SFMono-Regular, monospace; }
   """
 
   /** Writes the complete static conformance site into [outputDir]. */
-  fun generateSite(report: ConformanceReport, outputDir: Path) {
-    ConformanceReportGenerator.writeReportBundle(report, outputDir)
-    Files.writeString(outputDir.resolve("index.html"), renderHtml(report))
+  fun generateSite(
+    report: ConformanceReport,
+    outputDir: Path,
+    previews: List<StandardPreviewSpec> = StandardPreviewGallery.DEFAULT_PREVIEWS,
+    profile: StandardTerminalProfile = StandardTerminalProfile(),
+  ) {
+    ConformanceReportGenerator.writeReportBundle(
+      report = report,
+      outputDir = outputDir,
+      previews = previews,
+      profile = profile,
+    )
+    Files.writeString(outputDir.resolve("index.html"), renderHtml(report, previews))
   }
 
   /** Renders a self-contained HTML dashboard with strict HTML escaping on all dynamic fields. */
-  fun renderHtml(report: ConformanceReport): String = buildString {
-    appendLine("<!DOCTYPE html>")
-    appendLine("<html lang=\"en\">")
-    appendLine("<head>")
-    appendLine("  <meta charset=\"utf-8\">")
-    appendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
-    appendLine("  <title>rcli — RemoteCompose Conformance Dashboard</title>")
-    appendLine("  <style>${DASHBOARD_CSS.trimIndent()}</style>")
-    appendLine("</head>")
-    appendLine("<body>")
-    appendLine("  <h1>rcli — RemoteCompose Conformance Dashboard</h1>")
-    appendHeaderMeta(report)
-    appendProfileCards(report)
-    appendTierTable(report)
-    appendLine("  <h2>Visual Preview</h2>")
-    appendLine("  <div class=\"preview\">")
-    appendLine(
-      "    <img src=\"screenshots/wave0-terminal-preview.png\" alt=\"Rendered terminal preview\">",
-    )
-    appendLine("  </div>")
-    appendLine("  <h2>Upstream Opcode Matrix (${report.totalSchemaOpcodes} opcodes)</h2>")
-    appendOpcodeTable(report)
-    appendLine("</body>")
-    appendLine("</html>")
+  fun renderHtml(
+    report: ConformanceReport,
+    previews: List<StandardPreviewSpec> = StandardPreviewGallery.DEFAULT_PREVIEWS,
+  ): String {
+    StandardPreviewGallery.requireUniqueFileNames(previews)
+    return buildString {
+      appendLine("<!DOCTYPE html>")
+      appendLine("<html lang=\"en\">")
+      appendLine("<head>")
+      appendLine("  <meta charset=\"utf-8\">")
+      appendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+      appendLine("  <title>rcli — RemoteCompose Conformance Dashboard</title>")
+      appendLine("  <style>${DASHBOARD_CSS.trimIndent()}</style>")
+      appendLine("</head>")
+      appendLine("<body>")
+      appendLine("  <h1>rcli — RemoteCompose Conformance Dashboard</h1>")
+      appendHeaderMeta(report)
+      appendProfileCards(report)
+      appendTierTable(report)
+      appendPreviewGallery(previews)
+      appendLine("  <h2>Upstream Opcode Matrix (${report.totalSchemaOpcodes} opcodes)</h2>")
+      appendOpcodeTable(report)
+      appendLine("</body>")
+      appendLine("</html>")
+    }
   }
 
   private fun StringBuilder.appendHeaderMeta(report: ConformanceReport) {
@@ -131,12 +169,29 @@ object ConformanceSiteGenerator {
         "<th>Passed / Total</th><th>Status</th></tr></thead><tbody>",
     )
     for (tier in report.tiers) {
+      val badgeClass = tierStatusBadgeClass(tier.status)
       appendLine(
         "    <tr><td>${escapeHtml(tier.tierId)}</td><td>${escapeHtml(tier.name)}</td>" +
-          "<td>${tier.passed} / ${tier.total}</td><td>${escapeHtml(tier.status)}</td></tr>",
+          "<td>${tier.passed} / ${tier.total}</td>" +
+          "<td><span class=\"badge $badgeClass\">${escapeHtml(tier.status)}</span></td></tr>",
       )
     }
     appendLine("  </tbody></table>")
+  }
+
+  private fun StringBuilder.appendPreviewGallery(previews: List<StandardPreviewSpec>) {
+    if (previews.isEmpty()) return
+    appendLine("  <h2>Visual Previews (Standard Profile)</h2>")
+    appendLine("  <div class=\"previews\">")
+    for (preview in previews) {
+      val fileName = escapeHtml(preview.fileName)
+      val title = escapeHtml(preview.title)
+      appendLine("    <figure class=\"preview-card\">")
+      appendLine("      <img src=\"screenshots/$fileName\" alt=\"$title\">")
+      appendLine("      <figcaption>$title</figcaption>")
+      appendLine("    </figure>")
+    }
+    appendLine("  </div>")
   }
 
   private fun StringBuilder.appendOpcodeTable(report: ConformanceReport) {
@@ -161,6 +216,15 @@ object ConformanceSiteGenerator {
       appendLine("</tr>")
     }
     appendLine("  </tbody></table>")
+  }
+
+  internal fun tierStatusBadgeClass(status: String): String {
+    val normalized = status.trim().uppercase(Locale.ROOT)
+    return when {
+      normalized.startsWith("PASS") || normalized.startsWith("ACTIVE") -> "SUPPORTED"
+      normalized.startsWith("FAIL") -> "FAIL"
+      else -> "UNSUPPORTED"
+    }
   }
 
   internal fun escapeHtml(input: String): String =

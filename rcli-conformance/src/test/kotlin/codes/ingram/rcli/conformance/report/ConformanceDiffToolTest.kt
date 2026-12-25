@@ -318,10 +318,11 @@ class ConformanceDiffToolTest {
     val report =
       ConformanceReportGenerator.buildReport(
         schema = miniSchema,
+        tiers = listOf(TierSummary("Tier 0", "Audit", passed = 3, total = 3, status = "PASS")),
         gitSha = "rt123",
         generatedAtIso = "2026-12-22T00:00:00Z",
       )
-    ConformanceReportGenerator.writeReportBundle(report, tempDir)
+    ConformanceReportGenerator.writeReportBundle(report, tempDir, previews = emptyList())
     val jsonPath = tempDir.resolve("conformance-report.json")
     assertThat(ConformanceDiffTool.readReportOrNull(jsonPath)).isEqualTo(report)
 
@@ -330,5 +331,83 @@ class ConformanceDiffToolTest {
     val forwardCompatPath = tempDir.resolve("forward-compat.json")
     Files.writeString(forwardCompatPath, withExtraKey)
     assertThat(ConformanceDiffTool.readReportOrNull(forwardCompatPath)).isEqualTo(report)
+  }
+
+  @Test
+  fun diff_waveZeroBaselineJsonToLiveWaveOneReport_deserializesCleanlyWithZeroRegressions(
+    @TempDir tempDir: Path,
+  ) {
+    val wave0Baseline =
+      ConformanceReportGenerator.buildReport(
+        profileClassifiers =
+          linkedMapOf(
+            "standard" to { SupportLevel.UNSUPPORTED },
+            "kitty" to { SupportLevel.UNSUPPORTED },
+          ),
+        tiers =
+          listOf(
+            TierSummary("Tier 0", "Schema & Opcode Audit", 174, 174, "ACTIVE"),
+            TierSummary("Tier 1", "State-Trace Differential", 0, 0, "PENDING (Wave 1)"),
+            TierSummary("Tier 2", "Layout-Tree Bounds", 0, 0, "PENDING (Wave 1)"),
+            TierSummary("Tier 3", "Visual & VT100 Parity", 0, 0, "PENDING (Wave 3)"),
+            TierSummary("Tier 4", "Interactive Input & Focus", 0, 0, "PENDING (Wave 3)"),
+          ),
+        gitSha = "wave0base",
+        generatedAtIso = "2026-12-22T00:00:00Z",
+      )
+    ConformanceReportGenerator.writeReportBundle(wave0Baseline, tempDir, previews = emptyList())
+    val loadedBaseline =
+      checkNotNull(
+        ConformanceDiffTool.readReportOrNull(tempDir.resolve("conformance-report.json")),
+      )
+
+    val liveReport =
+      ConformanceReportGenerator.buildReport(
+        gitSha = "wave1head",
+        generatedAtIso = "2026-12-24T00:00:00Z",
+      )
+    val delta = ConformanceDiffTool.diff(loadedBaseline, liveReport)
+    assertThat(delta.hasBaseline).isTrue()
+    assertThat(delta.hasRegressions).isFalse()
+
+    val standardDelta = delta.profileDeltas.first { it.profileId == "standard" }
+    assertThat(standardDelta.supportedDelta).isEqualTo(113)
+    assertThat(standardDelta.approximatedDelta).isEqualTo(45)
+    assertThat(standardDelta.unsupportedDelta).isEqualTo(-158)
+    assertThat(standardDelta.newlySupported).hasSize(158)
+    assertThat(standardDelta.newlyRegressed).isEmpty()
+
+    val kittyDelta = delta.profileDeltas.first { it.profileId == "kitty" }
+    assertThat(kittyDelta.supportedDelta).isEqualTo(0)
+    assertThat(kittyDelta.approximatedDelta).isEqualTo(0)
+    assertThat(kittyDelta.unsupportedDelta).isEqualTo(0)
+
+    val tiersById = delta.tierDeltas.associateBy { it.tierId }
+    assertThat(tiersById.getValue("Tier 0").passedDelta).isEqualTo(10)
+    assertThat(tiersById.getValue("Tier 0").failedDelta).isEqualTo(0)
+    assertThat(tiersById.getValue("Tier 1").passedDelta).isEqualTo(81)
+    assertThat(tiersById.getValue("Tier 1").failedDelta).isEqualTo(0)
+    assertThat(tiersById.getValue("Tier 2").passedDelta).isEqualTo(81)
+    assertThat(tiersById.getValue("Tier 2").failedDelta).isEqualTo(0)
+
+    val markdown = ConformanceDiffTool.renderMarkdown(delta, liveReport)
+    assertThat(markdown).contains("| Tier 0 | Schema & Opcode Audit | 184 / 184 | +10 | 0 |")
+    assertThat(markdown).contains("| Tier 1 | State-Trace Differential | 81 / 81 | +81 | 0 |")
+    assertThat(markdown).contains("| Tier 2 | Layout-Tree Bounds | 81 / 81 | +81 | 0 |")
+    assertThat(markdown).doesNotContain("Conformance regressions detected")
+
+    // Negative control: a single failing Tier 1 fixture flags a regression against Wave 0 baseline.
+    val failingTier1Report =
+      liveReport.copy(
+        tiers =
+          liveReport.tiers.map { tier ->
+            if (tier.tierId == "Tier 1") tier.copy(passed = 80, status = "FAIL") else tier
+          },
+      )
+    val regressedDelta = ConformanceDiffTool.diff(loadedBaseline, failingTier1Report)
+    assertThat(regressedDelta.hasRegressions).isTrue()
+    assertThat(regressedDelta.tierDeltas.first { it.tierId == "Tier 1" }.failedDelta).isEqualTo(1)
+    assertThat(ConformanceDiffTool.renderMarkdown(regressedDelta, failingTier1Report))
+      .contains("Conformance regressions detected")
   }
 }
