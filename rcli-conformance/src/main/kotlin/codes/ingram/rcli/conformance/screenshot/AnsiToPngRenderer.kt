@@ -206,25 +206,26 @@ object AnsiToPngRenderer {
     cellBox: Rect,
     scale: Float,
   ) {
+    val safeGrapheme = sanitizeUtf16(cell.grapheme)
     ctx.paint.color = fg
     ctx.paint.mode = PaintMode.FILL
     ctx.paint.isAntiAlias = true
     val activeTypeface = if (cell.attrs.bold) boldTypeface else regularTypeface
     val drawWithFont: (Font) -> Unit = { font ->
       val metrics = font.metrics
-      val glyphWidth = font.measureTextWidth(cell.grapheme, ctx.paint)
+      val glyphWidth = font.measureTextWidth(safeGrapheme, ctx.paint)
       val drawX = cellBox.left + ((cellBox.width - glyphWidth) / 2f).coerceAtLeast(0f)
       val baseline = cellBox.top + (cellBox.height - (metrics.descent + metrics.ascent)) / 2f
       if (cell.attrs.italic) {
         ctx.canvas.save()
         try {
           ctx.canvas.skew(-0.2f, 0f)
-          ctx.canvas.drawString(cell.grapheme, drawX + baseline * 0.2f, baseline, font, ctx.paint)
+          ctx.canvas.drawString(safeGrapheme, drawX + baseline * 0.2f, baseline, font, ctx.paint)
         } finally {
           ctx.canvas.restore()
         }
       } else {
-        ctx.canvas.drawString(cell.grapheme, drawX, baseline, font, ctx.paint)
+        ctx.canvas.drawString(safeGrapheme, drawX, baseline, font, ctx.paint)
       }
     }
     if (cell.textScale.isNormal) {
@@ -402,4 +403,50 @@ private fun resolveColor(color: TerminalColor, fallback: Int): Int =
 private fun applyAlphaScale(argb: Int, factor: Float): Int {
   val alpha = (((argb ushr 24) and 0xFF) * factor).toInt().coerceIn(0, 255)
   return (alpha shl 24) or (argb and 0x00FFFFFF)
+}
+
+/**
+ * Replaces unpaired UTF-16 surrogate code units with U+FFFD while preserving valid surrogate pairs
+ * intact, avoiding native Skiko FreeType crashes (`SkTypeface_FreeType::onCharsToGlyphs`). Returns
+ * [text] directly without allocation on the common well-formed fast path.
+ */
+internal fun sanitizeUtf16(text: String): String {
+  val firstInvalid = findFirstUnpairedSurrogate(text)
+  if (firstInvalid < 0) return text
+  val sb = StringBuilder(text.length)
+  sb.append(text, 0, firstInvalid)
+  var i = firstInvalid
+  while (i < text.length) {
+    val ch = text[i]
+    if (
+      Character.isHighSurrogate(ch) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1])
+    ) {
+      sb.append(ch).append(text[i + 1])
+      i += 2
+    } else if (Character.isSurrogate(ch)) {
+      sb.append('\uFFFD')
+      i++
+    } else {
+      sb.append(ch)
+      i++
+    }
+  }
+  return sb.toString()
+}
+
+private fun findFirstUnpairedSurrogate(text: String): Int {
+  var i = 0
+  while (i < text.length) {
+    val ch = text[i]
+    if (Character.isHighSurrogate(ch)) {
+      if (i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+        i += 2
+        continue
+      }
+      return i
+    }
+    if (Character.isLowSurrogate(ch)) return i
+    i++
+  }
+  return -1
 }
