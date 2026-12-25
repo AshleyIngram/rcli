@@ -737,6 +737,38 @@ class ReferenceHeadlessRemoteContextTest {
     // Negative control: absent ID returns 0L.
     assertThat(context.getLong(302)).isEqualTo(0L)
   }
+
+  @Test
+  fun namedOverrides_sameNameMultiTypeAndMismatchedTypes_routesOnlyMatchingEntries() {
+    val context = ReferenceHeadlessRemoteContext()
+    context.loadFloat(42, 12.0f)
+    context.loadVariableName("shared", 42, NamedVariable.FLOAT_TYPE)
+    context.loadText(43, "base_shared")
+    context.loadVariableName("shared", 43, NamedVariable.STRING_TYPE)
+
+    // Matching overrides route to their respective typed IDs without cross-polluting.
+    context.setNamedFloatOverride("shared", 10.0f)
+    context.setNamedStringOverride("shared", "hello")
+    assertThat(context.getFloat(42)).isEqualTo(10.0f)
+    assertThat(context.getText(43)).isEqualTo("hello")
+    assertThat(context.formatStateTrace(0)).isEqualTo("frame 0 var:42=10.0 text:43=\"hello\"")
+
+    // Negative control: mismatched-type override on float-only variable leaves state untouched.
+    context.loadFloat(44, 5.0f)
+    context.loadVariableName("onlyFloat", 44, NamedVariable.FLOAT_TYPE)
+    context.setNamedStringOverride("onlyFloat", "wrong")
+    context.setNamedIntegerOverride("onlyFloat", 99)
+    assertThat(context.getFloat(44)).isEqualTo(5.0f)
+    assertThat(context.getText(44)).isNull()
+    assertThat(context.formatStateTrace(0))
+      .isEqualTo("frame 0 var:42=10.0 var:44=5.0 text:43=\"hello\"")
+
+    // Clearing each channel restores only its matching typed ID.
+    context.clearNamedFloatOverride("shared")
+    context.clearNamedStringOverride("shared")
+    assertThat(context.getFloat(42)).isEqualTo(12.0f)
+    assertThat(context.getText(43)).isEqualTo("base_shared")
+  }
 }
 
 private fun registerBaseNamedVariables(context: ReferenceHeadlessRemoteContext) {

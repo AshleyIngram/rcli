@@ -9,6 +9,7 @@ import androidx.compose.remote.core.RemoteComposeState
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.VariableSupport
 import androidx.compose.remote.core.operations.FloatExpression
+import androidx.compose.remote.core.operations.NamedVariable
 import androidx.compose.remote.core.operations.ShaderData
 import androidx.compose.remote.core.operations.utilities.ArrayAccess
 import androidx.compose.remote.core.operations.utilities.DataMap
@@ -23,8 +24,13 @@ import java.util.TreeMap
  * [clearVariables] directly to [mRemoteComposeState], fixing all four known upstream
  * `MockRemoteContext` bugs (`overrideFloat`, `putObject`, `listensTo`, and `addCollection`).
  */
-class ReferenceHeadlessRemoteContext(
+class ReferenceHeadlessRemoteContext
+@JvmOverloads
+constructor(
   clock: RemoteClock = FakeRemoteClock(),
+  private val onHostAction: (RecordedHostAction) -> Unit = {},
+  private val onNamedAction: (RecordedNamedAction) -> Unit = {},
+  private val onHaptic: (Int) -> Unit = {},
 ) : RemoteContext(clock) {
   private enum class NumericKind {
     FLOAT,
@@ -46,9 +52,28 @@ class ReferenceHeadlessRemoteContext(
     data class DataValue(val value: Any) : PendingOverride
   }
 
+  private enum class OverrideSlot {
+    STRING,
+    FLOAT,
+    INT_OR_BOOL,
+    COLOR,
+    LONG,
+    DATA,
+  }
+
+  private enum class ClearKind {
+    STRING,
+    FLOAT,
+    INTEGER,
+    DATA,
+  }
+
   private val namedVariablesByName = LinkedHashMap<String, NamedVariableEntry>()
+  private val namedVariableEntriesByName = LinkedHashMap<String, MutableList<NamedVariableEntry>>()
+  private val entryOwnerById = LinkedHashMap<Int, String>()
   private val variableNamesById = LinkedHashMap<Int, String>()
-  private val pendingOverrides = LinkedHashMap<String, PendingOverride>()
+  private val pendingOverrides =
+    LinkedHashMap<String, LinkedHashMap<OverrideSlot, PendingOverride>>()
   private val numericVarKinds = LinkedHashMap<Int, NumericKind>()
   private val textIds = LinkedHashSet<Int>()
   private val colorIds = LinkedHashSet<Int>()
@@ -138,12 +163,19 @@ class ReferenceHeadlessRemoteContext(
     namedVariablesByName[varName]?.let { previous ->
       if (variableNamesById[previous.id] == varName) variableNamesById.remove(previous.id)
     }
-    variableNamesById[varId]?.let { previousName ->
-      if (previousName != varName) namedVariablesByName.remove(previousName)
+    entryOwnerById[varId]?.let { previousOwner ->
+      if (previousOwner != varName) evictIdFromOwner(previousOwner, varId)
     }
-    namedVariablesByName[varName] = NamedVariableEntry(varName, varId, varType)
+    val entry = NamedVariableEntry(varName, varId, varType)
+    namedVariablesByName[varName] = entry
     variableNamesById[varId] = varName
-    pendingOverrides.remove(varName)?.let { applyOverride(varId, it) }
+    entryOwnerById[varId] = varName
+    val entries = namedVariableEntriesByName.getOrPut(varName) { ArrayList() }
+    val existingIndex = entries.indexOfFirst { it.id == varId }
+    if (existingIndex >= 0) entries[existingIndex] = entry else entries.add(entry)
+    val matchingPending =
+      pendingOverrides[varName]?.values?.lastOrNull { matchesType(varType, it) } ?: return
+    applyOverride(varId, matchingPending)
   }
 
   override fun loadColor(id: Int, color: Int) {
@@ -159,7 +191,7 @@ class ReferenceHeadlessRemoteContext(
     applyOrQueue(stringName, PendingOverride.StringValue(value))
 
   override fun clearNamedStringOverride(stringName: String) =
-    clearNamedOverride(stringName) { id ->
+    clearNamedOverride(stringName, ClearKind.STRING) { id ->
       activeDataOverrides.remove(id)
       mRemoteComposeState.clearDataOverride(id)
       lastLoadedTexts[id]?.let { mRemoteComposeState.updateData(id, it) }
@@ -175,7 +207,7 @@ class ReferenceHeadlessRemoteContext(
     applyOrQueue(integerName, PendingOverride.IntValue(value))
 
   override fun clearNamedIntegerOverride(integerName: String) =
-    clearNamedOverride(integerName) { id ->
+    clearNamedOverride(integerName, ClearKind.INTEGER) { id ->
       activeIntOverrides.remove(id)
       mRemoteComposeState.clearIntegerOverride(id)
       lastLoadedInts[id]?.let { mRemoteComposeState.updateInteger(id, it) }
@@ -185,7 +217,7 @@ class ReferenceHeadlessRemoteContext(
     applyOrQueue(floatName, PendingOverride.FloatValue(value))
 
   override fun clearNamedFloatOverride(floatName: String) =
-    clearNamedOverride(floatName) { id ->
+    clearNamedOverride(floatName, ClearKind.FLOAT) { id ->
       activeFloatOverrides.remove(id)
       mRemoteComposeState.clearFloatOverride(id)
       lastLoadedFloats[id]?.let { mRemoteComposeState.updateFloat(id, it) }
@@ -198,7 +230,7 @@ class ReferenceHeadlessRemoteContext(
     applyOrQueue(dataName, PendingOverride.DataValue(value))
 
   override fun clearNamedDataOverride(dataName: String) =
-    clearNamedOverride(dataName) { id ->
+    clearNamedOverride(dataName, ClearKind.DATA) { id ->
       activeDataOverrides.remove(id)
       mRemoteComposeState.clearDataOverride(id)
       (lastLoadedData[id] ?: lastLoadedTexts[id])?.let { mRemoteComposeState.updateData(id, it) }
@@ -217,12 +249,16 @@ class ReferenceHeadlessRemoteContext(
   override fun getDataMap(id: Int): DataMap? = mRemoteComposeState.getDataMap(id)
 
   override fun runAction(id: Int, metadata: String) {
-    hostActionsLog.add(RecordedHostAction(id, metadata))
+    val action = RecordedHostAction(id, metadata)
+    hostActionsLog.add(action)
+    onHostAction(action)
   }
 
   override fun runNamedAction(id: Int, value: Any?) {
     val name = getText(id)
-    namedActionsLog.add(RecordedNamedAction(id, name, value))
+    val action = RecordedNamedAction(id, name, value)
+    namedActionsLog.add(action)
+    onNamedAction(action)
     val doc = currentDocumentOrNull()
     if (doc != null && name != null) doc.runNamedAction(name, value)
   }
@@ -242,6 +278,7 @@ class ReferenceHeadlessRemoteContext(
 
   override fun hapticEffect(type: Int) {
     hapticEffectsLog.add(type)
+    onHaptic(type)
   }
 
   override fun loadBitmap(
@@ -371,6 +408,8 @@ class ReferenceHeadlessRemoteContext(
 
   override fun clearVariables() {
     namedVariablesByName.clear()
+    namedVariableEntriesByName.clear()
+    entryOwnerById.clear()
     variableNamesById.clear()
     numericVarKinds.clear()
     textIds.clear()
@@ -431,15 +470,90 @@ class ReferenceHeadlessRemoteContext(
     mRemoteComposeState.cacheData(id, value)
   }
 
-  private fun applyOrQueue(name: String, override: PendingOverride) {
-    val entry = namedVariablesByName[name]
-    if (entry != null) applyOverride(entry.id, override) else pendingOverrides[name] = override
+  private fun evictIdFromOwner(ownerName: String, varId: Int) {
+    val ownerEntries = namedVariableEntriesByName[ownerName]
+    if (ownerEntries != null) {
+      ownerEntries.removeAll { it.id == varId }
+      if (ownerEntries.isEmpty()) namedVariableEntriesByName.remove(ownerName)
+    }
+    if (namedVariablesByName[ownerName]?.id == varId) {
+      val remaining = namedVariableEntriesByName[ownerName]?.lastOrNull()
+      if (remaining != null) {
+        namedVariablesByName[ownerName] = remaining
+        variableNamesById[remaining.id] = ownerName
+      } else {
+        namedVariablesByName.remove(ownerName)
+      }
+    }
   }
 
-  private fun clearNamedOverride(name: String, clearState: (Int) -> Unit) {
-    pendingOverrides.remove(name)
-    namedVariablesByName[name]?.let { clearState(it.id) }
+  private fun applyOrQueue(name: String, override: PendingOverride) {
+    val slots = pendingOverrides.getOrPut(name) { LinkedHashMap() }
+    val slot = slotFor(override)
+    slots.remove(slot)
+    slots[slot] = override
+    val entries = namedVariableEntriesByName[name] ?: return
+    for (entry in entries) {
+      if (matchesType(entry.type, override)) applyOverride(entry.id, override)
+    }
   }
+
+  private fun clearNamedOverride(name: String, kind: ClearKind, clearState: (Int) -> Unit) {
+    val slots = pendingOverrides[name]
+    if (slots != null) {
+      slots.entries.removeAll { matchesClearKind(it.value, kind) }
+      if (slots.isEmpty()) pendingOverrides.remove(name)
+    }
+    val entries = namedVariableEntriesByName[name] ?: return
+    for (entry in entries) {
+      if (!matchesClearVarType(entry.type, kind)) continue
+      val surviving = pendingOverrides[name]?.values?.lastOrNull { matchesType(entry.type, it) }
+      if (surviving != null) applyOverride(entry.id, surviving) else clearState(entry.id)
+    }
+  }
+
+  private fun slotFor(override: PendingOverride): OverrideSlot =
+    when (override) {
+      is PendingOverride.StringValue -> OverrideSlot.STRING
+      is PendingOverride.FloatValue -> OverrideSlot.FLOAT
+      is PendingOverride.IntValue -> OverrideSlot.INT_OR_BOOL
+      is PendingOverride.ColorValue -> OverrideSlot.COLOR
+      is PendingOverride.LongValue -> OverrideSlot.LONG
+      is PendingOverride.DataValue -> OverrideSlot.DATA
+    }
+
+  private fun matchesType(varType: Int, override: PendingOverride): Boolean =
+    when (override) {
+      is PendingOverride.StringValue -> varType == NamedVariable.STRING_TYPE
+      is PendingOverride.FloatValue -> varType == NamedVariable.FLOAT_TYPE
+      is PendingOverride.IntValue -> varType == NamedVariable.INT_TYPE
+      is PendingOverride.ColorValue -> varType == NamedVariable.COLOR_TYPE
+      is PendingOverride.LongValue -> varType == NamedVariable.LONG_TYPE
+      is PendingOverride.DataValue -> !isPrimitiveVarType(varType)
+    }
+
+  private fun matchesClearKind(override: PendingOverride, kind: ClearKind): Boolean =
+    when (kind) {
+      ClearKind.STRING -> override is PendingOverride.StringValue
+      ClearKind.FLOAT -> override is PendingOverride.FloatValue
+      ClearKind.INTEGER -> override is PendingOverride.IntValue
+      ClearKind.DATA ->
+        override is PendingOverride.DataValue || override is PendingOverride.StringValue
+    }
+
+  private fun matchesClearVarType(varType: Int, kind: ClearKind): Boolean =
+    when (kind) {
+      ClearKind.STRING -> varType == NamedVariable.STRING_TYPE
+      ClearKind.FLOAT -> varType == NamedVariable.FLOAT_TYPE
+      ClearKind.INTEGER -> varType == NamedVariable.INT_TYPE
+      ClearKind.DATA -> !isPrimitiveVarType(varType)
+    }
+
+  private fun isPrimitiveVarType(varType: Int): Boolean =
+    varType == NamedVariable.FLOAT_TYPE ||
+      varType == NamedVariable.INT_TYPE ||
+      varType == NamedVariable.COLOR_TYPE ||
+      varType == NamedVariable.LONG_TYPE
 
   private fun applyOverride(id: Int, override: PendingOverride) {
     if (id < 0) return
