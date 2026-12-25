@@ -290,6 +290,105 @@ class LayoutTreeDumperTest {
     assertThat(grandchildDiffs.single().path).isEqualTo("/0/1")
     assertThat(grandchildDiffs.single().kind).isEqualTo(LayoutDiffKind.BOUNDS_EXCEEDED_TOLERANCE)
   }
+
+  @Test
+  fun parse_canonicalDumpAndRoundTrip_reconstructsExactTreeWithNegativeIdsAndNonFiniteBounds() {
+    assertThat(LayoutTreeDumper.parse("")).isNull()
+
+    val canonicalDump =
+      "LAYOUT id=-2 type=RootLayoutComponent x=-0.0 y=0.0 w=200.0 h=100.0 vis=VISIBLE\n" +
+        "  LAYOUT id=-3 type=RowLayout x=10.5 y=20.0 w=180.0 h=60.0 vis=VISIBLE\n" +
+        "    LAYOUT id=-5 type=BoxLayout x=0.0 y=0.0 w=40.0 h=20.0 vis=INVISIBLE\n" +
+        "    LAYOUT id=${Int.MIN_VALUE} type=CoreText " +
+        "x=NaN y=Infinity w=-Infinity h=16.0 vis=GONE\n" +
+        "  LAYOUT id=42 type=BoxLayout x=0.0 y=80.0 w=200.0 h=20.0 vis=VISIBLE"
+    val parsed = checkNotNull(LayoutTreeDumper.parse(canonicalDump))
+
+    assertThat(parsed.id).isEqualTo(-2)
+    assertThat(parsed.depth).isEqualTo(0)
+    assertThat(java.lang.Float.floatToRawIntBits(parsed.x)).isEqualTo(0)
+    assertThat(parsed.children).hasSize(2)
+    val row = parsed.children[0]
+    assertThat(row.id).isEqualTo(-3)
+    assertThat(row.depth).isEqualTo(1)
+    assertThat(row.children).hasSize(2)
+    assertThat(row.children[0].visibility).isEqualTo(LayoutVisibility.INVISIBLE)
+    val nonFiniteChild = row.children[1]
+    assertThat(nonFiniteChild.id).isEqualTo(Int.MIN_VALUE)
+    assertThat(nonFiniteChild.depth).isEqualTo(2)
+    assertThat(nonFiniteChild.x).isNaN()
+    assertThat(nonFiniteChild.y).isPositiveInfinity()
+    assertThat(nonFiniteChild.width).isNegativeInfinity()
+    assertThat(nonFiniteChild.visibility).isEqualTo(LayoutVisibility.GONE)
+    assertThat(parsed.children[1].id).isEqualTo(42)
+
+    assertThat(LayoutTreeDumper.format(parsed)).isEqualTo(canonicalDump.replace("x=-0.0", "x=0.0"))
+    @Suppress("UNCHECKED_CAST")
+    assertFailsWith<UnsupportedOperationException> {
+      (parsed.children as MutableList<LayoutNode>).add(leafNode(99, 0f, 0f, 1f, 1f))
+    }
+
+    val finiteOriginal =
+      LayoutNode(
+        id = -2,
+        type = "RootLayoutComponent",
+        depth = 0,
+        x = 0f,
+        y = 0f,
+        width = 200f,
+        height = 100f,
+        visibility = LayoutVisibility.VISIBLE,
+        children =
+          listOf(
+            leafNode(id = -3, x = 10.5f, y = 20f, w = 40f, h = 20f)
+              .copy(depth = 1, visibility = LayoutVisibility.INVISIBLE),
+          ),
+      )
+    val finiteParsed = LayoutTreeDumper.parse(LayoutTreeDumper.format(finiteOriginal))
+    assertThat(LayoutTreeDumper.diff(finiteOriginal, finiteParsed, tolerancePx = 0f)).isEmpty()
+
+    for (fixtureId in listOf("modifier_width_then_padding", "modifier_visibility_gone")) {
+      val doc = renderWithSkiko(LayoutSyntheticFixtures.byId(fixtureId))
+      val dump = LayoutTreeDumper.dump(doc)
+      val roundTripped = checkNotNull(LayoutTreeDumper.parse(dump))
+      assertThat(LayoutTreeDumper.format(roundTripped)).isEqualTo(dump)
+      assertThat(LayoutTreeDumper.diff(LayoutTreeDumper.extract(doc), roundTripped, 0.05f))
+        .isEmpty()
+    }
+  }
+
+  @Test
+  fun parse_malformedSyntaxOrInvalidIndentation_throwsIllegalArgument() {
+    val validRoot = "LAYOUT id=1 type=RootLayoutComponent x=0.0 y=0.0 w=100.0 h=100.0 vis=VISIBLE"
+    val validChild = "  LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=50.0 h=50.0 vis=VISIBLE"
+    val malformedDumps =
+      listOf(
+        "   ",
+        "$validRoot\r\n$validChild",
+        "$validRoot\n",
+        "  $validRoot",
+        "$validRoot\n LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=10.0 h=10.0 vis=VISIBLE",
+        "$validRoot\n$validChild\n" +
+          "   LAYOUT id=3 type=BoxLayout x=0.0 y=0.0 w=5.0 h=5.0 vis=VISIBLE",
+        "$validRoot\n\tLAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=10.0 h=10.0 vis=VISIBLE",
+        "$validRoot\n    LAYOUT id=2 type=BoxLayout x=0.0 y=0.0 w=10.0 h=10.0 vis=VISIBLE",
+        "$validRoot\n$validRoot",
+        "LAYOUT id=999999999999 type=BoxLayout x=0.0 y=0.0 w=10.0 h=10.0 vis=VISIBLE",
+        "LAYOUT id=-999999999999 type=BoxLayout x=0.0 y=0.0 w=10.0 h=10.0 vis=VISIBLE",
+        "LAYOUT id=1 type=BoxLayout x=0.0 y=0.0 w=10.0 h=10.0 vis=HIDDEN",
+        "LAYOUT id=1 type=BoxLayout x=10.0f y=0.0 w=10.0 h=10.0 vis=VISIBLE",
+        "LAYOUT id=1 type=BoxLayout x=0.0 y=10.0d w=10.0 h=10.0 vis=VISIBLE",
+        "LAYOUT id=1 type=BoxLayout x=0.0 y=0.0 w=0x1p0 h=10.0 vis=VISIBLE",
+        "LAYOUT id=1 type=BoxLayout x=1e999 y=0.0 w=10.0 h=10.0 vis=VISIBLE",
+        "$validRoot ",
+        "LAYOUT id=1 type=BoxLayout x=0.0 y=0.0 w=10.0 vis=VISIBLE",
+      )
+    for (badDump in malformedDumps) {
+      assertFailsWith<IllegalArgumentException>("Expected parse failure for: '$badDump'") {
+        LayoutTreeDumper.parse(badDump)
+      }
+    }
+  }
 }
 
 private fun leafNode(id: Int, x: Float, y: Float, w: Float, h: Float): LayoutNode =
