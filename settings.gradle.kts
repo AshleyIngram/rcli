@@ -23,5 +23,6 @@ include(
   ":rcli-tty",
   ":rcli-lib",
   ":rcli-app",
+  ":rcli-demos",
   ":rcli-conformance",
 )
