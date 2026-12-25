@@ -323,9 +323,8 @@ class LayoutTreeDumperTest {
     assertThat(parsed.children[1].id).isEqualTo(42)
 
     assertThat(LayoutTreeDumper.format(parsed)).isEqualTo(canonicalDump.replace("x=-0.0", "x=0.0"))
-    @Suppress("UNCHECKED_CAST")
     assertFailsWith<UnsupportedOperationException> {
-      (parsed.children as MutableList<LayoutNode>).add(leafNode(99, 0f, 0f, 1f, 1f))
+      (parsed.children as MutableList<*>).clear()
     }
 
     val finiteOriginal =

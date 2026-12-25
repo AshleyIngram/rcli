@@ -6,6 +6,8 @@ import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.operations.NamedVariable
 import androidx.compose.remote.core.operations.Utils
 import androidx.compose.remote.core.operations.layout.Component
+import androidx.compose.remote.core.operations.layout.managers.ColumnLayout
+import androidx.compose.remote.core.operations.layout.managers.CoreText
 import androidx.compose.remote.core.operations.layout.managers.RowLayout
 import androidx.compose.remote.creation.modifiers.RecordingModifier
 import codes.ingram.rcli.ansi.StandardTerminalProfile
@@ -228,29 +230,34 @@ class LayoutBoundsConformanceTest {
   @Test
   fun runCuratedFixture_profileClaimingSupportedCoreText_failsWithoutApproximationFallback() {
     val baseProfile = StandardTerminalProfile()
-    val claimingSupportedProfile =
-      object : TerminalProfile by baseProfile {
-        override val id: String = "claiming-supported-text"
+    val textFixture = CuratedCorpusLoader.loadById("c_text")
+    for (coreTextSupport in listOf(SupportLevel.SUPPORTED, SupportLevel.UNSUPPORTED)) {
+      val splitProfile =
+        object : TerminalProfile by baseProfile {
+          override val id: String = "core-text-$coreTextSupport-layout-approx"
 
-        override fun opcodeSupport(opcode: Int): SupportLevel =
-          when (opcode) {
-            Operations.CORE_TEXT,
-            Operations.LAYOUT_TEXT -> SupportLevel.SUPPORTED
-            else -> baseProfile.opcodeSupport(opcode)
-          }
-      }
+          override fun opcodeSupport(opcode: Int): SupportLevel =
+            if (opcode == Operations.CORE_TEXT) {
+              coreTextSupport
+            } else {
+              baseProfile.opcodeSupport(opcode)
+            }
+        }
+      assertThat(splitProfile.opcodeSupport(Operations.LAYOUT_TEXT))
+        .isEqualTo(SupportLevel.APPROXIMATED)
 
-    val result =
-      LayoutBoundsRunner.runCuratedFixture(
-        fixture = CuratedCorpusLoader.loadById("c_text"),
-        profile = claimingSupportedProfile,
-        config = LayoutBoundsConfig(allowApproximatedTextMetrics = true),
-      )
+      val result =
+        LayoutBoundsRunner.runCuratedFixture(
+          fixture = textFixture,
+          profile = splitProfile,
+          config = LayoutBoundsConfig(allowApproximatedTextMetrics = true),
+        )
 
-    assertThat(result.status).isEqualTo(LayoutBoundsStatus.FAILED)
-    assertThat(result.passed).isFalse()
-    assertThat(result.skikoDiffs).isNotEmpty()
-    assertThat(result.fixedCellDiffs).isNull()
+      assertThat(result.status).isEqualTo(LayoutBoundsStatus.FAILED)
+      assertThat(result.passed).isFalse()
+      assertThat(result.skikoDiffs).isNotEmpty()
+      assertThat(result.fixedCellDiffs).isNull()
+    }
   }
 
   @Test
@@ -437,4 +444,175 @@ class LayoutBoundsConformanceTest {
       )
     }
   }
+
+  @Test
+  fun layoutBoundsConfig_mutatedCallerOverridesMap_preservesValidatedSnapshot() {
+    val bytes =
+      SyntheticFixtureSupport.buildDocument(240, 100, "immutableOverrideSnapshot") {
+        val widthNan = addFloatConstant(60f)
+        setFloatName(Utils.idFromNan(widthNan), "box_width")
+        root {
+          box(RecordingModifier().componentId(600).width(widthNan).height(40f))
+        }
+      }
+    val metrics = StateTraceRunner.metricsForViewport(240, 100)
+    val callerMap = LinkedHashMap<String, Any>().apply { put("box_width", 90f) }
+    val copyMap = LinkedHashMap<String, Any>().apply { put("box_width", 110f) }
+
+    val config = LayoutBoundsConfig(metrics = metrics, initialOverrides = callerMap)
+    val copiedSame = config.copy(timeOffsetMs = 0L)
+    val copiedNew = config.copy(initialOverrides = copyMap)
+
+    callerMap["box_width"] = 150f
+    callerMap["   "] = 1f
+    callerMap["bad_type"] = Any()
+    copyMap["box_width"] = 170f
+    copyMap["bad_copy"] = Any()
+
+    assertThat(config.initialOverrides).containsExactly("box_width", 90f)
+    assertThat(copiedSame.initialOverrides).containsExactly("box_width", 90f)
+    assertThat(copiedNew.initialOverrides).containsExactly("box_width", 110f)
+    assertFailsWith<UnsupportedOperationException> {
+      (config.initialOverrides as MutableMap<*, *>).clear()
+    }
+    assertFailsWith<UnsupportedOperationException> {
+      (copiedNew.initialOverrides as MutableMap<*, *>).clear()
+    }
+    assertFailsWith<IllegalArgumentException> {
+      config.copy(initialOverrides = mapOf(" " to 1f))
+    }
+
+    val origResult = LayoutBoundsRunner.runDocument("snapshot_orig", bytes, config = config)
+    val copyResult = LayoutBoundsRunner.runDocument("snapshot_copy", bytes, config = copiedNew)
+    assertThat(origResult.status).isEqualTo(LayoutBoundsStatus.EXACT_MATCH)
+    assertThat(origResult.candidateDump).contains("w=90.0 h=40.0")
+    assertThat(copyResult.status).isEqualTo(LayoutBoundsStatus.EXACT_MATCH)
+    assertThat(copyResult.candidateDump).contains("w=110.0 h=40.0")
+
+    val negZero = LayoutBoundsConfig(tolerancePx = -0.0f)
+    val posZero = LayoutBoundsConfig(tolerancePx = 0.0f)
+    assertThat(negZero).isEqualTo(posZero)
+    assertThat(negZero.hashCode()).isEqualTo(posZero.hashCode())
+  }
+
+  @Test
+  fun runDocument_invisibleAndGoneAndNewlineCoreText_matchesFixedCellApproximation() {
+    val metrics = StateTraceRunner.metricsForViewport(240, 120)
+    val config = LayoutBoundsConfig(metrics = metrics)
+    val baseProfile = StandardTerminalProfile()
+
+    for ((id, vis, expectedVis) in
+      listOf(
+        Triple("invisible_wrap_text", Component.Visibility.INVISIBLE, "vis=INVISIBLE"),
+        Triple("gone_wrap_text", Component.Visibility.GONE, "vis=GONE"),
+      )) {
+      val docBytes = buildWrapCoreTextDoc(text = "Hello $id", visibility = vis)
+      val okResult = LayoutBoundsRunner.runDocument(id, docBytes, baseProfile, config)
+      assertWithMessage("Expected APPROXIMATED_TEXT_MATCH for $id: ${okResult.formatSummary()}")
+        .that(okResult.status)
+        .isEqualTo(LayoutBoundsStatus.APPROXIMATED_TEXT_MATCH)
+      assertThat(okResult.candidateDump).contains(expectedVis)
+      assertThat(okResult.skikoDiffs).isNotEmpty()
+      assertThat(okResult.fixedCellDiffs).isEmpty()
+      assertThat(okResult.zeroSizedVisibleTextPaths).isEmpty()
+
+      // Negative control: mutating the sibling BoxLayout width must still FAIL via fixedCellDiffs.
+      val brokenSiblingProfile =
+        object : TerminalProfile by baseProfile {
+          override val id: String = "broken-sibling-$id"
+
+          override fun createPaintContext(
+            context: RemoteContext,
+            metrics: TerminalMetrics,
+            surface: TerminalSurfaceWriter,
+          ): PaintContext {
+            context.setNamedFloatOverride("sibling_width", 110f)
+            return baseProfile.createPaintContext(context, metrics, surface)
+          }
+        }
+      val brokenResult =
+        LayoutBoundsRunner.runDocument("${id}_broken", docBytes, brokenSiblingProfile, config)
+      assertThat(brokenResult.status).isEqualTo(LayoutBoundsStatus.FAILED)
+      assertThat(brokenResult.fixedCellDiffs).isNotNull()
+      assertThat(brokenResult.fixedCellDiffs).isNotEmpty()
+      assertThat(brokenResult.fixedCellDiffs!!.map { it.kind })
+        .contains(LayoutDiffKind.BOUNDS_EXCEEDED_TOLERANCE)
+    }
+
+    val newlineBytes = buildWrapCoreTextDoc(text = "\n", visibility = Component.Visibility.VISIBLE)
+    val newlineResult =
+      LayoutBoundsRunner.runDocument("newline_wrap_text", newlineBytes, baseProfile, config)
+    assertWithMessage(
+        "Expected APPROXIMATED_TEXT_MATCH for newline: ${newlineResult.formatSummary()}",
+      )
+      .that(newlineResult.status)
+      .isEqualTo(LayoutBoundsStatus.APPROXIMATED_TEXT_MATCH)
+    assertThat(newlineResult.candidateDump).contains("w=0.0 h=32.0 vis=VISIBLE")
+    assertThat(newlineResult.skikoDiffs).isNotEmpty()
+    assertThat(newlineResult.fixedCellDiffs).isEmpty()
+    assertThat(newlineResult.zeroSizedVisibleTextPaths).isEmpty()
+  }
+
+  @Test
+  fun runDocument_zeroSizedInvisibleTextAtLargeTolerance_failsWithZeroSizedPaths() {
+    val metrics = StateTraceRunner.metricsForViewport(240, 120)
+    val largeTolConfig = LayoutBoundsConfig(metrics = metrics, tolerancePx = 1000f)
+    val baseProfile = StandardTerminalProfile()
+    val noOpProfile =
+      object : TerminalProfile by baseProfile {
+        override val id: String = "headless-zero-invisible-text"
+
+        override fun createPaintContext(
+          context: RemoteContext,
+          metrics: TerminalMetrics,
+          surface: TerminalSurfaceWriter,
+        ): PaintContext = TestNoOpPaintContext(context)
+      }
+
+    val invisibleBytes =
+      buildWrapCoreTextDoc(
+        text = "Hello Invisible Child",
+        visibility = Component.Visibility.INVISIBLE,
+      )
+    val invisibleResult =
+      LayoutBoundsRunner.runDocument("zero_invisible", invisibleBytes, noOpProfile, largeTolConfig)
+    assertThat(invisibleResult.status).isEqualTo(LayoutBoundsStatus.FAILED)
+    assertThat(invisibleResult.skikoDiffs).isEmpty()
+    assertThat(invisibleResult.fixedCellDiffs).isNull()
+    assertThat(invisibleResult.zeroSizedVisibleTextPaths).containsExactly("/0/0")
+
+    val newlineBytes = buildWrapCoreTextDoc(text = "\n", visibility = Component.Visibility.VISIBLE)
+    val newlineResult =
+      LayoutBoundsRunner.runDocument("zero_newline", newlineBytes, noOpProfile, largeTolConfig)
+    assertThat(newlineResult.status).isEqualTo(LayoutBoundsStatus.FAILED)
+    assertThat(newlineResult.skikoDiffs).isEmpty()
+    assertThat(newlineResult.fixedCellDiffs).isNull()
+    assertThat(newlineResult.zeroSizedVisibleTextPaths).containsExactly("/0/0")
+  }
 }
+
+private fun buildWrapCoreTextDoc(text: String, visibility: Int): ByteArray =
+  SyntheticFixtureSupport.buildDocument(240, 120, "wrapCoreText") {
+    val textId = textCreateId(text)
+    val styleId =
+      addTextStyle(
+        color = 0xFF111111.toInt(),
+        fontSize = 16f,
+        textAlign = CoreText.TEXT_ALIGN_LEFT,
+        overflow = CoreText.OVERFLOW_CLIP,
+        maxLines = 4,
+      )
+    val visId = Utils.idFromLong(addInteger(visibility)).toInt()
+    val siblingWidthNan = addFloatConstant(60f)
+    setFloatName(Utils.idFromNan(siblingWidthNan), "sibling_width")
+    root {
+      column(
+        RecordingModifier().componentId(530).size(240, 120),
+        ColumnLayout.START,
+        ColumnLayout.TOP,
+      ) {
+        textComponent(RecordingModifier().componentId(531).visibility(visId), textId, styleId) {}
+        box(RecordingModifier().componentId(532).width(siblingWidthNan).height(40f))
+      }
+    }
+  }

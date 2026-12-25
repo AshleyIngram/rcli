@@ -37,22 +37,71 @@ enum class LayoutBoundsStatus {
 }
 
 /** Configuration driving a Tier 2 layout-bounds comparison. */
-data class LayoutBoundsConfig(
+class LayoutBoundsConfig(
   val metrics: TerminalMetrics = StateTraceRunner.DEFAULT_METRICS,
   val theme: TerminalTheme = TerminalTheme.UNKNOWN,
   val initialEpochMillis: Long = FakeRemoteClock.DEFAULT_EPOCH_MILLIS,
-  val initialOverrides: Map<String, Any> = emptyMap(),
+  initialOverrides: Map<String, Any> = emptyMap(),
   val timeOffsetMs: Long = 0L,
-  val tolerancePx: Float = LayoutTreeDumper.DEFAULT_TOLERANCE_PX,
+  tolerancePx: Float = LayoutTreeDumper.DEFAULT_TOLERANCE_PX,
   val allowApproximatedTextMetrics: Boolean = true,
 ) {
+  /** Immutable validated snapshot of named variable overrides. */
+  val initialOverrides: Map<String, Any> =
+    Collections.unmodifiableMap(LinkedHashMap(initialOverrides))
+
+  /** Maximum allowed coordinate delta in pixels (`-0.0f` normalized to `0.0f`). */
+  val tolerancePx: Float = if (tolerancePx == 0f) 0f else tolerancePx
+
   init {
     require(timeOffsetMs >= 0L) { "timeOffsetMs must be >= 0, was $timeOffsetMs" }
-    require(tolerancePx.isFinite() && tolerancePx >= 0f) {
+    require(this.tolerancePx.isFinite() && this.tolerancePx >= 0f) {
       "tolerancePx must be finite and >= 0, was $tolerancePx"
     }
-    initialOverrides.forEach { (name, value) -> applyOrValidateOverride(null, name, value) }
+    this.initialOverrides.forEach { (name, value) -> applyOrValidateOverride(null, name, value) }
   }
+
+  /** Returns a copy with specified fields overridden, snapshotted, and validated. */
+  fun copy(
+    metrics: TerminalMetrics = this.metrics,
+    theme: TerminalTheme = this.theme,
+    initialEpochMillis: Long = this.initialEpochMillis,
+    initialOverrides: Map<String, Any> = this.initialOverrides,
+    timeOffsetMs: Long = this.timeOffsetMs,
+    tolerancePx: Float = this.tolerancePx,
+    allowApproximatedTextMetrics: Boolean = this.allowApproximatedTextMetrics,
+  ): LayoutBoundsConfig =
+    LayoutBoundsConfig(
+      metrics,
+      theme,
+      initialEpochMillis,
+      initialOverrides,
+      timeOffsetMs,
+      tolerancePx,
+      allowApproximatedTextMetrics,
+    )
+
+  override fun equals(other: Any?): Boolean =
+    this === other || (other is LayoutBoundsConfig && fields() == other.fields())
+
+  override fun hashCode(): Int = fields().hashCode()
+
+  override fun toString(): String =
+    "LayoutBoundsConfig(metrics=$metrics, theme=$theme, " +
+      "initialEpochMillis=$initialEpochMillis, initialOverrides=$initialOverrides, " +
+      "timeOffsetMs=$timeOffsetMs, tolerancePx=$tolerancePx, " +
+      "allowApproximatedTextMetrics=$allowApproximatedTextMetrics)"
+
+  private fun fields(): List<Any> =
+    listOf(
+      metrics,
+      theme,
+      initialEpochMillis,
+      initialOverrides,
+      timeOffsetMs,
+      tolerancePx,
+      allowApproximatedTextMetrics,
+    )
 }
 
 /** Tier 2 layout-bounds comparison result for a single RemoteCompose document. */
@@ -66,6 +115,7 @@ data class LayoutBoundsResult(
   val candidateDump: String,
   val skikoDiffs: List<LayoutDiffEntry>,
   val fixedCellDiffs: List<LayoutDiffEntry>?,
+  /** Paths of layout-occupying (`VISIBLE`/`INVISIBLE`) text nodes collapsed on a positive axis. */
   val zeroSizedVisibleTextPaths: List<String>,
 ) {
   /** `true` unless [status] is [LayoutBoundsStatus.FAILED]. */
@@ -85,16 +135,29 @@ data class LayoutBoundsResult(
 }
 
 /** Aggregated Tier 2 layout-bounds conformance results across a corpus of fixtures. */
-data class LayoutBoundsSuiteResult(val profileId: String, val results: List<LayoutBoundsResult>) {
+data class LayoutBoundsSuiteResult(
+  /** Identifier of the [TerminalProfile] evaluated across this suite. */
+  val profileId: String,
+  /** Unmodifiable ordered list of per-fixture layout-bounds results. */
+  val results: List<LayoutBoundsResult>,
+) {
+  /** Total number of fixtures evaluated. */
   val totalCount: Int = results.size
+  /** Number of fixtures containing a non-empty RemoteCompose layout tree. */
   val layoutDocumentCount: Int = results.count { it.hasLayoutTree }
+  /** Number of fixtures passing via exact match or approximated text match. */
   val passedCount: Int = results.count { it.passed }
+  /** Number of fixtures matching Skiko exactly within `tolerancePx`. */
   val exactMatchCount: Int = results.count { it.status == LayoutBoundsStatus.EXACT_MATCH }
+  /** Number of fixtures passing via capability-gated fixed-cell text approximation. */
   val approximatedTextMatchCount: Int = results.count {
     it.status == LayoutBoundsStatus.APPROXIMATED_TEXT_MATCH
   }
+  /** Number of fixtures with status [LayoutBoundsStatus.FAILED]. */
   val failedCount: Int = results.count { it.status == LayoutBoundsStatus.FAILED }
+  /** `true` when every evaluated fixture passed (`failedCount == 0`). */
   val passed: Boolean = failedCount == 0
+  /** Unmodifiable list of fixtures whose status is [LayoutBoundsStatus.FAILED]. */
   val failures: List<LayoutBoundsResult> =
     Collections.unmodifiableList(results.filter { it.status == LayoutBoundsStatus.FAILED })
 }
@@ -127,7 +190,7 @@ object LayoutBoundsRunner {
     require(fixtureId.isNotBlank()) { "fixtureId must not be blank" }
     require(bytes.isNotEmpty()) { "Document bytes must not be empty" }
     val targetMs = Math.addExact(config.initialEpochMillis, config.timeOffsetMs)
-    val run = RunSpec(bytes, config, LinkedHashMap(config.initialOverrides), targetMs)
+    val run = RunSpec(bytes, config, targetMs)
 
     val candDump = measureCandidateDocument(run, profile)
     val skikoDump = measureReferenceDocument(run, ::SkikoReferencePaintContext)
@@ -187,9 +250,6 @@ object LayoutBoundsRunner {
     tolerancePx: Float = LayoutTreeDumper.DEFAULT_TOLERANCE_PX,
     allowApproximatedTextMetrics: Boolean = true,
   ): LayoutBoundsSuiteResult {
-    require(tolerancePx.isFinite() && tolerancePx >= 0f) {
-      "tolerancePx must be finite and >= 0, was $tolerancePx"
-    }
     val allow = allowApproximatedTextMetrics
     val curatedCfg =
       LayoutBoundsConfig(tolerancePx = tolerancePx, allowApproximatedTextMetrics = allow)
@@ -204,14 +264,8 @@ object LayoutBoundsRunner {
 }
 
 private const val MILLIS_PER_SECOND: Float = 1000f
-private val TEXT_COMPONENT_TYPES: Set<String> = setOf("CoreText", "TextLayout")
 
-private class RunSpec(
-  val bytes: ByteArray,
-  val config: LayoutBoundsConfig,
-  val overrides: Map<String, Any>,
-  val targetMs: Long,
-)
+private class RunSpec(val bytes: ByteArray, val config: LayoutBoundsConfig, val targetMs: Long)
 
 private fun canUseApproxText(
   config: LayoutBoundsConfig,
@@ -221,9 +275,12 @@ private fun canUseApproxText(
   skikoDiffs: List<LayoutDiffEntry>,
   zeroPaths: List<String>,
 ): Boolean {
+  val measuredTextNodes = skikoNodes.filter(::isMeasuredTextNode)
   val approxProfile =
-    profile.opcodeSupport(Operations.CORE_TEXT) == SupportLevel.APPROXIMATED ||
-      profile.opcodeSupport(Operations.LAYOUT_TEXT) == SupportLevel.APPROXIMATED
+    measuredTextNodes.isNotEmpty() &&
+      measuredTextNodes.all { node ->
+        textComponentOpcode(node.type)?.let(profile::opcodeSupport) == SupportLevel.APPROXIMATED
+      }
   val boundsOnly =
     skikoDiffs.isNotEmpty() &&
       skikoDiffs.all { it.kind == LayoutDiffKind.BOUNDS_EXCEEDED_TOLERANCE }
@@ -233,8 +290,7 @@ private fun canUseApproxText(
     approxProfile &&
     boundsOnly &&
     finite &&
-    zeroPaths.isEmpty() &&
-    skikoNodes.any(::isPositiveVisibleTextNode)
+    zeroPaths.isEmpty()
 }
 
 private fun measureCandidateDocument(run: RunSpec, profile: TerminalProfile): String {
@@ -243,7 +299,7 @@ private fun measureCandidateDocument(run: RunSpec, profile: TerminalProfile): St
     TerminalDocumentPlayer(profile = profile, clock = clock).apply {
       setViewport(run.config.metrics)
       setTheme(run.config.theme)
-      run.overrides.forEach(::setVariableOverride)
+      run.config.initialOverrides.forEach(::setVariableOverride)
       load(run.bytes)
     }
   clock.setMillis(run.targetMs)
@@ -275,9 +331,11 @@ private fun measureReferenceDocument(
   ctx.animationTime = 0f
   ctx.theme = theme
   ctx.paintTheme = theme
-  run.overrides.forEach { (name, value) -> applyOrValidateOverride(ctx, name, value) }
+  run.config.initialOverrides.forEach { (name, value) -> applyOrValidateOverride(ctx, name, value) }
   doc.initializeContext(ctx)
   ctx.applyViewport(run.config.metrics)
+  ctx.theme = theme
+  ctx.paintTheme = theme
   doc.themedColors?.forEach { it.setTheme(ctx, theme) }
 
   clock.setMillis(run.targetMs)
@@ -348,11 +406,7 @@ private fun collectZeroSizedVisibleTextPaths(ref: LayoutNode?, cand: LayoutNode?
     ArrayDeque<Triple<LayoutNode, LayoutNode, String>>().apply { addLast(Triple(ref, cand, "/")) }
   while (stack.isNotEmpty()) {
     val (r, c, path) = stack.removeLast()
-    val sameVisibleText =
-      isPositiveVisibleTextNode(r) && c.visibility == LayoutVisibility.VISIBLE && c.type == r.type
-    if (sameVisibleText && (isNonPositiveFinite(c.width) || isNonPositiveFinite(c.height))) {
-      paths.add(path)
-    }
+    if (isCollapsedMeasuredText(r, c)) paths.add(path)
     for (i in minOf(r.children.size, c.children.size) - 1 downTo 0) {
       stack.addLast(Triple(r.children[i], c.children[i], if (path == "/") "/$i" else "$path/$i"))
     }
@@ -360,15 +414,34 @@ private fun collectZeroSizedVisibleTextPaths(ref: LayoutNode?, cand: LayoutNode?
   return paths
 }
 
+private fun isCollapsedMeasuredText(ref: LayoutNode, cand: LayoutNode): Boolean {
+  val sameText =
+    ref.visibility != LayoutVisibility.GONE &&
+      isMeasuredTextNode(ref) &&
+      cand.visibility == ref.visibility &&
+      cand.type == ref.type
+  val collapsed =
+    (ref.width > 0f && isNonPositiveFinite(cand.width)) ||
+      (ref.height > 0f && isNonPositiveFinite(cand.height))
+  return sameText && collapsed
+}
+
 private fun isNonPositiveFinite(value: Float): Boolean = value.isFinite() && value <= 0f
 
 private fun LayoutNode.hasFiniteBounds(): Boolean =
   x.isFinite() && y.isFinite() && width.isFinite() && height.isFinite()
 
-private fun isPositiveVisibleTextNode(node: LayoutNode): Boolean {
-  val visibleText = node.visibility == LayoutVisibility.VISIBLE && node.type in TEXT_COMPONENT_TYPES
-  return visibleText && node.hasFiniteBounds() && node.width > 0f && node.height > 0f
-}
+private fun textComponentOpcode(type: String): Int? =
+  when (type) {
+    "CoreText" -> Operations.CORE_TEXT
+    "TextLayout" -> Operations.LAYOUT_TEXT
+    else -> null
+  }
+
+private fun isMeasuredTextNode(node: LayoutNode): Boolean =
+  textComponentOpcode(node.type) != null &&
+    node.hasFiniteBounds() &&
+    (node.width > 0f || node.height > 0f)
 
 private fun flattenNodes(root: LayoutNode?): List<LayoutNode> {
   if (root == null) return emptyList()
