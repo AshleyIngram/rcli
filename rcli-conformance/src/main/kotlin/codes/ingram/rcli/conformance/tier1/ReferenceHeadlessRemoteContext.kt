@@ -23,8 +23,13 @@ import java.util.TreeMap
  * [clearVariables] directly to [mRemoteComposeState], fixing all four known upstream
  * `MockRemoteContext` bugs (`overrideFloat`, `putObject`, `listensTo`, and `addCollection`).
  */
-class ReferenceHeadlessRemoteContext(
+class ReferenceHeadlessRemoteContext
+@JvmOverloads
+constructor(
   clock: RemoteClock = FakeRemoteClock(),
+  private val onHostAction: (RecordedHostAction) -> Unit = {},
+  private val onNamedAction: (RecordedNamedAction) -> Unit = {},
+  private val onHaptic: (Int) -> Unit = {},
 ) : RemoteContext(clock) {
   private enum class NumericKind {
     FLOAT,
@@ -217,12 +222,16 @@ class ReferenceHeadlessRemoteContext(
   override fun getDataMap(id: Int): DataMap? = mRemoteComposeState.getDataMap(id)
 
   override fun runAction(id: Int, metadata: String) {
-    hostActionsLog.add(RecordedHostAction(id, metadata))
+    val action = RecordedHostAction(id, metadata)
+    hostActionsLog.add(action)
+    onHostAction(action)
   }
 
   override fun runNamedAction(id: Int, value: Any?) {
     val name = getText(id)
-    namedActionsLog.add(RecordedNamedAction(id, name, value))
+    val action = RecordedNamedAction(id, name, value)
+    namedActionsLog.add(action)
+    onNamedAction(action)
     val doc = currentDocumentOrNull()
     if (doc != null && name != null) doc.runNamedAction(name, value)
   }
@@ -242,6 +251,7 @@ class ReferenceHeadlessRemoteContext(
 
   override fun hapticEffect(type: Int) {
     hapticEffectsLog.add(type)
+    onHaptic(type)
   }
 
   override fun loadBitmap(

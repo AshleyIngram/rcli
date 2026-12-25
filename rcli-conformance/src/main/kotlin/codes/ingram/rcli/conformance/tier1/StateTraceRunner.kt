@@ -21,16 +21,10 @@ import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import java.io.ByteArrayInputStream
+import java.util.Arrays
 import java.util.Collections
+import java.util.Objects
 import kotlin.math.ceil
-
-/** Clearable named-override channels supported symmetrically by both reference and candidate. */
-enum class ClearOverrideKind {
-  STRING,
-  FLOAT,
-  INT,
-  BOOLEAN,
-}
 
 /** Text measurement model used by the Tier 1 reference [PaintContext]. */
 enum class ReferenceTextMetrics {
@@ -53,7 +47,7 @@ sealed interface TraceStepAction {
   }
 
   /** Clears a previously configured named variable override on both engines. */
-  data class ClearOverride(val name: String, val kind: ClearOverrideKind) : TraceStepAction {
+  data class ClearOverride(val name: String) : TraceStepAction {
     init {
       require(name.isNotBlank()) { "Override variable name must not be blank" }
     }
@@ -125,26 +119,44 @@ data class StateTraceResult(
   val candidateHaptics: List<Int>,
   val diffs: List<FrameTraceDiff>,
 ) {
-  /** `true` if every frame's state trace, host action sequence, and haptic sequence matched. */
+  /** `true` if every frame's state trace, chronological host action list, and haptics matched. */
   val passed: Boolean
     get() =
       diffs.isEmpty() &&
-        idActions(referenceHostActions) == idActions(candidateHostActions) &&
-        namedActions(referenceHostActions) == namedActions(candidateHostActions) &&
+        hostActionsEqual(referenceHostActions, candidateHostActions) &&
         referenceHaptics == candidateHaptics
+
+  /** Formats a concise diagnostic summary including trace, host-action, and haptic divergences. */
+  fun formatSummary(): String = buildString {
+    val status = if (passed) "PASS" else "FAIL"
+    append("Tier 1 State Trace [$status] fixture='$fixtureId' ")
+    append("profile='$profileId' frames=$frameCount")
+    if (diffs.isNotEmpty()) append(" | traceDiffs=$diffs")
+    if (!hostActionsEqual(referenceHostActions, candidateHostActions)) {
+      append(" | hostActions(ref=${formatHostActions(referenceHostActions)}, ")
+      append("cand=${formatHostActions(candidateHostActions)})")
+    }
+    if (referenceHaptics != candidateHaptics) {
+      append(" | haptics(ref=$referenceHaptics, cand=$candidateHaptics)")
+    }
+  }
 }
 
 /** Aggregated Tier 1 differential conformance results across a corpus of fixtures. */
 data class StateTraceSuiteResult(val profileId: String, val results: List<StateTraceResult>) {
+  /** Total number of fixtures evaluated in this suite. */
   val totalCount: Int
     get() = results.size
 
+  /** Number of fixtures that passed all state-trace, host-action, and haptic assertions. */
   val passedCount: Int
     get() = results.count { it.passed }
 
+  /** `true` if every evaluated fixture in [results] passed. */
   val passed: Boolean
     get() = passedCount == totalCount
 
+  /** Subset of [results] whose differential verification failed. */
   val failures: List<StateTraceResult>
     get() = results.filterNot { it.passed }
 }
@@ -287,30 +299,50 @@ object StateTraceRunner {
   }
 }
 
+private enum class ReferenceOverrideChannel {
+  STRING,
+  FLOAT,
+  INT,
+  BOOLEAN,
+  LONG,
+  COLOR,
+}
+
 private class ReferenceSession(bytes: ByteArray, private val config: StateTraceConfig) {
   private val clock = FakeRemoteClock(config.initialEpochMillis)
   private val document: CoreDocument =
     CoreDocument(clock).apply {
       initFromBuffer(RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(bytes)))
     }
-  private val context = ReferenceHeadlessRemoteContext(clock)
+  private val chronologicalHostActions = ArrayList<HostActionEvent>()
+  private val chronologicalHaptics = ArrayList<Int>()
+  private val context =
+    ReferenceHeadlessRemoteContext(
+      clock = clock,
+      onHostAction = { chronologicalHostActions.add(HostActionEvent.IdAction(it.id, it.metadata)) },
+      onNamedAction = { action ->
+        action.name?.let {
+          chronologicalHostActions.add(HostActionEvent.NamedAction(it, action.value))
+        }
+      },
+      onHaptic = chronologicalHaptics::add,
+    )
   private val paintContext: PaintContext =
     when (config.referenceTextMetrics) {
       ReferenceTextMetrics.FIXED_CELL -> FixedCellReferencePaintContext(context, config.metrics)
       ReferenceTextMetrics.SKIKO -> SkikoReferencePaintContext(context)
     }
-  private val docIdActions = ArrayList<HostActionEvent.IdAction>()
-  private val docHaptics = ArrayList<Int>()
-  private var mappedTheme: Int = config.theme.toRemoteTheme()
+  private val activeOverrides = LinkedHashMap<String, ReferenceOverrideChannel>()
+  private var mappedTheme: Int = mapTheme(config.theme)
 
   init {
     // Attach IdActionListener for ClickArea hits; do NOT attach addActionCallback because
-    // ReferenceHeadlessRemoteContext.runNamedAction records into recordedNamedActions AND forwards
-    // to document.runNamedAction (which would double-count named actions).
+    // ReferenceHeadlessRemoteContext.runNamedAction already notifies onNamedAction before
+    // forwarding to document.runNamedAction (which would double-count named actions).
     document.addIdActionListener { id, metadata ->
-      docIdActions.add(HostActionEvent.IdAction(id, metadata ?: ""))
+      chronologicalHostActions.add(HostActionEvent.IdAction(id, metadata ?: ""))
     }
-    document.setHapticEngine(docHaptics::add)
+    document.setHapticEngine(chronologicalHaptics::add)
     context.setPaintContext(paintContext)
     applyViewportGeometry()
     context.setDocLoadTime()
@@ -318,9 +350,7 @@ private class ReferenceSession(bytes: ByteArray, private val config: StateTraceC
     context.animationTime = 0f
     context.theme = mappedTheme
     context.paintTheme = mappedTheme
-    config.initialOverrides.forEach { (name, value) ->
-      applyOverrideToReference(context, name, value)
-    }
+    config.initialOverrides.forEach(::setOverride)
     document.initializeContext(context)
     // Header.apply resets window width/height to the header's nominal 0x0; re-apply viewport.
     applyViewportGeometry()
@@ -331,11 +361,10 @@ private class ReferenceSession(bytes: ByteArray, private val config: StateTraceC
 
   fun applyAction(action: TraceStepAction) {
     when (action) {
-      is TraceStepAction.SetOverride -> applyOverrideToReference(context, action.name, action.value)
-      is TraceStepAction.ClearOverride ->
-        clearOverrideOnReference(context, action.name, action.kind)
+      is TraceStepAction.SetOverride -> setOverride(action.name, action.value)
+      is TraceStepAction.ClearOverride -> clearOverride(action.name)
       is TraceStepAction.SetTheme -> {
-        mappedTheme = action.theme.toRemoteTheme()
+        mappedTheme = mapTheme(action.theme)
         applyThemeToDocument(mappedTheme)
       }
       is TraceStepAction.Click -> {
@@ -374,15 +403,43 @@ private class ReferenceSession(bytes: ByteArray, private val config: StateTraceC
 
   fun formatTrace(frameIndex: Int): String = context.formatStateTrace(frameIndex)
 
-  fun hostActions(): List<HostActionEvent> = buildList {
-    addAll(docIdActions)
-    context.recordedActions.forEach { add(HostActionEvent.IdAction(it.id, it.metadata)) }
-    context.recordedNamedActions.forEach { action ->
-      action.name?.let { add(HostActionEvent.NamedAction(it, action.value)) }
+  fun hostActions(): List<HostActionEvent> = chronologicalHostActions.toList()
+
+  fun haptics(): List<Int> = chronologicalHaptics.toList()
+
+  private fun setOverride(name: String, value: Any) {
+    val channel = overrideChannelFor(name, value)
+    val previous = activeOverrides[name]
+    if (previous != null && previous != channel) clearChannel(name, previous)
+    activeOverrides[name] = channel
+    when (value) {
+      is String -> context.setNamedStringOverride(name, value)
+      is Float -> context.setNamedFloatOverride(name, value)
+      is Int -> context.setNamedIntegerOverride(name, value)
+      is Boolean -> context.setNamedBooleanOverride(name, value)
+      is Long -> context.setNamedLong(name, value)
+      is TerminalColor.Rgb -> context.setNamedColorOverride(name, value.argb)
     }
   }
 
-  fun haptics(): List<Int> = context.recordedHapticEffects + docHaptics
+  private fun clearOverride(name: String) {
+    val previous = activeOverrides.remove(name) ?: return
+    clearChannel(name, previous)
+  }
+
+  private fun clearChannel(name: String, channel: ReferenceOverrideChannel) {
+    when (channel) {
+      ReferenceOverrideChannel.STRING -> context.clearNamedStringOverride(name)
+      ReferenceOverrideChannel.FLOAT -> context.clearNamedFloatOverride(name)
+      ReferenceOverrideChannel.INT -> context.clearNamedIntegerOverride(name)
+      ReferenceOverrideChannel.BOOLEAN -> context.clearNamedBooleanOverride(name)
+      ReferenceOverrideChannel.LONG,
+      ReferenceOverrideChannel.COLOR ->
+        throw IllegalArgumentException(
+          "ReferenceHeadlessRemoteContext does not support clearing $channel override '$name'",
+        )
+    }
+  }
 
   private fun applyViewportGeometry() {
     val w = config.metrics.viewportPixelWidth
@@ -413,45 +470,35 @@ private class ReferenceSession(bytes: ByteArray, private val config: StateTraceC
     context.loadFloat(RemoteContext.ID_ANIMATION_DELTA_TIME, elapsedSec - prevAnimationTime)
     document.updateTime(context)
   }
+
+  private fun mapTheme(theme: TerminalTheme): Int =
+    when (theme) {
+      TerminalTheme.LIGHT -> Theme.LIGHT
+      TerminalTheme.DARK -> Theme.DARK
+      TerminalTheme.UNKNOWN -> Theme.UNSPECIFIED
+    }
 }
 
 private const val MILLIS_PER_SECOND: Float = 1000f
 
-private fun TerminalTheme.toRemoteTheme(): Int =
-  when (this) {
-    TerminalTheme.LIGHT -> Theme.LIGHT
-    TerminalTheme.DARK -> Theme.DARK
-    TerminalTheme.UNKNOWN -> Theme.UNSPECIFIED
-  }
-
 private fun validateOverrideEntry(name: String, value: Any) {
   require(name.isNotBlank()) { "Override variable name must not be blank" }
-  require(
-    value is String ||
-      value is Float ||
-      value is Int ||
-      value is Boolean ||
-      value is Long ||
-      value is TerminalColor.Rgb,
-  ) {
-    "Unsupported override value for '$name': ${value::class.qualifiedName}"
-  }
+  overrideChannelFor(name, value)
 }
 
-private fun pointerEvent(
-  kind: PointerKind,
-  metrics: TerminalMetrics,
-  px: Float,
-  py: Float,
-): TerminalInputEvent.Pointer =
-  TerminalInputEvent.Pointer(
-    kind = kind,
-    col = metrics.pxToCol(px),
-    row = metrics.pxToRow(py),
-    button = MouseButton.LEFT,
-    pixelX = px,
-    pixelY = py,
-  )
+private fun overrideChannelFor(name: String, value: Any): ReferenceOverrideChannel =
+  when (value) {
+    is String -> ReferenceOverrideChannel.STRING
+    is Float -> ReferenceOverrideChannel.FLOAT
+    is Int -> ReferenceOverrideChannel.INT
+    is Boolean -> ReferenceOverrideChannel.BOOLEAN
+    is Long -> ReferenceOverrideChannel.LONG
+    is TerminalColor.Rgb -> ReferenceOverrideChannel.COLOR
+    else ->
+      throw IllegalArgumentException(
+        "Unsupported override value for '$name': ${value::class.qualifiedName}",
+      )
+  }
 
 private fun applyActionToCandidate(
   player: TerminalDocumentPlayer,
@@ -463,45 +510,25 @@ private fun applyActionToCandidate(
     is TraceStepAction.ClearOverride -> player.clearVariableOverride(action.name)
     is TraceStepAction.SetTheme -> player.setTheme(action.theme)
     is TraceStepAction.Click -> {
-      player.dispatchPointer(pointerEvent(PointerKind.DOWN, metrics, action.pixelX, action.pixelY))
-      player.dispatchPointer(pointerEvent(PointerKind.UP, metrics, action.pixelX, action.pixelY))
+      val col = metrics.pxToCol(action.pixelX)
+      val row = metrics.pxToRow(action.pixelY)
+      for (kind in listOf(PointerKind.DOWN, PointerKind.UP)) {
+        player.dispatchPointer(
+          TerminalInputEvent.Pointer(
+            kind = kind,
+            col = col,
+            row = row,
+            button = MouseButton.LEFT,
+            pixelX = action.pixelX,
+            pixelY = action.pixelY,
+          ),
+        )
+      }
     }
   }
 }
 
-private fun applyOverrideToReference(
-  context: ReferenceHeadlessRemoteContext,
-  name: String,
-  value: Any,
-) {
-  when (value) {
-    is String -> context.setNamedStringOverride(name, value)
-    is Float -> context.setNamedFloatOverride(name, value)
-    is Int -> context.setNamedIntegerOverride(name, value)
-    is Boolean -> context.setNamedBooleanOverride(name, value)
-    is Long -> context.setNamedLong(name, value)
-    is TerminalColor.Rgb -> context.setNamedColorOverride(name, value.argb)
-    else ->
-      throw IllegalArgumentException(
-        "Unsupported override value for '$name': ${value::class.qualifiedName}",
-      )
-  }
-}
-
-private fun clearOverrideOnReference(
-  context: ReferenceHeadlessRemoteContext,
-  name: String,
-  kind: ClearOverrideKind,
-) {
-  when (kind) {
-    ClearOverrideKind.STRING -> context.clearNamedStringOverride(name)
-    ClearOverrideKind.FLOAT -> context.clearNamedFloatOverride(name)
-    ClearOverrideKind.INT -> context.clearNamedIntegerOverride(name)
-    ClearOverrideKind.BOOLEAN -> context.clearNamedBooleanOverride(name)
-  }
-}
-
-private fun filterReferenceTrace(rawTrace: String): Pair<String, Set<Int>> {
+internal fun filterReferenceTrace(rawTrace: String): Pair<String, Set<Int>> {
   val tokens = tokenizeTrace(rawTrace)
   val kept = ArrayList<String>(tokens.size)
   val colorIds = LinkedHashSet<Int>()
@@ -533,13 +560,15 @@ private fun formatCandidateTrace(
           variables[id] = StateTraceFormatter.canonicalFloat(value)
         }
       is Long -> variables[id] = value
+      // TerminalRemoteContext.snapshotState(): Map<Int, Any?> (`:rcli-core` contract) boxes both
+      // COLOR and INTEGER channels as Kotlin Int, so we disambiguate using referenceColorIds.
       is Int -> if (id in referenceColorIds) colors[id] = value else variables[id] = value
     }
   }
   return StateTraceFormatter.formatStateTrace(frameIndex, variables, texts, colors)
 }
 
-private fun tokenizeTrace(trace: String): List<String> {
+internal fun tokenizeTrace(trace: String): List<String> {
   val tokens = ArrayList<String>()
   val current = StringBuilder()
   var inQuotes = false
@@ -581,8 +610,31 @@ private fun describeTokenDiff(referenceTrace: String, candidateTrace: String): S
   return "missing=$missing, extra=$extra"
 }
 
-private fun idActions(events: List<HostActionEvent>): List<HostActionEvent.IdAction> =
-  events.filterIsInstance<HostActionEvent.IdAction>()
+private fun hostActionsEqual(a: List<HostActionEvent>, b: List<HostActionEvent>): Boolean {
+  if (a.size != b.size) return false
+  for (i in a.indices) {
+    val left = a[i]
+    val right = b[i]
+    val matches =
+      when {
+        left is HostActionEvent.IdAction && right is HostActionEvent.IdAction ->
+          left.id == right.id && left.metadata == right.metadata
+        left is HostActionEvent.NamedAction && right is HostActionEvent.NamedAction ->
+          left.name == right.name && Objects.deepEquals(left.value, right.value)
+        else -> false
+      }
+    if (!matches) return false
+  }
+  return true
+}
 
-private fun namedActions(events: List<HostActionEvent>): List<HostActionEvent.NamedAction> =
-  events.filterIsInstance<HostActionEvent.NamedAction>()
+private fun formatHostActions(actions: List<HostActionEvent>): String =
+  actions.joinToString(prefix = "[", postfix = "]") { action ->
+    when (action) {
+      is HostActionEvent.IdAction -> "IdAction(id=${action.id}, metadata=${action.metadata})"
+      is HostActionEvent.NamedAction -> {
+        val formattedValue = Arrays.deepToString(arrayOf(action.value)).removeSurrounding("[", "]")
+        "NamedAction(name=${action.name}, value=$formattedValue)"
+      }
+    }
+  }

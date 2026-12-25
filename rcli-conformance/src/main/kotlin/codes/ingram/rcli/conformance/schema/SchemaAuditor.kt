@@ -16,6 +16,7 @@ import java.util.Collections
  * 3. Every schema opcode and every runtime opcode in `Operations.getAllKnownOperations(apiLevel)`
  *    has an explicit classification in the audited map with no stale/unknown opcode IDs.
  * 4. [TerminalProfile.opcodeSupport] agrees with every entry in the classified map.
+ * 5. [TerminalProfile.opcodeSupport] returns [SupportLevel.UNSUPPORTED] for unregistered opcodes.
  */
 data class SchemaAuditResult(
   val profileId: String,
@@ -120,7 +121,16 @@ object SchemaAuditor {
     knownRuntimeOpcodes: Set<Int> = loadKnownRuntimeOpcodes(runtimeApiLevel),
   ): SchemaAuditResult {
     require(runtimeApiLevel > 0) { "runtimeApiLevel must be > 0, was $runtimeApiLevel" }
-    val schemaIds = schema.operations.map { it.id }.toSet()
+    require(schema.operations.isNotEmpty()) { "schema.operations must not be empty" }
+    require(knownRuntimeOpcodes.isNotEmpty()) { "knownRuntimeOpcodes must not be empty" }
+    val schemaIds = LinkedHashSet<Int>(schema.operations.size)
+    val duplicateSchemaIds = ArrayList<Int>()
+    for (op in schema.operations) {
+      if (!schemaIds.add(op.id)) duplicateSchemaIds.add(op.id)
+    }
+    require(duplicateSchemaIds.isEmpty()) {
+      "schema.operations contains duplicate opcode IDs: ${duplicateSchemaIds.distinct().sorted()}"
+    }
     val classifiedIds = classifiedOpcodes.keys
 
     val missingFromRuntime = (schemaIds - knownRuntimeOpcodes).sorted()
@@ -128,10 +138,7 @@ object SchemaAuditor {
     val missingRuntimeOpcodes = (knownRuntimeOpcodes - classifiedIds).sorted()
     val staleClassifiedOpcodes = (classifiedIds - knownRuntimeOpcodes).sorted()
     val mismatchedSupportOpcodes =
-      classifiedOpcodes.entries
-        .filter { (opcode, level) -> profile.opcodeSupport(opcode) != level }
-        .map { it.key }
-        .sorted()
+      findMismatchedSupportOpcodes(profile, classifiedOpcodes, schemaIds, knownRuntimeOpcodes)
 
     return SchemaAuditResult(
       profileId = profile.id,
@@ -149,6 +156,35 @@ object SchemaAuditor {
       countsBySupportLevel = countByLevel(knownRuntimeOpcodes, classifiedOpcodes),
       schemaCountsBySupportLevel = countByLevel(schemaIds, classifiedOpcodes),
     )
+  }
+
+  private fun findMismatchedSupportOpcodes(
+    profile: TerminalProfile,
+    classifiedOpcodes: Map<Int, SupportLevel>,
+    schemaIds: Set<Int>,
+    knownRuntimeOpcodes: Set<Int>,
+  ): List<Int> {
+    val knownUnion =
+      LinkedHashSet<Int>(knownRuntimeOpcodes.size + schemaIds.size + classifiedOpcodes.size).apply {
+        addAll(knownRuntimeOpcodes)
+        addAll(schemaIds)
+        addAll(classifiedOpcodes.keys)
+      }
+    val maxRuntime = knownRuntimeOpcodes.max()
+    val nextAfterMax = if (maxRuntime < Int.MAX_VALUE) maxRuntime + 1 else 9998
+    val unregisteredSentinels =
+      listOf(-1, Int.MIN_VALUE, Int.MAX_VALUE, 9999, nextAfterMax).distinct().filter {
+        it !in knownUnion
+      }
+    return buildList {
+      for ((opcode, level) in classifiedOpcodes) {
+        if (profile.opcodeSupport(opcode) != level) add(opcode)
+      }
+      for (sentinel in unregisteredSentinels) {
+        if (profile.opcodeSupport(sentinel) != SupportLevel.UNSUPPORTED) add(sentinel)
+      }
+    }
+      .sorted()
   }
 
   private fun countByLevel(

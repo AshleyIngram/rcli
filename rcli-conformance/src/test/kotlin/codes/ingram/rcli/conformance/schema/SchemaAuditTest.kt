@@ -7,6 +7,7 @@ import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
 import com.google.common.truth.Truth.assertThat
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 
 class SchemaAuditTest {
@@ -173,5 +174,63 @@ class SchemaAuditTest {
     assertThat(result.missingSchemaOpcodes).containsExactly(futureOpcode)
     assertThat(result.missingRuntimeOpcodes).isEmpty()
     assertThat(result.formatSummary()).contains("missingFromRuntime=[998]")
+  }
+
+  @Test
+  fun audit_duplicateSchemaOpcodeIds_throwsIllegalArgument() {
+    val profile = StandardTerminalProfile()
+    val liveSchema = OperationsSchemaLoader.load()
+    val duplicateSchema =
+      liveSchema.copy(operations = liveSchema.operations + liveSchema.operations.first())
+
+    val ex =
+      assertThrows(IllegalArgumentException::class.java) {
+        SchemaAuditor.audit(profile = profile, schema = duplicateSchema)
+      }
+    assertThat(ex.message).contains("duplicate opcode IDs")
+  }
+
+  @Test
+  fun audit_emptySchemaOrEmptyRuntimeOpcodes_throwsIllegalArgument() {
+    val profile = StandardTerminalProfile()
+    val liveSchema = OperationsSchemaLoader.load()
+    val emptySchema = liveSchema.copy(operations = emptyList())
+
+    assertThrows(IllegalArgumentException::class.java) {
+      SchemaAuditor.audit(
+        profile = profile,
+        classifiedOpcodes = emptyMap(),
+        schema = emptySchema,
+        knownRuntimeOpcodes = emptySet(),
+      )
+    }
+    assertThrows(IllegalArgumentException::class.java) {
+      SchemaAuditor.audit(profile = profile, schema = emptySchema)
+    }
+    assertThrows(IllegalArgumentException::class.java) {
+      SchemaAuditor.audit(profile = profile, knownRuntimeOpcodes = emptySet())
+    }
+  }
+
+  @Test
+  fun audit_rogueProfileReturningNonUnsupportedForUnregisteredOpcodes_failsAudit() {
+    val baseProfile = StandardTerminalProfile()
+    val rogueProfile =
+      object : TerminalProfile by baseProfile {
+        override fun opcodeSupport(opcode: Int): SupportLevel =
+          when (opcode) {
+            in baseProfile.classifiedOpcodes -> baseProfile.opcodeSupport(opcode)
+            9999 -> SupportLevel.SUPPORTED
+            -1 -> SupportLevel.APPROXIMATED
+            else -> SupportLevel.UNSUPPORTED
+          }
+      }
+
+    val result =
+      SchemaAuditor.audit(profile = rogueProfile, classifiedOpcodes = baseProfile.classifiedOpcodes)
+
+    assertThat(result.passed).isFalse()
+    assertThat(result.mismatchedSupportOpcodes).containsExactly(-1, 9999).inOrder()
+    assertThat(result.formatSummary()).contains("mismatchedSupportOpcodes=[-1, 9999]")
   }
 }
