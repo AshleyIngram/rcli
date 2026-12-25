@@ -1,5 +1,9 @@
 package codes.ingram.rcli.conformance.screenshot
 
+import codes.ingram.rcli.ansi.StandardTerminalProfile
+import codes.ingram.rcli.conformance.corpus.SyntheticFixtureSupport
+import codes.ingram.rcli.conformance.tier1.FakeRemoteClock
+import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellAttrs
@@ -8,6 +12,7 @@ import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.GraphicsLayer
 import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalFrame
+import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TextScale
 import codes.ingram.rcli.core.surface.UnderlineStyle
 import com.google.common.truth.Truth.assertThat
@@ -484,6 +489,149 @@ class AnsiToPngRendererTest {
         assertThat(paint.isAntiAlias).isFalse()
       }
     }
+  }
+
+  @Test
+  fun sanitizeUtf16_unpairedSurrogatesAndValidPairs_replacesOnlyUnpairedOnSlowPath() {
+    // Negative controls: well-formed inputs return the exact same String instance (zero alloc).
+    val validCases =
+      listOf("", "A", "e\u0301", "漢", "\uD83D\uDE00", "A\uD83D\uDE00B", "👨‍👩‍👧‍👦")
+    for (valid in validCases) {
+      assertThat(sanitizeUtf16(valid)).isSameInstanceAs(valid)
+    }
+
+    // Unpaired surrogates are replaced individually with U+FFFD while intact pairs survive.
+    val invalidCases =
+      listOf(
+        "\uD800" to "\uFFFD",
+        "\uDC00" to "\uFFFD",
+        "\uDC00\uD800" to "\uFFFD\uFFFD",
+        "A\uD800" to "A\uFFFD",
+        "A\uD800B" to "A\uFFFDB",
+        "A\uDC00B" to "A\uFFFDB",
+        "\uD800\uD83D\uDE00" to "\uFFFD\uD83D\uDE00",
+        "\uD83D\uDE00\uD800" to "\uD83D\uDE00\uFFFD",
+        "\uD83D\uDE00\uDC00" to "\uD83D\uDE00\uFFFD",
+      )
+    for ((raw, expected) in invalidCases) {
+      assertThat(sanitizeUtf16(raw)).isEqualTo(expected)
+    }
+  }
+
+  @Test
+  fun renderToPng_unpairedUtf16Surrogates_matchesReplacementGlyphWithoutCrash() {
+    val cases =
+      listOf(
+        "\uD800" to "\uFFFD",
+        "\uDC00" to "\uFFFD",
+        "\uDC00\uD800" to "\uFFFD\uFFFD",
+        "A\uD800" to "A\uFFFD",
+      )
+    val variants =
+      listOf(
+        CellAttrs.NONE to TextScale.NORMAL,
+        CellAttrs(italic = true) to TextScale.NORMAL,
+        CellAttrs(bold = true) to TextScale(2f),
+      )
+
+    for ((raw, sanitized) in cases) {
+      for ((attrs, scale) in variants) {
+        val rawGrid =
+          CellGrid(columns = 2, rows = 2).apply {
+            this[0, 0] = Cell(grapheme = raw, attrs = attrs, textScale = scale)
+          }
+        val expectedGrid =
+          CellGrid(columns = 2, rows = 2).apply {
+            this[0, 0] = Cell(grapheme = sanitized, attrs = attrs, textScale = scale)
+          }
+        val rawPng = AnsiToPngRenderer.renderToPng(rawGrid.snapshot(), TerminalTheme.DARK, 10, 20)
+        val expectedPng =
+          AnsiToPngRenderer.renderToPng(expectedGrid.snapshot(), TerminalTheme.DARK, 10, 20)
+
+        assertThat(rawPng).isNotEmpty()
+        assertThat(rawPng).isEqualTo(expectedPng)
+        decodeBitmap(rawPng) { bitmap ->
+          assertThat(bitmap.width).isEqualTo(20)
+          assertThat(bitmap.height).isEqualTo(40)
+        }
+      }
+    }
+
+    // Negative control: well-formed supplementary code point renders without being replaced by
+    // U+FFFD (visually distinct from both single and double U+FFFD).
+    val emojiGrid =
+      CellGrid(columns = 2, rows = 1).apply {
+        this[0, 0] = Cell(grapheme = "\uD83D\uDE00", displayWidth = 2)
+      }
+    val singleReplacementGrid =
+      CellGrid(columns = 2, rows = 1).apply {
+        this[0, 0] = Cell(grapheme = "\uFFFD", displayWidth = 2)
+      }
+    val doubleReplacementGrid =
+      CellGrid(columns = 2, rows = 1).apply {
+        this[0, 0] = Cell(grapheme = "\uFFFD\uFFFD", displayWidth = 2)
+      }
+    val emojiPng = AnsiToPngRenderer.renderToPng(emojiGrid.snapshot(), TerminalTheme.DARK, 10, 20)
+    val singleReplacementPng =
+      AnsiToPngRenderer.renderToPng(singleReplacementGrid.snapshot(), TerminalTheme.DARK, 10, 20)
+    val doubleReplacementPng =
+      AnsiToPngRenderer.renderToPng(doubleReplacementGrid.snapshot(), TerminalTheme.DARK, 10, 20)
+    assertThat(emojiPng).isNotEqualTo(singleReplacementPng)
+    assertThat(emojiPng).isNotEqualTo(doubleReplacementPng)
+    decodeBitmap(emojiPng) { bitmap ->
+      assertThat(bitmap.width).isEqualTo(20)
+      assertThat(bitmap.height).isEqualTo(20)
+    }
+  }
+
+  @Test
+  fun renderToPng_midSurrogateDrawTextRunDocument_rendersValidPngWithoutCrash() {
+    val docBytes =
+      SyntheticFixtureSupport.buildDocument(width = 80, height = 32, contentDescription = "slice") {
+        val textId = textCreateId("A\uD83D\uDE00B")
+        drawTextRun(textId, 0, 2, 0, 2, 0f, 16f, false)
+      }
+
+    val player =
+      TerminalDocumentPlayer(profile = StandardTerminalProfile(), clock = FakeRemoteClock()).apply {
+        setViewport(
+          TerminalMetrics(columns = 10, rows = 2, cellPixelWidth = 8f, cellPixelHeight = 16f),
+        )
+        load(docBytes)
+      }
+    val frame = player.renderFrame().frame
+
+    // Confirm the end-to-end .rc pipeline actually produced the unpaired high surrogate cell.
+    assertThat(frame.grid[0, 0].grapheme).isEqualTo("A")
+    assertThat(frame.grid[1, 0].grapheme).isEqualTo("\uD83D")
+
+    val png = AnsiToPngRenderer.renderToPng(frame, TerminalTheme.DARK, 10, 20)
+    assertThat(png).isNotEmpty()
+    assertThat(png.take(8).map { it.toInt() and 0xFF })
+      .containsExactly(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+      .inOrder()
+    decodeBitmap(png) { bitmap ->
+      assertThat(bitmap.width).isEqualTo(100)
+      assertThat(bitmap.height).isEqualTo(40)
+    }
+
+    // Rendered PNG must match an identical frame whose lone surrogate cell is replaced by U+FFFD.
+    val expectedGrid = CellGrid(columns = frame.grid.columns, rows = frame.grid.rows)
+    for (row in 0 until frame.grid.rows) {
+      for (col in 0 until frame.grid.columns) {
+        val cell = frame.grid[col, row]
+        if (cell.isContinuation) continue
+        expectedGrid[col, row] = if (col == 1 && row == 0) cell.copy(grapheme = "\uFFFD") else cell
+      }
+    }
+    val expectedPng =
+      AnsiToPngRenderer.renderToPng(
+        TerminalFrame(expectedGrid.snapshot(), frame.graphicsLayers, frame.cursor),
+        TerminalTheme.DARK,
+        10,
+        20,
+      )
+    assertThat(png).isEqualTo(expectedPng)
   }
 
   private fun decodeBitmap(png: ByteArray, block: (Bitmap) -> Unit) {
