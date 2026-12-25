@@ -2,6 +2,7 @@ package codes.ingram.rcli.conformance.tier2
 
 import androidx.compose.remote.core.CoreDocument
 import androidx.compose.remote.core.operations.layout.Component
+import java.util.Collections
 import java.util.Locale
 import kotlin.math.abs
 
@@ -78,6 +79,41 @@ object LayoutTreeDumper {
     val lines = ArrayList<String>()
     appendFormattedNode(root, lines)
     return lines.joinToString("\n")
+  }
+
+  /**
+   * Parses a canonical multi-line layout dump produced by [format], [dump], or
+   * `DocumentInspector.dumpLayoutTree` back into an immutable [LayoutNode] tree.
+   *
+   * Returns `null` for an empty string `""`. Rejects malformed lines, `\r` line endings, odd/tab
+   * indentation, skipped depth levels, multiple roots, out-of-range IDs, invalid visibility names,
+   * and non-canonical coordinate tokens with [IllegalArgumentException].
+   */
+  fun parse(dump: String): LayoutNode? {
+    if (dump.isEmpty()) return null
+    require(!dump.contains('\r')) { "Canonical layout dump must use LF line endings" }
+    val stack = ArrayDeque<ParsedNode>()
+    fun collapseOne() {
+      val top = stack.removeLast()
+      val built = top.node.copy(children = Collections.unmodifiableList(top.children))
+      stack.last().children.add(built)
+    }
+    for ((index, line) in dump.split('\n').withIndex()) {
+      val lineNumber = index + 1
+      val parsed = parseLayoutLine(line, lineNumber)
+      if (index == 0) {
+        require(parsed.node.depth == 0) { "Line 1 must have depth 0, was ${parsed.node.depth}" }
+      } else {
+        require(parsed.node.depth in 1..stack.size) {
+          "Line $lineNumber has invalid depth ${parsed.node.depth} (expected 1..${stack.size})"
+        }
+        while (stack.size > parsed.node.depth) collapseOne()
+      }
+      stack.addLast(parsed)
+    }
+    while (stack.size > 1) collapseOne()
+    val root = stack.removeLast()
+    return root.node.copy(children = Collections.unmodifiableList(root.children))
   }
 
   /**
@@ -292,5 +328,55 @@ private fun formatFloat(value: Float): String =
     else -> {
       val formatted = String.format(Locale.ROOT, "%.1f", normalizeZero(value))
       if (formatted == "-0.0") "0.0" else formatted
+    }
+  }
+
+private val LAYOUT_LINE_REGEX =
+  Regex(
+    "^LAYOUT id=(-?\\d+) type=(\\S+) x=(\\S+) y=(\\S+) w=(\\S+) h=(\\S+) " +
+      "vis=(VISIBLE|INVISIBLE|GONE)$",
+  )
+
+private val FINITE_FLOAT_REGEX = Regex("^-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$")
+
+private class ParsedNode(val node: LayoutNode) {
+  val children: ArrayList<LayoutNode> = ArrayList()
+}
+
+private fun parseLayoutLine(line: String, lineNumber: Int): ParsedNode {
+  var spaces = 0
+  while (spaces < line.length && line[spaces] == ' ') spaces++
+  require(spaces < line.length) { "Line $lineNumber in layout dump must not be blank" }
+  require(spaces % 2 == 0) { "Line $lineNumber has odd indentation ($spaces spaces)" }
+  val body = line.substring(spaces)
+  val m =
+    requireNotNull(LAYOUT_LINE_REGEX.matchEntire(body)) {
+      "Line $lineNumber does not match canonical layout dump syntax: '$body'"
+    }
+  val id = requireNotNull(m.groupValues[1].toIntOrNull()) { "Line $lineNumber has invalid id" }
+  return ParsedNode(
+    LayoutNode(
+      id = id,
+      type = m.groupValues[2],
+      depth = spaces / 2,
+      x = parseCoordinate(m.groupValues[3], "x", lineNumber),
+      y = parseCoordinate(m.groupValues[4], "y", lineNumber),
+      width = parseCoordinate(m.groupValues[5], "w", lineNumber),
+      height = parseCoordinate(m.groupValues[6], "h", lineNumber),
+      visibility = LayoutVisibility.valueOf(m.groupValues[7]),
+    ),
+  )
+}
+
+private fun parseCoordinate(token: String, field: String, lineNumber: Int): Float =
+  when (token) {
+    "NaN" -> Float.NaN
+    "Infinity" -> Float.POSITIVE_INFINITY
+    "-Infinity" -> Float.NEGATIVE_INFINITY
+    else -> {
+      require(FINITE_FLOAT_REGEX.matches(token)) { "Line $lineNumber invalid $field='$token'" }
+      val parsed = token.toFloatOrNull()
+      require(parsed != null && parsed.isFinite()) { "Line $lineNumber overflow $field='$token'" }
+      normalizeZero(parsed)
     }
   }
