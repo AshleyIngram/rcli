@@ -66,25 +66,18 @@ internal class FixedCellReferencePaintContext(
     flags: Int,
   ): RcPlatformServices.ComputedTextLayout? {
     val slice = getText(textId)?.let { safeSlice(it, start, end) } ?: return null
-    val invalidWidth = maxWidth.isNaN() || maxWidth <= 0f
-    if (slice.isEmpty() || maxLines <= 0 || invalidWidth) {
+    if (slice.isEmpty() || maxLines <= 0) {
       return FixedCellComputedTextLayout(0f, 0f, 0)
     }
-    val maxCols =
-      if (maxWidth == Float.POSITIVE_INFINITY) {
-        Int.MAX_VALUE
-      } else {
-        floor(maxWidth.toDouble() / metrics.cellPixelWidth.toDouble())
-          .coerceIn(0.0, Int.MAX_VALUE.toDouble())
-          .toInt()
-      }
-    if (maxCols == 0) return FixedCellComputedTextLayout(0f, 0f, 0)
-
-    val normalized = slice.replace("\r\n", "\n").replace('\r', '\n')
-    val lineWidths = measureWrappedLineWidths(normalized, maxCols, maxLines, overflow)
-    val visibleLines = lineWidths.size.coerceAtMost(maxLines)
-    val widthPx = saturatePx(lineWidths.maxOrNull() ?: 0, metrics.cellPixelWidth)
-    val heightPx = saturatePx(visibleLines, metrics.cellPixelHeight)
+    val lineHeightPx =
+      resolveLineHeightPx(metrics.cellPixelHeight, lineHeightMultiplier, lineHeightAdd)
+    val maxCols = resolveMaxColumns(maxWidth, metrics.cellPixelWidth)
+    val normalized = slice.replace("\r\n", "\n")
+    val lines = layoutLogicalLines(normalized, maxCols, maxLines, overflow)
+    val widthCells = lines.maxOfOrNull { line -> line.sumOf { it.width } } ?: 0
+    val widthPx = saturatePx(widthCells, metrics.cellPixelWidth)
+    val heightPx = saturatePx(lines.size, lineHeightPx)
+    val visibleLines = resolveVisibleLineCount(lines.size, maxLines, maxHeight, lineHeightPx)
     return FixedCellComputedTextLayout(widthPx, heightPx, visibleLines)
   }
 
@@ -206,14 +199,65 @@ private class FixedCellComputedTextLayout(
 
 private data class CellCluster(val width: Int, val isWhitespace: Boolean)
 
+private const val FLOAT_EXACT_INT_LIMIT = 1 shl 24
 private const val ZERO_WIDTH_SPACE = 0x200B
 private const val ZERO_WIDTH_JOINER = 0x200D
 private const val COMBINING_ENCLOSING_KEYCAP = 0x20E3
 private const val VARIATION_SELECTOR_TEXT = 0xFE0E
 private const val VARIATION_SELECTOR_EMOJI = 0xFE0F
 
+private val ELLIPSIS_CLUSTER = CellCluster(width = 1, isWhitespace = false)
+
 private fun saturatePx(count: Int, unitPx: Float): Float =
   (count.toDouble() * unitPx.toDouble()).coerceAtMost(Float.MAX_VALUE.toDouble()).toFloat()
+
+private fun resolveLineHeightPx(cellPixelHeight: Float, multiplier: Float, add: Float): Float {
+  val safeMult = if (multiplier.isFinite() && multiplier > 0f) multiplier else 1f
+  val safeAdd = if (add.isFinite()) add else 0f
+  return (cellPixelHeight.toDouble() * safeMult.toDouble() + safeAdd.toDouble())
+    .coerceIn(cellPixelHeight.toDouble(), Float.MAX_VALUE.toDouble())
+    .toFloat()
+}
+
+private fun resolveMaxColumns(maxWidthPx: Float, cellPixelWidth: Float): Int {
+  if (maxWidthPx.isNaN() || maxWidthPx <= 0f) return 0
+  if (maxWidthPx.isInfinite()) return Int.MAX_VALUE
+  val cols =
+    floor(maxWidthPx.toDouble() / cellPixelWidth.toDouble())
+      .coerceIn(0.0, Int.MAX_VALUE.toDouble())
+      .toInt()
+  return if (cols < FLOAT_EXACT_INT_LIMIT && saturatePx(cols + 1, cellPixelWidth) <= maxWidthPx) {
+    cols + 1
+  } else {
+    cols
+  }
+}
+
+private fun resolveVisibleLineCount(
+  lineCount: Int,
+  maxLines: Int,
+  maxHeightPx: Float,
+  lineHeightPx: Float,
+): Int {
+  val clamped = minOf(lineCount, maxLines.coerceAtLeast(0))
+  if (clamped == 0 || maxHeightPx.isNaN() || maxHeightPx <= 0f) return 0
+  if (maxHeightPx.isInfinite()) return clamped
+  val fitByHeight =
+    floor(maxHeightPx.toDouble() / lineHeightPx.toDouble())
+      .coerceIn(0.0, clamped.toDouble())
+      .toInt()
+  val adjusted =
+    if (
+      fitByHeight < clamped &&
+        fitByHeight < FLOAT_EXACT_INT_LIMIT &&
+        saturatePx(fitByHeight + 1, lineHeightPx) <= maxHeightPx
+    ) {
+      fitByHeight + 1
+    } else {
+      fitByHeight
+    }
+  return minOf(clamped, adjusted)
+}
 
 private fun safeSlice(text: String, start: Int, end: Int): String {
   val safeStart = start.coerceIn(0, text.length)
@@ -223,59 +267,131 @@ private fun safeSlice(text: String, start: Int, end: Int): String {
 
 private fun displayWidth(text: String): Int = segmentClusters(text).sumOf { it.width }
 
-private fun measureWrappedLineWidths(
+private fun isEllipsisOverflow(overflow: Int): Boolean =
+  overflow == CoreText.OVERFLOW_ELLIPSIS ||
+    overflow == CoreText.OVERFLOW_START_ELLIPSIS ||
+    overflow == CoreText.OVERFLOW_MIDDLE_ELLIPSIS
+
+private fun layoutLogicalLines(
   normalizedText: String,
   maxCols: Int,
   maxLines: Int,
   overflow: Int,
-): List<Int> {
+): List<List<CellCluster>> {
   val paragraphs = normalizedText.split('\n')
-  if (maxLines == 1) {
-    return listOf(measureSingleLineWidth(paragraphs, maxCols, overflow))
-  }
-  val widths = ArrayList<Int>()
+  if (maxLines == 1) return listOf(layoutSingleLine(paragraphs, maxCols, overflow))
+  val allLines = ArrayList<List<CellCluster>>()
   for (paragraph in paragraphs) {
-    for (lineWidth in wrapParagraphWidths(segmentClusters(paragraph), maxCols)) {
-      widths.add(lineWidth)
-      if (widths.size >= maxLines) return widths
-    }
+    allLines.addAll(wrapParagraph(segmentClusters(paragraph), maxCols, overflow))
   }
-  return widths
+  if (allLines.size <= maxLines) return allLines
+  return truncateExcessLines(allLines, maxLines, maxCols, overflow)
 }
 
-private fun measureSingleLineWidth(paragraphs: List<String>, maxCols: Int, overflow: Int): Int {
+private fun layoutSingleLine(
+  paragraphs: List<String>,
+  maxCols: Int,
+  overflow: Int,
+): List<CellCluster> {
+  val hasMore = paragraphs.size > 1
   val target =
-    if (paragraphs.size > 1 && overflow == CoreText.OVERFLOW_START_ELLIPSIS) paragraphs.last()
+    if (hasMore && overflow == CoreText.OVERFLOW_START_ELLIPSIS) paragraphs.last()
     else paragraphs.first()
   val clusters = segmentClusters(target)
-  val totalWidth = clusters.sumOf { it.width }
-  val overflows = paragraphs.size > 1 || (maxCols != Int.MAX_VALUE && totalWidth > maxCols)
-  if (!overflows || overflow == CoreText.OVERFLOW_VISIBLE) return totalWidth
-  val isEllipsis =
-    overflow == CoreText.OVERFLOW_ELLIPSIS ||
-      overflow == CoreText.OVERFLOW_START_ELLIPSIS ||
-      overflow == CoreText.OVERFLOW_MIDDLE_ELLIPSIS
-  if (isEllipsis) {
-    if (maxCols == 1) return 1
-    return takePrefixWidth(clusters, if (maxCols == Int.MAX_VALUE) Int.MAX_VALUE else maxCols - 1) +
-      1
-  }
-  return takePrefixWidth(clusters, maxCols)
+  if (maxCols == 0 && overflow != CoreText.OVERFLOW_VISIBLE) return emptyList()
+  val exceedsWidth = maxCols != Int.MAX_VALUE && clusters.sumOf { it.width } > maxCols
+  if ((!hasMore && !exceedsWidth) || overflow == CoreText.OVERFLOW_VISIBLE) return clusters
+  return applyOverflowClusters(clusters, maxCols, overflow)
 }
 
-private fun takePrefixWidth(clusters: List<CellCluster>, maxCols: Int): Int {
+private fun truncateExcessLines(
+  allLines: List<List<CellCluster>>,
+  maxLines: Int,
+  maxCols: Int,
+  overflow: Int,
+): List<List<CellCluster>> {
+  if (overflow == CoreText.OVERFLOW_START_ELLIPSIS) {
+    val tail = allLines.takeLast(maxLines).toMutableList()
+    tail[0] = applyOverflowClusters(tail[0], maxCols, overflow)
+    return tail
+  }
+  val kept = allLines.take(maxLines).toMutableList()
+  if (overflow == CoreText.OVERFLOW_ELLIPSIS || overflow == CoreText.OVERFLOW_MIDDLE_ELLIPSIS) {
+    kept[kept.lastIndex] = applyOverflowClusters(kept.last(), maxCols, overflow)
+  }
+  return kept
+}
+
+private fun applyOverflowClusters(
+  clusters: List<CellCluster>,
+  maxCols: Int,
+  overflow: Int,
+): List<CellCluster> {
+  if (overflow == CoreText.OVERFLOW_VISIBLE) return clusters
+  if (maxCols <= 0) return emptyList()
+  if (!isEllipsisOverflow(overflow)) return takePrefixClusters(clusters, maxCols)
+  if (maxCols == 1) return listOf(ELLIPSIS_CLUSTER)
+  val budget = if (maxCols == Int.MAX_VALUE) Int.MAX_VALUE else maxCols - 1
+  return when (overflow) {
+    CoreText.OVERFLOW_ELLIPSIS -> takePrefixClusters(clusters, budget) + ELLIPSIS_CLUSTER
+    CoreText.OVERFLOW_START_ELLIPSIS ->
+      listOf(ELLIPSIS_CLUSTER) + takeSuffixClusters(clusters, budget)
+    CoreText.OVERFLOW_MIDDLE_ELLIPSIS -> ellipsizeMiddleClusters(clusters, maxCols)
+    else -> takePrefixClusters(clusters, maxCols)
+  }
+}
+
+private fun takePrefixClusters(clusters: List<CellCluster>, maxCols: Int): List<CellCluster> {
+  if (maxCols <= 0) return emptyList()
+  val result = ArrayList<CellCluster>()
   var width = 0
   for (cluster in clusters) {
     if (width + cluster.width > maxCols) break
+    result.add(cluster)
     width += cluster.width
   }
-  return width
+  return result
 }
 
-private fun wrapParagraphWidths(clusters: List<CellCluster>, maxCols: Int): List<Int> {
-  if (clusters.isEmpty()) return listOf(0)
-  if (maxCols == Int.MAX_VALUE) return listOf(clusters.sumOf { it.width })
-  val acc = ParagraphWidthAccumulator(maxCols)
+private fun takeSuffixClusters(
+  clusters: List<CellCluster>,
+  maxCols: Int,
+  minIndex: Int = 0,
+): List<CellCluster> {
+  if (maxCols <= 0) return emptyList()
+  val reversed = ArrayList<CellCluster>()
+  var width = 0
+  for (i in clusters.lastIndex downTo minIndex) {
+    val cluster = clusters[i]
+    if (width + cluster.width > maxCols) break
+    reversed.add(cluster)
+    width += cluster.width
+  }
+  return reversed.asReversed()
+}
+
+private fun ellipsizeMiddleClusters(clusters: List<CellCluster>, maxCols: Int): List<CellCluster> {
+  if (maxCols == Int.MAX_VALUE) return clusters + ELLIPSIS_CLUSTER
+  if (clusters.sumOf { it.width } <= maxCols) {
+    return takePrefixClusters(clusters, maxCols - 1) + ELLIPSIS_CLUSTER
+  }
+  val remaining = maxCols - 1
+  val prefix = takePrefixClusters(clusters, (remaining + 1) / 2)
+  val suffix =
+    takeSuffixClusters(clusters, remaining - prefix.sumOf { it.width }, minIndex = prefix.size)
+  return prefix + ELLIPSIS_CLUSTER + suffix
+}
+
+private fun wrapParagraph(
+  clusters: List<CellCluster>,
+  maxCols: Int,
+  overflow: Int,
+): List<List<CellCluster>> {
+  if (clusters.isEmpty() || maxCols == Int.MAX_VALUE) return listOf(clusters)
+  if (maxCols == 0) {
+    return if (overflow == CoreText.OVERFLOW_VISIBLE) listOf(clusters) else listOf(emptyList())
+  }
+  val acc = ParagraphLineAccumulator(maxCols, overflow)
   var idx = 0
   while (idx < clusters.size) {
     val isSpace = clusters[idx].isWhitespace
@@ -285,74 +401,123 @@ private fun wrapParagraphWidths(clusters: List<CellCluster>, maxCols: Int): List
       runWidth += clusters[idx].width
       idx++
     }
-    if (isSpace) acc.addSpace(runWidth) else acc.addWord(clusters, runStart, idx, runWidth)
+    val run = clusters.subList(runStart, idx)
+    if (isSpace) acc.addSpace(run, runWidth) else acc.addWord(run, runWidth)
   }
   return acc.finish()
 }
 
-private class ParagraphWidthAccumulator(private val maxCols: Int) {
-  private val lines = ArrayList<Int>()
+private class ParagraphLineAccumulator(
+  private val maxCols: Int,
+  private val overflow: Int,
+) {
+  private val isEllipsis = isEllipsisOverflow(overflow)
+  private val lines = ArrayList<List<CellCluster>>()
+  private var line = ArrayList<CellCluster>()
   private var lineWidth = 0
-  private var hasLine = false
-  private var pendingSpace = 0
-  private var hasPendingSpace = false
+  private var pendingSpace = ArrayList<CellCluster>()
+  private var pendingWidth = 0
+  private var afterDroppedWide = false
+  private var wideEllipsisEmitted = false
 
-  fun addSpace(width: Int) {
-    pendingSpace += width
-    hasPendingSpace = true
+  fun addSpace(clusters: List<CellCluster>, width: Int) {
+    pendingSpace.addAll(clusters)
+    pendingWidth += width
   }
 
-  fun addWord(clusters: List<CellCluster>, start: Int, end: Int, wordWidth: Int) {
-    val canPrependSpace = hasLine || lines.isEmpty()
-    if (canPrependSpace && lineWidth + pendingSpace + wordWidth <= maxCols) {
-      lineWidth += pendingSpace + wordWidth
-      hasLine = true
+  fun addWord(clusters: List<CellCluster>, wordWidth: Int) {
+    if (wordWidth == 0 && afterDroppedWide && lineWidth == 0) {
       clearPendingSpace()
       return
     }
-    flushLine()
+    val canPrependSpace = line.isNotEmpty() || (lines.isEmpty() && !afterDroppedWide)
+    if (canPrependSpace && lineWidth + pendingWidth + wordWidth <= maxCols) {
+      line.addAll(pendingSpace)
+      line.addAll(clusters)
+      lineWidth += pendingWidth + wordWidth
+      clearPendingSpace()
+      if (lineWidth > 0) resetWideDropFlags()
+      return
+    }
+    if (lineWidth > 0 || !startsWithUnrenderable(clusters)) flushLine() else line.clear()
     clearPendingSpace()
     if (wordWidth <= maxCols) {
+      line.addAll(clusters)
       lineWidth = wordWidth
-      hasLine = true
+      if (wordWidth > 0) resetWideDropFlags()
     } else {
-      appendOversizedWord(clusters, start, end)
+      appendOversizedWord(clusters)
     }
   }
 
-  fun finish(): List<Int> {
-    if (hasLine) {
-      if (hasPendingSpace && lineWidth + pendingSpace <= maxCols) lineWidth += pendingSpace
-      flushLine()
-    } else if (hasPendingSpace && lines.isEmpty()) {
-      lines.add(minOf(pendingSpace, maxCols))
+  fun finish(): List<List<CellCluster>> {
+    if (line.isNotEmpty()) {
+      if (pendingSpace.isNotEmpty() && lineWidth + pendingWidth <= maxCols) {
+        line.addAll(pendingSpace)
+      }
+      lines.add(line)
+    } else if (pendingSpace.isNotEmpty() && lines.isEmpty() && !afterDroppedWide) {
+      val spaceLine =
+        if (overflow != CoreText.OVERFLOW_VISIBLE && pendingWidth > maxCols) {
+          applyOverflowClusters(pendingSpace, maxCols, overflow)
+        } else {
+          pendingSpace
+        }
+      lines.add(spaceLine)
     }
-    return lines.ifEmpty { listOf(0) }
+    return lines.ifEmpty { listOf(emptyList()) }
   }
 
-  private fun appendOversizedWord(clusters: List<CellCluster>, start: Int, end: Int) {
-    for (c in start until end) {
-      val w = clusters[c].width
-      if (w > maxCols) {
-        flushLine()
-      } else {
-        if (hasLine && lineWidth + w > maxCols) flushLine()
-        lineWidth += w
-        hasLine = true
+  private fun appendOversizedWord(clusters: List<CellCluster>) {
+    for (cluster in clusters) {
+      when {
+        cluster.width > maxCols -> handleUnrenderableCluster(cluster)
+        cluster.width == 0 -> if (!afterDroppedWide || lineWidth > 0) line.add(cluster)
+        else -> {
+          if (lineWidth + cluster.width > maxCols) flushLine()
+          line.add(cluster)
+          lineWidth += cluster.width
+          resetWideDropFlags()
+        }
       }
     }
   }
 
+  private fun handleUnrenderableCluster(cluster: CellCluster) {
+    if (overflow == CoreText.OVERFLOW_VISIBLE) {
+      if (lineWidth > 0) flushLine()
+      line.add(cluster)
+      lineWidth += cluster.width
+      resetWideDropFlags()
+      return
+    }
+    if (lineWidth > 0) flushLine() else line.clear()
+    afterDroppedWide = true
+    if (isEllipsis && maxCols >= 1 && !wideEllipsisEmitted) {
+      lines.add(listOf(ELLIPSIS_CLUSTER))
+      wideEllipsisEmitted = true
+    }
+  }
+
+  private fun startsWithUnrenderable(clusters: List<CellCluster>): Boolean =
+    overflow != CoreText.OVERFLOW_VISIBLE &&
+      (clusters.firstOrNull { it.width > 0 }?.width ?: 0) > maxCols
+
   private fun flushLine() {
-    if (!hasLine) return
-    lines.add(lineWidth)
+    if (line.isEmpty()) return
+    lines.add(line)
+    line = ArrayList()
     lineWidth = 0
-    hasLine = false
   }
 
   private fun clearPendingSpace() {
-    pendingSpace = 0
-    hasPendingSpace = false
+    pendingSpace = ArrayList()
+    pendingWidth = 0
+  }
+
+  private fun resetWideDropFlags() {
+    afterDroppedWide = false
+    wideEllipsisEmitted = false
   }
 }
 
@@ -431,25 +596,25 @@ private fun consumeZwjTarget(
   afterZwj: Int,
   base: Int,
   flags: ClusterFlags,
-): Int {
-  if (afterZwj >= text.length) return afterZwj
+): Int? {
+  if (afterZwj >= text.length) return null
   val joined = text.codePointAt(afterZwj)
-  if (!isEmojiCapable(base) || !isEmojiCapable(joined)) return afterZwj
+  if (!isEmojiCapable(base) || !isEmojiCapable(joined)) return null
   flags.hasZwj = true
   if (isWideCodePoint(joined)) flags.hasWide = true
   return afterZwj + Character.charCount(joined)
 }
 
+private fun isKeycapBase(cp: Int): Boolean =
+  cp == '#'.code || cp == '*'.code || cp in '0'.code..'9'.code
+
 private fun resolveClusterWidth(base: Int, flags: ClusterFlags): Int {
-  val keycapBase = base == '#'.code || base == '*'.code || base in '0'.code..'9'.code
-  val emojiWide =
-    flags.isRegionalPair ||
-      (flags.hasZwj && flags.hasWide) ||
-      (flags.hasEmojiVs && isEmojiCapable(base))
+  val emojiCapableBase = isEmojiCapable(base)
   return when {
-    flags.hasTextVs && !flags.hasZwj -> 1
-    flags.hasKeycap && keycapBase -> 2
-    emojiWide || flags.hasWide -> 2
+    flags.hasKeycap && isKeycapBase(base) -> 2
+    flags.isRegionalPair -> 2
+    flags.hasTextVs && emojiCapableBase && !flags.hasZwj -> 1
+    flags.hasZwj || flags.hasWide || (flags.hasEmojiVs && emojiCapableBase) -> 2
     else -> 1
   }
 }
@@ -472,7 +637,40 @@ private fun isClusterExtendingMark(cp: Int): Boolean {
 }
 
 private fun isEmojiCapable(cp: Int): Boolean =
-  isWideCodePoint(cp) || cp in 0x203C..0x3299 || cp in 0x1F000..0x1FAFF
+  when (cp) {
+    0x00A9,
+    0x00AE,
+    0x203C,
+    0x2049,
+    0x2122,
+    0x2139,
+    in 0x2194..0x2199,
+    in 0x21A9..0x21AA,
+    in 0x231A..0x231B,
+    0x2328,
+    0x23CF,
+    in 0x23E9..0x23F3,
+    in 0x23F8..0x23FA,
+    0x24C2,
+    in 0x25AA..0x25AB,
+    0x25B6,
+    0x25C0,
+    in 0x25FB..0x25FE,
+    in 0x2600..0x27BF,
+    in 0x2934..0x2935,
+    in 0x2B05..0x2B07,
+    in 0x2B1B..0x2B1C,
+    0x2B50,
+    0x2B55,
+    0x3030,
+    0x303D,
+    0x3297,
+    0x3299,
+    in 0x1F000..0x1F1E5,
+    in 0x1F200..0x1F3FA,
+    in 0x1F400..0x1FAFF -> true
+    else -> false
+  }
 
 private fun isWideCodePoint(cp: Int): Boolean =
   cp >= 0x1100 && (isWideEastAsianBlock(cp) || isDefaultWideSymbol(cp))
