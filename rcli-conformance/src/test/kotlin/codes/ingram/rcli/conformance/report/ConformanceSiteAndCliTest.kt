@@ -2,6 +2,7 @@ package codes.ingram.rcli.conformance.report
 
 import codes.ingram.rcli.conformance.schema.OperationSchemaEntry
 import codes.ingram.rcli.core.profile.SupportLevel
+import codes.ingram.rcli.core.surface.TerminalMetrics
 import com.google.common.truth.Truth.assertThat
 import java.nio.file.Files
 import java.nio.file.Path
@@ -13,56 +14,7 @@ import org.junit.jupiter.api.io.TempDir
 class ConformanceSiteAndCliTest {
   @Test
   fun generateSite_xssInputsAndFrenchLocale_escapesHtmlUnionsAndFormats(@TempDir tempDir: Path) {
-    val xssOp = OperationSchemaEntry(id = 1, name = "<script>alert(1)</script>", category = "A & B")
-    val kittyOnlyOp = OperationSchemaEntry(id = 2, name = "KittyOnlyOp", category = "Kitty")
-    val report =
-      ConformanceReport(
-        schemaVersion = "1.0.0",
-        remoteComposeApiLevel = 8,
-        remoteComposeArtifactVersion = "1.0.0-alpha26",
-        gitSha = "abc\"123",
-        generatedAtIso = "2026-12-22T00:00:00Z",
-        totalSchemaOpcodes = 2,
-        profiles =
-          listOf(
-            ProfileConformanceSummary(
-              profileId = "standard",
-              supportedCount = 1,
-              approximatedCount = 0,
-              unsupportedCount = 1,
-              opcodes =
-                listOf(
-                  OpcodeStatusEntry(
-                    id = xssOp.id,
-                    name = xssOp.name,
-                    category = xssOp.category,
-                    upstreamProfiles = emptyList(),
-                    supportLevel = SupportLevel.SUPPORTED,
-                  ),
-                ),
-            ),
-            ProfileConformanceSummary(
-              profileId = "kitty",
-              supportedCount = 1,
-              approximatedCount = 0,
-              unsupportedCount = 1,
-              opcodes =
-                listOf(
-                  OpcodeStatusEntry(
-                    id = kittyOnlyOp.id,
-                    name = kittyOnlyOp.name,
-                    category = kittyOnlyOp.category,
-                    upstreamProfiles = emptyList(),
-                    supportLevel = SupportLevel.SUPPORTED,
-                  ),
-                ),
-            ),
-          ),
-        tiers =
-          listOf(
-            TierSummary("Tier <0>", "Schema & Audit", passed = 2, total = 2, status = "ACTIVE"),
-          ),
-      )
+    val report = xssSiteReport()
 
     val previousLocale = Locale.getDefault()
     Locale.setDefault(Locale.FRANCE)
@@ -74,19 +26,67 @@ class ConformanceSiteAndCliTest {
 
     assertThat(Files.isRegularFile(tempDir.resolve("conformance-report.json"))).isTrue()
     assertThat(Files.isRegularFile(tempDir.resolve("CONFORMANCE_MATRIX.md"))).isTrue()
-    assertThat(Files.isRegularFile(tempDir.resolve("screenshots/wave0-terminal-preview.png")))
-      .isTrue()
 
     val html = Files.readString(tempDir.resolve("index.html"))
+    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS) {
+      assertThat(Files.isRegularFile(tempDir.resolve("screenshots").resolve(spec.fileName)))
+        .isTrue()
+      assertThat(html).contains("src=\"screenshots/${spec.fileName}\"")
+    }
     assertThat(html).contains("&lt;script&gt;alert(1)&lt;/script&gt;")
     assertThat(html).contains("A &amp; B")
     assertThat(html).contains("abc&quot;123")
     assertThat(html).contains("Tier &lt;0&gt;")
     assertThat(html).contains("Schema &amp; Audit")
+    assertThat(html).contains("<span class=\"badge SUPPORTED\">ACTIVE</span>")
+    assertThat(html).contains("<span class=\"badge FAIL\">FAIL (1 failed)</span>")
+    assertThat(html).contains("<span class=\"badge UNSUPPORTED\">PENDING (Wave 3)</span>")
     assertThat(html).contains("KittyOnlyOp")
     assertThat(html).contains("50.0%")
     assertThat(html).doesNotContain("50,0%")
     assertThat(html).doesNotContain("<script>alert(1)</script>")
+  }
+
+  @Test
+  fun renderHtml_previewXssEmptyAndDuplicates_escapesOmitsAndRejects() {
+    val report =
+      ConformanceReport(
+        schemaVersion = "1.0.0",
+        remoteComposeApiLevel = 8,
+        remoteComposeArtifactVersion = "1.0.0-alpha26",
+        gitSha = "abc123",
+        generatedAtIso = "2026-12-22T00:00:00Z",
+        totalSchemaOpcodes = 0,
+        profiles = emptyList(),
+        tiers =
+          listOf(
+            TierSummary("Tier 1", "State Trace", passed = 1, total = 2, status = "FAIL (1 failed)"),
+            TierSummary("Tier 3", "Visual Parity", passed = 0, total = 0, status = "PENDING"),
+          ),
+      )
+    val xssPreview =
+      StandardPreviewSpec(
+        id = "xss",
+        fixtureId = "c_text",
+        title = "<img src=x onerror=alert(1)>",
+        fileName = "xss-preview.png",
+        metrics = TerminalMetrics(columns = 20, rows = 8),
+      )
+
+    val xssHtml = ConformanceSiteGenerator.renderHtml(report, listOf(xssPreview))
+    assertThat(xssHtml).contains("&lt;img src=x onerror=alert(1)&gt;")
+    assertThat(xssHtml).doesNotContain("<img src=x")
+    assertThat(xssHtml).contains("<span class=\"badge FAIL\">FAIL (1 failed)</span>")
+    assertThat(xssHtml).contains("<span class=\"badge UNSUPPORTED\">PENDING</span>")
+
+    val emptyPreviewHtml = ConformanceSiteGenerator.renderHtml(report, emptyList())
+    assertThat(emptyPreviewHtml).doesNotContain("class=\"previews\"")
+    assertThat(emptyPreviewHtml).doesNotContain("<img ")
+
+    val dupPreview = xssPreview.copy(id = "xss2", title = "Second")
+    assertFailsWith<IllegalArgumentException> {
+      ConformanceSiteGenerator.renderHtml(report, listOf(xssPreview, dupPreview))
+    }
   }
 
   @Test
@@ -99,6 +99,19 @@ class ConformanceSiteAndCliTest {
     main(arrayOf("report", reportDir.toString(), "sha111"))
     val reportJson = reportDir.resolve("conformance-report.json")
     assertThat(Files.isRegularFile(reportJson)).isTrue()
+    val liveReport = checkNotNull(ConformanceDiffTool.readReportOrNull(reportJson))
+    val standard = liveReport.profiles.first { it.profileId == "standard" }
+    assertThat(standard.supportedCount).isEqualTo(113)
+    assertThat(standard.approximatedCount).isEqualTo(45)
+    assertThat(standard.unsupportedCount).isEqualTo(16)
+    val tiers = liveReport.tiers.associateBy { it.tierId }
+    assertThat(tiers.getValue("Tier 0").passed).isEqualTo(184)
+    assertThat(tiers.getValue("Tier 1").passed).isEqualTo(81)
+    assertThat(tiers.getValue("Tier 2").passed).isEqualTo(81)
+    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS) {
+      assertThat(Files.isRegularFile(reportDir.resolve("screenshots").resolve(spec.fileName)))
+        .isTrue()
+    }
 
     main(arrayOf("diff", "", reportJson.toString(), diffNoBase.toString()))
     assertThat(Files.readString(diffNoBase)).contains("No `main` baseline report published yet")
@@ -108,7 +121,12 @@ class ConformanceSiteAndCliTest {
       .contains("Comparing `sha111` against baseline `sha111`")
 
     main(arrayOf("site", siteDir.toString(), "sha111"))
-    assertThat(Files.isRegularFile(siteDir.resolve("index.html"))).isTrue()
+    val siteHtml = Files.readString(siteDir.resolve("index.html"))
+    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS) {
+      assertThat(Files.isRegularFile(siteDir.resolve("screenshots").resolve(spec.fileName)))
+        .isTrue()
+      assertThat(siteHtml).contains("screenshots/${spec.fileName}")
+    }
 
     // Negative controls: missing explicit baseline and unknown subcommand must fail fast.
     val missingBaseline = tempDir.resolve("does-not-exist.json")
@@ -118,5 +136,65 @@ class ConformanceSiteAndCliTest {
       )
     }
     assertFailsWith<IllegalArgumentException> { main(arrayOf("bogus")) }
+  }
+
+  private fun xssSiteReport(): ConformanceReport {
+    val xssOp = OperationSchemaEntry(id = 1, name = "<script>alert(1)</script>", category = "A & B")
+    val kittyOnlyOp = OperationSchemaEntry(id = 2, name = "KittyOnlyOp", category = "Kitty")
+    return ConformanceReport(
+      schemaVersion = "1.0.0",
+      remoteComposeApiLevel = 8,
+      remoteComposeArtifactVersion = "1.0.0-alpha26",
+      gitSha = "abc\"123",
+      generatedAtIso = "2026-12-22T00:00:00Z",
+      totalSchemaOpcodes = 2,
+      profiles =
+        listOf(
+          ProfileConformanceSummary(
+            profileId = "standard",
+            supportedCount = 1,
+            approximatedCount = 0,
+            unsupportedCount = 1,
+            opcodes =
+              listOf(
+                OpcodeStatusEntry(
+                  id = xssOp.id,
+                  name = xssOp.name,
+                  category = xssOp.category,
+                  upstreamProfiles = emptyList(),
+                  supportLevel = SupportLevel.SUPPORTED,
+                ),
+              ),
+          ),
+          ProfileConformanceSummary(
+            profileId = "kitty",
+            supportedCount = 1,
+            approximatedCount = 0,
+            unsupportedCount = 1,
+            opcodes =
+              listOf(
+                OpcodeStatusEntry(
+                  id = kittyOnlyOp.id,
+                  name = kittyOnlyOp.name,
+                  category = kittyOnlyOp.category,
+                  upstreamProfiles = emptyList(),
+                  supportLevel = SupportLevel.SUPPORTED,
+                ),
+              ),
+          ),
+        ),
+      tiers =
+        listOf(
+          TierSummary("Tier <0>", "Schema & Audit", passed = 2, total = 2, status = "ACTIVE"),
+          TierSummary("Tier 1", "State Trace", passed = 1, total = 2, status = "FAIL (1 failed)"),
+          TierSummary(
+            "Tier 3",
+            "Visual Parity",
+            passed = 0,
+            total = 0,
+            status = "PENDING (Wave 3)",
+          ),
+        ),
+    )
   }
 }

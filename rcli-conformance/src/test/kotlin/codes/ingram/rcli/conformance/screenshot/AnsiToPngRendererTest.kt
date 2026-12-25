@@ -15,6 +15,10 @@ import kotlin.math.abs
 import kotlin.test.assertFailsWith
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Image
+import org.jetbrains.skia.Paint
+import org.jetbrains.skia.PaintMode
+import org.jetbrains.skia.Rect
+import org.jetbrains.skia.Surface
 import org.junit.jupiter.api.Test
 
 class AnsiToPngRendererTest {
@@ -376,6 +380,109 @@ class AnsiToPngRendererTest {
     decodeBitmap(png) { bitmap ->
       assertThat(bitmap.width).isEqualTo(8194)
       assertThat(bitmap.height).isEqualTo(20)
+    }
+  }
+
+  @Test
+  fun renderToPng_brailleDotPatterns_rendersExactSubCellPositionsAndBlankWithoutTofu() {
+    // All 8 ISO/TR 11548-1 single-dot Braille chars plus blank U+2800 negative control.
+    val singleDots =
+      listOf(
+        '\u2801' to (0 to 0),
+        '\u2802' to (0 to 1),
+        '\u2804' to (0 to 2),
+        '\u2840' to (0 to 3),
+        '\u2808' to (1 to 0),
+        '\u2810' to (1 to 1),
+        '\u2820' to (1 to 2),
+        '\u2880' to (1 to 3),
+      )
+    val fg = TerminalColor.Rgb.of(240, 40, 20)
+    val bg = TerminalColor.Rgb.of(12, 16, 20)
+    val bgArgb = bg.argb
+    val grid = CellGrid(columns = singleDots.size + 1, rows = 1)
+    singleDots.forEachIndexed { col, (ch, _) ->
+      grid[col, 0] = Cell(ch.toString(), fg = fg, bg = bg)
+    }
+    grid[singleDots.size, 0] = Cell("\u2800", fg = fg, bg = bg)
+
+    val png = AnsiToPngRenderer.renderToPng(grid.snapshot(), TerminalTheme.DARK, 10, 20)
+    decodeBitmap(png) { bmp ->
+      singleDots.forEachIndexed { col, (_, activePos) ->
+        for (dotCol in 0..1) {
+          for (dotRow in 0..3) {
+            val px = col * 10 + dotCol * 5 + 2
+            val py = dotRow * 5 + 2
+            val color = bmp.getColor(px, py)
+            if (dotCol == activePos.first && dotRow == activePos.second) {
+              assertThat(red(color)).isGreaterThan(200)
+            } else {
+              assertThat(color).isEqualTo(bgArgb)
+            }
+          }
+        }
+      }
+      // Blank Braille U+2800 must leave every pixel in its cell exact background (zero tofu).
+      val blankLeft = singleDots.size * 10
+      assertThat(hasNonDefaultPixelInRegion(bmp, blankLeft, 0, blankLeft + 10, 20, bgArgb))
+        .isFalse()
+    }
+
+    // Dimmed full 8-dot U+28FF has uniform dimmed brightness across all 8 dot centers.
+    val dimGrid = CellGrid(columns = 1, rows = 1)
+    dimGrid[0, 0] = Cell("\u28FF", fg = fg, bg = bg, attrs = CellAttrs(dim = true))
+    val dimPng = AnsiToPngRenderer.renderToPng(dimGrid.snapshot(), TerminalTheme.DARK, 10, 20)
+    decodeBitmap(dimPng) { bmp ->
+      val dotReds = buildList {
+        for (dotCol in 0..1) {
+          for (dotRow in 0..3) {
+            add(red(bmp.getColor(dotCol * 5 + 2, dotRow * 5 + 2)))
+          }
+        }
+      }
+      assertThat(dotReds.min()).isIn(80..160)
+      assertThat(dotReds.max() - dotReds.min()).isAtMost(2)
+    }
+  }
+
+  @Test
+  fun tryDraw_brailleAndDegenerateBox_preservesPaintStateAndHandlesZeroSize() {
+    Surface.makeRasterN32Premul(20, 20).use { surface ->
+      Paint().use { paint ->
+        val sentinelColor = 0xFF112233.toInt()
+        val brailleFg = TerminalColor.Rgb.of(240, 40, 20).argb
+        paint.color = sentinelColor
+        paint.mode = PaintMode.STROKE
+        paint.isAntiAlias = false
+        assertThat(
+            BoxAndBlockGlyphPainter.tryDraw(
+              surface.canvas,
+              "\u28FF",
+              Rect.makeXYWH(0f, 0f, 10f, 20f),
+              brailleFg,
+              paint,
+            ),
+          )
+          .isTrue()
+        assertThat(paint.color).isEqualTo(sentinelColor)
+        assertThat(paint.mode).isEqualTo(PaintMode.STROKE)
+        assertThat(paint.isAntiAlias).isFalse()
+
+        // Degenerate zero/negative box is handled cleanly without throwing or leaking Paint state.
+        assertThat(
+            BoxAndBlockGlyphPainter.tryDraw(
+              surface.canvas,
+              "\u28FF",
+              Rect.makeXYWH(0f, 0f, 0f, 20f),
+              brailleFg,
+              paint,
+            ),
+          )
+          .isTrue()
+        assertThat(paint.color).isEqualTo(sentinelColor)
+        assertThat(paint.mode).isEqualTo(PaintMode.STROKE)
+        assertThat(paint.isAntiAlias).isFalse()
+      }
     }
   }
 

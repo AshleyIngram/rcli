@@ -9,10 +9,21 @@ import org.jetbrains.skia.PathBuilder
 import org.jetbrains.skia.Rect
 
 /**
- * Renders box-drawing (`─│┌┐└┘╭╮╰╯├┤┬┴┼`) and core block-element (`█▀▄▌▐`) glyphs geometrically
- * edge-to-edge across exact cell bounds so terminal borders and block graphics have zero seams.
+ * Renders box-drawing (`─│┌┐└┘╭╮╰╯├┤┬┴┼`), core block-element (`█▀▄▌▐`), and 2×4 Braille pattern
+ * (`U+2800..U+28FF`) glyphs geometrically across exact cell bounds so terminal borders, block
+ * graphics, and Braille vectors render crisply with zero seams or missing-glyph tofu boxes.
  */
 internal object BoxAndBlockGlyphPainter {
+  private const val BRAILLE_BASE: Int = 0x2800
+  private const val BRAILLE_END: Int = 0x28FF
+  private const val BRAILLE_DOT_COLS: Int = 2
+  private const val BRAILLE_DOT_ROWS: Int = 4
+  private const val BRAILLE_DOT_RADIUS_RATIO: Float = 0.35f
+
+  // ISO/TR 11548-1 bit layout matching BrailleCanvas: indexed by (dotCol shl 2) or dotRow.
+  private val BRAILLE_DOT_BITS: IntArray =
+    intArrayOf(0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80)
+
   /**
    * Attempts to draw [grapheme] geometrically inside [box] with [fgColor]. Returns `true` if
    * handled, or `false` if the caller should render [grapheme] with the monospace font.
@@ -21,7 +32,47 @@ internal object BoxAndBlockGlyphPainter {
     if (grapheme.length != 1) return false
     val ch = grapheme[0]
     if (tryDrawBlockElement(canvas, ch, box, fgColor, paint)) return true
+    if (tryDrawBraille(canvas, ch, box, fgColor, paint)) return true
     return tryDrawBoxLine(canvas, ch, box, fgColor, paint)
+  }
+
+  private fun tryDrawBraille(
+    canvas: Canvas,
+    ch: Char,
+    box: Rect,
+    fgColor: Int,
+    paint: Paint,
+  ): Boolean {
+    val code = ch.code
+    if (code !in BRAILLE_BASE..BRAILLE_END) return false
+    val mask = code - BRAILLE_BASE
+    if (mask == 0) return true
+
+    val subW = box.width / BRAILLE_DOT_COLS
+    val subH = box.height / BRAILLE_DOT_ROWS
+    val radius = min(subW, subH) * BRAILLE_DOT_RADIUS_RATIO
+    if (!radius.isFinite() || radius <= 0f) return true
+
+    val prevColor = paint.color
+    val prevMode = paint.mode
+    val prevAntiAlias = paint.isAntiAlias
+    try {
+      paint.color = fgColor
+      paint.mode = PaintMode.FILL
+      paint.isAntiAlias = true
+      for (idx in BRAILLE_DOT_BITS.indices) {
+        if ((mask and BRAILLE_DOT_BITS[idx]) != 0) {
+          val cx = box.left + ((idx shr 2) + 0.5f) * subW
+          val cy = box.top + ((idx and 3) + 0.5f) * subH
+          canvas.drawCircle(cx, cy, radius, paint)
+        }
+      }
+    } finally {
+      paint.color = prevColor
+      paint.mode = prevMode
+      paint.isAntiAlias = prevAntiAlias
+    }
+    return true
   }
 
   private fun tryDrawBlockElement(
