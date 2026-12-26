@@ -254,6 +254,62 @@ class ProbeResponseParserTest {
     assertThat(caps.cellPixelHeight).isEqualTo(20)
   }
 
+  @Test
+  fun feed_abortedApcWithDoubleEsc_rejectsApcAndRecoversForSubsequentCsi() {
+    val doubleEscSt = parse("\u001B_Gi=31;OK\u001B\u001B\\")
+    assertThat(doubleEscSt.da1Received).isFalse()
+    assertThat(doubleEscSt.buildCapabilities(AnsiLevel.TRUECOLOR).kittyGraphics).isFalse()
+
+    val tripleEscSt = parse("\u001B_Gi=31;OK\u001B\u001B\u001B\\")
+    assertThat(tripleEscSt.da1Received).isFalse()
+    assertThat(tripleEscSt.buildCapabilities(AnsiLevel.TRUECOLOR).kittyGraphics).isFalse()
+
+    val doubleEscThenDa1 = parse("\u001B_Gi=31;OK\u001B\u001B[?62;c")
+    assertThat(doubleEscThenDa1.da1Received).isTrue()
+    assertThat(doubleEscThenDa1.buildCapabilities(AnsiLevel.TRUECOLOR).kittyGraphics).isFalse()
+  }
+
+  @Test
+  fun feed_ignoredControlStringsContainingDa1Payload_doesNotTriggerDa1() {
+    val isolatedStrings =
+      listOf(
+        "\u001B]0;window ?62;c\u0007",
+        "\u001B]0;window [?62;c\u001B\\",
+        "\u001BP+q544e;?62;c\u001B\\",
+        "\u001B^private ?62;c\u001B\\",
+        "\u001BXsos ?62;c\u001B\\",
+      )
+    for (seq in isolatedStrings) {
+      val parser = parse(seq)
+      assertThat(parser.da1Received).isFalse()
+      assertThat(parser.buildCapabilities(AnsiLevel.ANSI16))
+        .isEqualTo(TerminalCapabilities(ansiLevel = AnsiLevel.ANSI16))
+    }
+
+    val sosAndPmBeforeDa1 = parse("\u001BXsos payload\u001B\\\u001B^pm payload\u001B\\\u001B[?62;c")
+    assertThat(sosAndPmBeforeDa1.da1Received).isTrue()
+  }
+
+  @Test
+  fun feed_subControlByteMidCsiAndMidApc_abortsAndRecoversForNextSequence() {
+    val abortedDa1 = parse("\u001B[?62;\u001Ac")
+    assertThat(abortedDa1.da1Received).isFalse()
+
+    val abortedCsiThenValid = parse("\u001B[?997;1\u001A\u001B[?997;2n\u001B[?62;c")
+    assertThat(abortedCsiThenValid.da1Received).isTrue()
+    assertThat(abortedCsiThenValid.buildCapabilities(AnsiLevel.ANSI16).theme)
+      .isEqualTo(TerminalTheme.LIGHT)
+
+    val abortedApcOnly = parse("\u001B_Gi=31;OK\u001A\u001B\\")
+    assertThat(abortedApcOnly.buildCapabilities(AnsiLevel.TRUECOLOR).kittyGraphics).isFalse()
+
+    val abortedApcThenValid = parse("\u001B_Gi=31;OK\u001A\u001B[?2026;2\$y\u001B[?62;c")
+    assertThat(abortedApcThenValid.da1Received).isTrue()
+    val caps = abortedApcThenValid.buildCapabilities(AnsiLevel.TRUECOLOR)
+    assertThat(caps.kittyGraphics).isFalse()
+    assertThat(caps.synchronizedOutput).isTrue()
+  }
+
   private fun parse(text: String, expectOsc66: Boolean = false): ProbeResponseParser {
     val parser = ProbeResponseParser(expectOsc66Cprs = expectOsc66)
     for (b in text.toByteArray(StandardCharsets.UTF_8)) parser.feed(b.toInt() and 0xFF)

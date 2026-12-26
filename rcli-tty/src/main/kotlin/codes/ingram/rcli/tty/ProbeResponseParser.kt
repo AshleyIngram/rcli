@@ -56,6 +56,7 @@ internal class ProbeResponseParser(private val expectOsc66Cprs: Boolean) {
       }
       ']'.code,
       'P'.code,
+      'X'.code,
       '^'.code -> state = ST_SKIP
       ESC -> state = ST_ESC
       else -> state = GROUND
@@ -104,13 +105,11 @@ internal class ProbeResponseParser(private val expectOsc66Cprs: Boolean) {
   }
 
   private fun handleStringEsc(byte: Int, isApc: Boolean) {
-    when (byte) {
-      '\\'.code -> {
-        if (isApc && !apcOverflow) dispatchApc()
-        state = GROUND
-      }
-      ESC -> state = if (isApc) ST_APC_ESC else ST_SKIP_ESC
-      else -> handleEsc(byte)
+    if (byte == '\\'.code) {
+      if (isApc && !apcOverflow) dispatchApc()
+      state = GROUND
+    } else {
+      handleEsc(byte)
     }
   }
 

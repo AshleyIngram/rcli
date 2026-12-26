@@ -99,7 +99,20 @@ class TerminalCapabilityProberTest {
 
       assertThat(writeCount.get()).isEqualTo(1)
       assertThat(it.flushCount).isEqualTo(1)
-      assertThat(it.writtenText()).endsWith("\u001B[c")
+      val written = it.writtenText()
+      assertThat(written).contains("\u001B[16t")
+      assertThat(written).contains("\u001B[14t")
+      assertThat(written).contains("\u001B[?2026\$p")
+      assertThat(written).contains("\u001B[?2031\$p")
+      assertThat(written).contains("\u001B[?2048\$p")
+      assertThat(written).contains("\u001B[?996n")
+      assertThat(written).contains("\u001B_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u001B\\")
+      assertThat(written).doesNotContain("q=1")
+      assertThat(written).doesNotContain("q=2")
+      assertThat(written).contains("\u001B[?u")
+      assertThat(written).contains("\u001B7\r\u001B[6n\u001B]66;w=2; \u001B\\\u001B[6n\r\u001B[K")
+      assertThat(written).contains("\u001B[6n\u001B]66;s=2; \u001B\\\u001B[6n\r\u001B[K\u001B8")
+      assertThat(written).endsWith("\u001B[c")
       assertThat(elapsedMs).isLessThan(1_000L)
       assertThat(caps.ansiLevel).isEqualTo(AnsiLevel.TRUECOLOR)
       assertThat(caps.cellPixelWidth).isEqualTo(16)
@@ -340,15 +353,23 @@ class TerminalCapabilityProberTest {
 
   @Test
   fun probe_exitRawModeFailureDuringErrorCleanup_propagatesPrimaryError() {
-    val delegate = TestTerminalBackend(env = mapOf("TERM" to "xterm-256color"))
-    val doubleFailure =
-      SpyBackend(
-        delegate = delegate,
-        onRead = { throw IOException("primary read error") },
-        onExitRaw = { throw IOException("secondary cleanup error") },
+    val secondaryFailures =
+      listOf<Throwable>(
+        IOException("secondary cleanup error"),
+        UnsupportedOperationException("secondary runtime cleanup error"),
       )
-    val primary = assertFailsWith<IOException> { TerminalCapabilityProber().probe(doubleFailure) }
-    assertThat(primary.message).isEqualTo("primary read error")
+    for (secondary in secondaryFailures) {
+      val delegate = TestTerminalBackend(env = mapOf("TERM" to "xterm-256color"))
+      val doubleFailure =
+        SpyBackend(
+          delegate = delegate,
+          onRead = { throw IOException("primary read error") },
+          onExitRaw = { throw secondary },
+        )
+      val primary = assertFailsWith<IOException> { TerminalCapabilityProber().probe(doubleFailure) }
+      assertThat(primary.message).isEqualTo("primary read error")
+      assertThat(primary.suppressed).asList().containsExactly(secondary)
+    }
   }
 
   @Test

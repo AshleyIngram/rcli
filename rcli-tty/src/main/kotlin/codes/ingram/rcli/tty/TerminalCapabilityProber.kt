@@ -1,9 +1,6 @@
 package codes.ingram.rcli.tty
 
 import codes.ingram.rcli.core.profile.AnsiLevel
-import java.io.IOError
-import java.io.IOException
-import java.io.UncheckedIOException
 import java.util.Locale
 
 /**
@@ -62,19 +59,26 @@ internal constructor(
     }
   }
 
-  private inline fun <T> withRawModeIfNeeded(backend: TerminalBackend, block: () -> T): T {
+  // Every caught Throwable is either rethrown as primary or attached via addSuppressed.
+  @Suppress("TooGenericExceptionCaught")
+  private fun <T> withRawModeIfNeeded(backend: TerminalBackend, block: () -> T): T {
     if (backend.isRawMode) return block()
     backend.enterRawMode()
-    var succeeded = false
+    var primary: Throwable? = null
     return try {
-      block().also { succeeded = true }
+      block()
+    } catch (t: Throwable) {
+      primary = t
+      throw t
     } finally {
-      if (succeeded) backend.exitRawMode()
-      else {
+      if (primary == null) {
+        backend.exitRawMode()
+      } else {
         try {
           backend.exitRawMode()
-        } catch (_: IOException) {} catch (_: UncheckedIOException) {} catch (_: IOError) {} catch (
-          _: IllegalStateException,) {}
+        } catch (suppressed: Throwable) {
+          primary.addSuppressed(suppressed)
+        }
       }
     }
   }
