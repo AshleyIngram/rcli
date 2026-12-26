@@ -15,6 +15,8 @@ private const val MAX_DASH_INTERVALS: Int = 1_000
 private const val MAX_PATH_EFFECT_DEPTH: Int = 8
 private const val MAX_PATH_EFFECT_NODES: Int = 16
 private const val MAX_PATH_DASH_POINTS: Int = 256
+private const val MAX_PATH_DASH_POINTS_PER_PX: Double = 24.0
+private const val MAX_TOTAL_PATH_DASH_POINTS_PER_PX: Double = 32.0
 private const val MIN_EFFECT_STEP: Float = 0.25f
 private const val MAX_DISCRETE_DEVIATION: Float = 4_096f
 private const val MAX_DISCRETE_ASPECT_RATIO: Float = 32f
@@ -22,10 +24,21 @@ private const val MAX_DISCRETE_ASPECT_RATIO: Float = 32f
 private val PATH_DASH_STYLES: Array<PathEffect.Style> =
   arrayOf(PathEffect.Style.TRANSLATE, PathEffect.Style.ROTATE, PathEffect.Style.MORPH)
 
-private class NodeBudget(private var remaining: Int = MAX_PATH_EFFECT_NODES) {
+private class NodeBudget(
+  private var remaining: Int = MAX_PATH_EFFECT_NODES,
+  private var pathDashDensityUsed: Double = 0.0,
+) {
   fun consume(): Boolean {
     if (remaining <= 0) return false
     remaining--
+    return true
+  }
+
+  fun consumePathDashDensity(density: Double): Boolean {
+    if (!density.isFinite() || density > MAX_PATH_DASH_POINTS_PER_PX) return false
+    val next = pathDashDensityUsed + density
+    if (!next.isFinite() || next > MAX_TOTAL_PATH_DASH_POINTS_PER_PX) return false
+    pathDashDensityUsed = next
     return true
   }
 }
@@ -62,7 +75,7 @@ private fun parsePathEffect(
   return when (java.lang.Float.floatToRawIntBits(data[offset])) {
     PaintPathEffects.DASH -> parseDashEffect(data, offset)
     PaintPathEffects.DISCRETE_PATH -> parseDiscreteEffect(data, offset)
-    PaintPathEffects.PATH_DASH -> parsePathDashEffect(data, offset, pathResolver)
+    PaintPathEffects.PATH_DASH -> parsePathDashEffect(data, offset, budget, pathResolver)
     PaintPathEffects.SUM ->
       parseCombinedEffect(data, offset, depth, budget, isSum = true, pathResolver)
     PaintPathEffects.COMPOSE ->
@@ -111,9 +124,23 @@ private fun isValidPathDashStamp(shape: Path?): Boolean =
     shape.pointsCount <= MAX_PATH_DASH_POINTS &&
     shape.verbsCount <= MAX_PATH_DASH_POINTS
 
+private fun validatePathDash(
+  shape: Path?,
+  advance: Float,
+  phase: Float,
+  budget: NodeBudget,
+): Boolean {
+  if (!isValidPathDashStamp(shape) || !allFinite(advance, phase) || advance < MIN_EFFECT_STEP) {
+    return false
+  }
+  val count = max(shape!!.pointsCount, shape.verbsCount).toDouble()
+  return budget.consumePathDashDensity(count / advance.toDouble())
+}
+
 private fun parsePathDashEffect(
   data: List<Float>,
   offset: Int,
+  budget: NodeBudget,
   pathResolver: (Int) -> Path?,
 ): ParsedPathEffect? {
   if (offset + 5 > data.size) return null
@@ -122,7 +149,7 @@ private fun parsePathDashEffect(
   val phase = data[offset + 3]
   val styleCode = java.lang.Float.floatToRawIntBits(data[offset + 4])
   val shape = pathResolver(shapeId)
-  val valid = isValidPathDashStamp(shape) && allFinite(advance, phase) && advance >= MIN_EFFECT_STEP
+  val valid = validatePathDash(shape, advance, phase, budget)
   val effect =
     if (valid) {
       val style = PATH_DASH_STYLES.getOrElse(styleCode) { PathEffect.Style.TRANSLATE }
@@ -175,7 +202,7 @@ private fun measurePathEffectPad(
   return when (java.lang.Float.floatToRawIntBits(data[offset])) {
     PaintPathEffects.DASH -> measureDashPad(data, offset)
     PaintPathEffects.DISCRETE_PATH -> measureDiscretePad(data, offset)
-    PaintPathEffects.PATH_DASH -> measurePathDashPad(data, offset, pathResolver)
+    PaintPathEffects.PATH_DASH -> measurePathDashPad(data, offset, budget, pathResolver)
     PaintPathEffects.SUM ->
       measureCombinedPad(data, offset, depth, budget, isSum = true, pathResolver)
     PaintPathEffects.COMPOSE ->
@@ -232,6 +259,7 @@ private fun measureCombinedPad(
 private fun measurePathDashPad(
   data: List<Float>,
   offset: Int,
+  budget: NodeBudget,
   pathResolver: (Int) -> Path?,
 ): MeasuredEffectPad? {
   if (offset + 5 > data.size) return null
@@ -239,7 +267,7 @@ private fun measurePathDashPad(
   val advance = data[offset + 2]
   val phase = data[offset + 3]
   val shape = pathResolver(shapeId)
-  val valid = isValidPathDashStamp(shape) && allFinite(advance, phase) && advance >= MIN_EFFECT_STEP
+  val valid = validatePathDash(shape, advance, phase, budget)
   val pad = if (valid) pathDashStampExtent(shape!!) else 0f
   return MeasuredEffectPad(pad, offset + 5, valid = valid, amplifies = valid)
 }

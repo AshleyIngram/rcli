@@ -508,8 +508,9 @@ internal fun compositeGraphicsLayer(
     paint.setAlphaf(alpha)
     paint.imageFilter = blurFilter
     frame.surface.makeImageSnapshot().use { img -> parentCanvas.drawImage(img, 0f, 0f, paint) }
-    val blurPadX = if (blurFilter != null) blurX.coerceIn(0f, MAX_BLUR_SIGMA) * 3f else 0f
-    val blurPadY = if (blurFilter != null) blurY.coerceIn(0f, MAX_BLUR_SIGMA) * 3f else 0f
+    val blurPadX = if (blurFilter != null) blurX.coerceIn(0f, MAX_BLUR_SIGMA) * 3f + 1f else 0f
+    val blurPadY = if (blurFilter != null) blurY.coerceIn(0f, MAX_BLUR_SIGMA) * 3f + 1f else 0f
+    val blurDevicePad = if (blurFilter != null) 3f else 0f
     val localBounds =
       Rect.makeLTRB(-blurPadX, -blurPadY, frame.width + blurPadX, frame.height + blurPadY)
     return mapLocalBoundsToDevice(
@@ -517,8 +518,8 @@ internal fun compositeGraphicsLayer(
       localBounds,
       surfaceWidth,
       surfaceHeight,
-      extraDevicePadX,
-      extraDevicePadY,
+      extraDevicePadX + blurDevicePad,
+      extraDevicePadY + blurDevicePad,
     )
   } finally {
     if (saved) parentCanvas.restoreToCount(saveMark)

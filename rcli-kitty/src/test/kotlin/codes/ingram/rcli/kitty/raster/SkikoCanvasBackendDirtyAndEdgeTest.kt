@@ -587,6 +587,146 @@ class SkikoCanvasBackendDirtyAndEdgeTest {
   }
 }
 
+class SkikoCanvasBackendHardeningTest {
+
+  @Test
+  fun dirtyBounds_blurredRotatedScaledGraphicsLayer_enclosesAllPixels() {
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    SkikoCanvasBackend(256, 256).use { backend ->
+      // Reproducers 1 & 2: rotated scaled blurred GraphicsLayer across CLAMP/REPEAT/MIRROR.
+      for (tileMode in listOf(0, 1, 2)) {
+        for (scale in listOf(0.5f, 1.0f)) {
+          backend.clear(0)
+          backend.startGraphicsLayer(10, 10)
+          backend.drawRect(0f, 0f, 10f, 10f, red)
+          backend.setGraphicsLayer(
+            mapOf(
+              GraphicsLayerModifierOperation.TRANSLATION_X to 123f,
+              GraphicsLayerModifierOperation.TRANSLATION_Y to 123f,
+              GraphicsLayerModifierOperation.ROTATION_Z to 30f,
+              GraphicsLayerModifierOperation.SCALE_X to scale,
+              GraphicsLayerModifierOperation.SCALE_Y to scale,
+              GraphicsLayerModifierOperation.HAS_BLUR to true,
+              GraphicsLayerModifierOperation.BLUR_RADIUS_X to 2.7f,
+              GraphicsLayerModifierOperation.BLUR_RADIUS_Y to 2.7f,
+              GraphicsLayerModifierOperation.BLUR_TILE_MODE to tileMode,
+            ),
+          )
+          backend.endGraphicsLayer()
+          assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+          assertAllNonTransparentInsideDirtyBounds(backend)
+        }
+
+        // Reproducer 3: outer scale + skew with rotated anisotropic blurred GraphicsLayer.
+        backend.clear(0)
+        backend.save()
+        backend.scale(1.1504455f, 1f, pivotX = 128f, pivotY = 128f)
+        backend.skew(-0.06097114f, 0f)
+        backend.startGraphicsLayer(40, 40)
+        backend.drawRect(0f, 0f, 40f, 40f, red)
+        backend.setGraphicsLayer(
+          mapOf(
+            GraphicsLayerModifierOperation.TRANSLATION_X to 108f,
+            GraphicsLayerModifierOperation.TRANSLATION_Y to 108f,
+            GraphicsLayerModifierOperation.ROTATION_Z to 232.18663f,
+            GraphicsLayerModifierOperation.SCALE_X to 1.4885505f,
+            GraphicsLayerModifierOperation.SCALE_Y to 0.54012674f,
+            GraphicsLayerModifierOperation.HAS_BLUR to true,
+            GraphicsLayerModifierOperation.BLUR_RADIUS_X to 1.7768736f,
+            GraphicsLayerModifierOperation.BLUR_RADIUS_Y to 3.3302002f,
+            GraphicsLayerModifierOperation.BLUR_TILE_MODE to tileMode,
+          ),
+        )
+        backend.endGraphicsLayer()
+        backend.restore()
+        assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+
+      // Negative control: non-blurred GraphicsLayer keeps tight dirtyBounds without blur padding.
+      backend.clear(0)
+      backend.startGraphicsLayer(20, 20)
+      backend.drawRect(0f, 0f, 20f, 20f, red.copy(antiAlias = false))
+      backend.setGraphicsLayer(
+        mapOf(
+          GraphicsLayerModifierOperation.TRANSLATION_X to 50f,
+          GraphicsLayerModifierOperation.TRANSLATION_Y to 50f,
+          GraphicsLayerModifierOperation.HAS_BLUR to false,
+          GraphicsLayerModifierOperation.BLUR_RADIUS_X to 8f,
+          GraphicsLayerModifierOperation.BLUR_RADIUS_Y to 8f,
+        ),
+      )
+      backend.endGraphicsLayer()
+      assertThat(backend.dirtyBounds).isEqualTo(PixelRect(49, 49, 71, 71))
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun pathEffects_densePathDashAndSumTree_completesPromptly() {
+    val stroke =
+      PaintState(
+        color = 0xFFFFFFFF.toInt(),
+        style = PaintBundle.STYLE_STROKE,
+        strokeWidth = 2f,
+        antiAlias = false,
+      )
+    SkikoCanvasBackend(700, 120).use { backend ->
+      backend.paths.put(1, squarePathData(-2f, -2f, 2f, 2f))
+      backend.paths.put(2, manySegmentPathData(250))
+
+      val denseLeaf = PaintPathEffects.pathDash(2, 0.25f, 0f, 0)
+      val sum3 = PaintPathEffects.sum(denseLeaf, denseLeaf)
+      val sum7 = PaintPathEffects.sum(sum3, sum3)
+      val sum15Dense = PaintPathEffects.sum(sum7, sum7).toList()
+
+      val sqLeaf = PaintPathEffects.pathDash(1, 0.25f, 0f, 0)
+      val sumSq3 = PaintPathEffects.sum(sqLeaf, sqLeaf)
+      val sumSq7 = PaintPathEffects.sum(sumSq3, sumSq3)
+      val sum15Squares = PaintPathEffects.sum(sumSq7, sumSq7).toList()
+
+      val blockedCases =
+        listOf(
+          sum15Dense to 180f, // Reproducer A: 15-node SUM of 250-seg PathDash at adv=0.25f.
+          denseLeaf.toList() to 660f, // Reproducer B: single 250-seg PathDash on 640px line.
+          sum15Squares to 660f, // 8-leaf SUM of 4-pt squares exceeding cumulative density budget.
+        )
+      for ((payload, endX) in blockedCases) {
+        assertThat(pathEffectPad(payload, backend.paths::get)).isEqualTo(0f)
+        backend.clear(0)
+        backend.drawLine(20f, 60f, endX, 60f, stroke.copy(pathEffect = payload))
+        assertThat(alphaAt(backend.readRgbaRegion(), 700, 100, 60)).isEqualTo(255)
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+
+      // Negative control 1: normal sparse PathDash stamps visible squares with gaps between them.
+      val sparsePathDash = PaintPathEffects.pathDash(1, 16f, 0f, 0).toList()
+      assertThat(pathEffectPad(sparsePathDash, backend.paths::get)).isGreaterThan(0f)
+      backend.clear(0)
+      backend.drawLine(20f, 60f, 180f, 60f, stroke.copy(pathEffect = sparsePathDash))
+      val sparsePx = backend.readRgbaRegion()
+      assertThat(alphaAt(sparsePx, 700, 20, 60)).isEqualTo(255)
+      assertThat(alphaAt(sparsePx, 700, 28, 60)).isEqualTo(0)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Negative control 2: 2-leaf SUM of sparse PathDash within budget renders both offset stamps.
+      val validSum =
+        PaintPathEffects.sum(
+            PaintPathEffects.pathDash(1, 16f, 0f, 0),
+            PaintPathEffects.pathDash(1, 16f, 8f, 0),
+          )
+          .toList()
+      assertThat(pathEffectPad(validSum, backend.paths::get)).isGreaterThan(0f)
+      backend.clear(0)
+      backend.drawLine(20f, 60f, 180f, 60f, stroke.copy(pathEffect = validSum))
+      val sumPx = backend.readRgbaRegion()
+      assertThat(alphaAt(sumPx, 700, 20, 60)).isEqualTo(255)
+      assertThat(alphaAt(sumPx, 700, 28, 60)).isEqualTo(255)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+}
+
 private fun assertAllNonTransparentInsideDirtyBounds(backend: SkikoCanvasBackend) {
   val dirty = backend.dirtyBounds
   val pixels = backend.readRgbaRegion()
