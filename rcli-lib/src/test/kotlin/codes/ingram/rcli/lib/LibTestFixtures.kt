@@ -314,6 +314,8 @@ internal class RecordingFrameEmitter(
 
   var failNextEmit: Boolean = false
   var failOnClose: Boolean = false
+  var onEmitFull: (() -> Unit)? = null
+  var onEmitDiff: (() -> Unit)? = null
 
   override fun emitFull(frame: TerminalFrame): String {
     if (failNextEmit) {
@@ -322,6 +324,7 @@ internal class RecordingFrameEmitter(
     }
     emitFullCount++
     lastEmittedCurrent = frame
+    onEmitFull?.invoke()
     return delegate.emitFull(frame)
   }
 
@@ -333,6 +336,7 @@ internal class RecordingFrameEmitter(
     emitDiffCount++
     lastDiffPrevious = previous
     lastEmittedCurrent = current
+    onEmitDiff?.invoke()
     return delegate.emitDiff(previous, current)
   }
 
