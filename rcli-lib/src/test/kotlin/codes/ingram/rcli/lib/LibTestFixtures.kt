@@ -232,6 +232,38 @@ internal fun encodeHapticDocument(duringPaint: Boolean): ByteArray = encodeDocum
   }
 }
 
+internal fun encodeHapticGreetingDocument(
+  initialTitle: String = "Original",
+  duringPaint: Boolean = false,
+  includeWakeIn: Boolean = false,
+): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 160, height = 80)
+  NamedVariable.apply(wb, 42, NamedVariable.STRING_TYPE, "title")
+  TextData.apply(wb, 42, initialTitle)
+  NamedVariable.apply(wb, 43, NamedVariable.INT_TYPE, "count")
+  IntegerConstant.apply(wb, 43, 5)
+  NamedVariable.apply(wb, 45, NamedVariable.COLOR_TYPE, "accent")
+  TextData.apply(wb, 46, "accent")
+  ColorTheme.apply(wb, 45, 46, 0, 0, LIGHT_THEME_ARGB, DARK_THEME_ARGB)
+  if (includeWakeIn) {
+    WakeIn.apply(wb, 1f)
+  }
+  if (!duringPaint) {
+    HapticFeedback.apply(wb, 3)
+  } else {
+    ConditionalOperations.apply(wb, ConditionalOperations.TYPE_EQ, 1f, 1f)
+    HapticFeedback.apply(wb, 5)
+    ContainerEnd.apply(wb)
+  }
+  val paint =
+    PaintBundle().apply {
+      setColorId(45)
+      setTextSize(16f)
+    }
+  PaintData.apply(wb, paint)
+  DrawText.apply(wb, 42, 0, -1, 0, -1, 0f, 16f, false)
+}
+
 internal fun encodeCompressedDocument(rawBytes: ByteArray): ByteArray =
   Header.compressDocument(rawBytes, rawBytes.size)
 
@@ -352,12 +384,14 @@ internal class FailingPaintContextProfile(
   private val delegate: TerminalProfile = StandardTerminalProfile(),
 ) : TerminalProfile by delegate {
   var failNextCreatePaintContext: Boolean = false
+  var onCreatePaintContext: ((TerminalMetrics) -> Unit)? = null
 
   override fun createPaintContext(
     context: RemoteContext,
     metrics: TerminalMetrics,
     surface: TerminalSurfaceWriter,
   ): PaintContext {
+    onCreatePaintContext?.invoke(metrics)
     if (failNextCreatePaintContext) {
       failNextCreatePaintContext = false
       error("Simulated createPaintContext failure")

@@ -14,7 +14,6 @@ import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.core.surface.TerminalMetrics
-import kotlin.math.nextDown
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -145,11 +144,14 @@ internal constructor(
 
   private var closed: Boolean = false
   private var documentGeneration: Long = 0L
+  private var viewportGeneration: Long = 0L
+  private var themeGeneration: Long = 0L
   private var baselineGeneration: Long = 0L
   private var emitter: TerminalFrameEmitter
   private var lastEmittedFrame: TerminalFrame? = null
   private var pointerActive: Boolean = false
   private var activeButton: MouseButton? = null
+  private val loadVariableTracker: LoadVariableTracker = LoadVariableTracker()
   private val player: TerminalDocumentPlayer
 
   init {
@@ -190,16 +192,36 @@ internal constructor(
   public fun loadDocument(bytes: ByteArray): ProfileCompatibilityReport {
     ensureOpen()
     val viewportBeforeLoad = viewport
-    val generationBeforeLoad = documentGeneration
-    val report = player.load(bytes.copyOf())
-    if (!closed && documentGeneration == generationBeforeLoad) {
+    val frame = loadVariableTracker.pushFrame(themeGenerationBeforeLoad = themeGeneration)
+    val report =
+      try {
+        player.load(bytes.copyOf())
+      } finally {
+        loadVariableTracker.popFrame()
+      }
+    if (!closed) {
       compatibilityReport = report
       lastRenderResult = null
       pointerActive = false
       activeButton = null
       documentGeneration += 1L
-      if (viewport.metrics != viewportBeforeLoad.metrics) {
-        player.setViewport(viewport.metrics)
+      if (themeGeneration != frame.themeGenerationBeforeLoad) {
+        player.setTheme(theme)
+      }
+      loadVariableTracker.reconcileOnto(player, frame)
+      var syncedMetrics = viewportBeforeLoad.metrics
+      var syncedDocGen = documentGeneration
+      var retries = 0
+      while (!closed && (viewport.metrics != syncedMetrics || documentGeneration != syncedDocGen)) {
+        retries += 1
+        check(retries <= MAX_REENTRANT_RETRIES) {
+          "Viewport reconciliation did not stabilize after $MAX_REENTRANT_RETRIES retries"
+        }
+        val targetMetrics = viewport.metrics
+        val genBefore = documentGeneration
+        player.setViewport(targetMetrics)
+        syncedMetrics = targetMetrics
+        syncedDocGen = genBefore
       }
     }
     return report
@@ -213,7 +235,8 @@ internal constructor(
    * player viewport updates: if either throws, the previous viewport, emitter, and baseline remain
    * intact.
    *
-   * @throws IllegalStateException if this view is closed.
+   * @throws IllegalStateException if this view is closed or re-entrant document loads prevent the
+   *   viewport update from stabilizing within the bounded retry limit.
    */
   public fun setViewport(viewport: EmbeddedViewport) {
     ensureOpen()
@@ -229,22 +252,20 @@ internal constructor(
       }
     }
       .use {
-        ensureOpen()
-        if (viewport == this.viewport) return
-        player.setViewport(viewport.metrics)
-        ensureOpen()
-        if (viewport == this.viewport) return
-        previousEmitter = emitter
-        wasPointerActive = pointerActive
-        hadDocument = hasDocument
-        this.viewport = viewport
-        emitter = newEmitter
-        lastEmittedFrame = null
-        baselineGeneration += 1L
-        lastRenderResult = null
-        pointerActive = false
-        activeButton = null
-        committed = true
+        applyViewportUpdate(viewport) {
+          previousEmitter = emitter
+          wasPointerActive = pointerActive
+          hadDocument = hasDocument
+          this.viewport = viewport
+          viewportGeneration += 1L
+          emitter = newEmitter
+          lastEmittedFrame = null
+          baselineGeneration += 1L
+          lastRenderResult = null
+          pointerActive = false
+          activeButton = null
+          committed = true
+        }
       }
     val cancelGesture = {
       if (wasPointerActive && hadDocument) {
@@ -279,6 +300,7 @@ internal constructor(
   public fun setTheme(theme: TerminalTheme) {
     ensureOpen()
     this.theme = theme
+    themeGeneration += 1L
     player.setTheme(theme)
   }
 
@@ -291,6 +313,7 @@ internal constructor(
   public fun setVariable(name: String, value: Any) {
     ensureOpen()
     player.setVariableOverride(name, value)
+    loadVariableTracker.recordSet(name, value)
   }
 
   /**
@@ -302,6 +325,7 @@ internal constructor(
   public fun clearVariable(name: String) {
     ensureOpen()
     player.clearVariableOverride(name)
+    loadVariableTracker.recordClear(name)
   }
 
   /**
@@ -376,9 +400,11 @@ internal constructor(
   public fun renderFrame(): RenderResult {
     ensureOpen()
     val generation = documentGeneration
-    val startViewport = viewport
+    val startViewportGeneration = viewportGeneration
     val result = player.renderFrame()
-    if (!closed && documentGeneration == generation && viewport == startViewport) {
+    if (
+      !closed && documentGeneration == generation && viewportGeneration == startViewportGeneration
+    ) {
       lastRenderResult = result
     }
     return result
@@ -429,18 +455,26 @@ internal constructor(
   }
 
   /**
-   * Paints one frame and emits its incremental terminal wire diff in a single paint pass.
+   * Paints one frame and emits its incremental terminal wire diff.
    *
-   * @throws IllegalStateException if this view is closed or no document is loaded.
+   * If a paint-time callback mutates the viewport or loads a replacement document, re-renders up to
+   * [MAX_REENTRANT_RETRIES] times so the emitted frame matches the active document and viewport.
+   *
+   * @throws IllegalStateException if this view is closed, no document is loaded, or paint-time
+   *   re-entrancy does not stabilize within the bounded retry limit.
    */
-  public fun renderWire(): String = emitDiff(renderFrame().frame)
+  public fun renderWire(): String = emitDiff(renderStableFrameForWire())
 
   /**
-   * Paints one frame and emits a complete terminal wire frame in a single paint pass.
+   * Paints one frame and emits a complete terminal wire frame.
    *
-   * @throws IllegalStateException if this view is closed or no document is loaded.
+   * If a paint-time callback mutates the viewport or loads a replacement document, re-renders up to
+   * [MAX_REENTRANT_RETRIES] times so the emitted frame matches the active document and viewport.
+   *
+   * @throws IllegalStateException if this view is closed, no document is loaded, or paint-time
+   *   re-entrancy does not stabilize within the bounded retry limit.
    */
-  public fun renderFullWire(): String = emitFull(renderFrame().frame)
+  public fun renderFullWire(): String = emitFull(renderStableFrameForWire())
 
   /**
    * Clears the cached wire diff baseline so the next [emitDiff] or [renderWire] emits a full frame.
@@ -486,6 +520,7 @@ internal constructor(
     lastRenderResult = null
     pointerActive = false
     activeButton = null
+    loadVariableTracker.clearAll()
     (emitter as? AutoCloseable)?.close()
   }
 
@@ -493,9 +528,61 @@ internal constructor(
     check(!closed) { "EmbeddedRemoteComposeView is closed" }
   }
 
+  private fun applyViewportUpdate(
+    targetViewport: EmbeddedViewport,
+    commit: () -> Unit,
+  ) {
+    var playerMutated = false
+    var committed = false
+    AutoCloseable {
+      val needsRollback = playerMutated && !committed && !closed
+      if (needsRollback && this.viewport.metrics != targetViewport.metrics) {
+        player.setViewport(this.viewport.metrics)
+      }
+    }
+      .use {
+        ensureOpen()
+        if (targetViewport == this.viewport) return
+        var retries = 0
+        var stabilized = false
+        while (!stabilized) {
+          ensureOpen()
+          val generationBefore = documentGeneration
+          player.setViewport(targetViewport.metrics)
+          playerMutated = true
+          ensureOpen()
+          if (documentGeneration == generationBefore) {
+            stabilized = true
+          } else {
+            retries += 1
+            check(retries <= MAX_REENTRANT_RETRIES) {
+              "Viewport update did not stabilize after $MAX_REENTRANT_RETRIES retries"
+            }
+          }
+        }
+        if (targetViewport == this.viewport) return
+        commit()
+        committed = true
+      }
+  }
+
+  private fun renderStableFrameForWire(): TerminalFrame {
+    repeat(MAX_REENTRANT_RETRIES + 1) {
+      ensureOpen()
+      val startGeneration = documentGeneration
+      val startViewportGeneration = viewportGeneration
+      val frame = renderFrame().frame
+      ensureOpen()
+      if (documentGeneration == startGeneration && viewportGeneration == startViewportGeneration) {
+        return frame
+      }
+    }
+    error("Frame did not stabilize after $MAX_REENTRANT_RETRIES re-entrant retries")
+  }
+
   private fun cancelActiveGestureBeforeTransition(): Boolean {
     val startGeneration = documentGeneration
-    val startViewport = viewport
+    val startViewportGeneration = viewportGeneration
     pointerActive = false
     activeButton = null
     player.dispatchPointer(
@@ -509,7 +596,7 @@ internal constructor(
     return !closed &&
       hasDocument &&
       documentGeneration == startGeneration &&
-      viewport == startViewport &&
+      viewportGeneration == startViewportGeneration &&
       !pointerActive
   }
 
@@ -565,89 +652,6 @@ internal constructor(
 
   private companion object {
     private const val HOST_ACTION_BUFFER_CAPACITY: Int = 64
+    private const val MAX_REENTRANT_RETRIES: Int = 8
   }
-}
-
-private class TranslatedPointer(
-  val event: TerminalInputEvent.Pointer,
-  val inBounds: Boolean,
-)
-
-private class TranslatedAxis(val localPx: Float, val inBounds: Boolean)
-
-private fun translatePointer(
-  event: TerminalInputEvent.Pointer,
-  viewport: EmbeddedViewport,
-  viewportRelative: Boolean,
-): TranslatedPointer? {
-  val originCol = if (viewportRelative) 0 else viewport.originCol
-  val originRow = if (viewportRelative) 0 else viewport.originRow
-  val localColLong = event.col.toLong() - originCol.toLong()
-  val localRowLong = event.row.toLong() - originRow.toLong()
-  val localCol = localColLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
-  val localRow = localRowLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
-
-  val metrics = viewport.metrics
-  val pixelX = event.pixelX
-  val pixelY = event.pixelY
-  if (pixelX != null && pixelY != null) {
-    val axisX =
-      translatePixelAxis(
-        rawPx = pixelX,
-        originPx = metrics.colToPx(originCol),
-        endPx = metrics.colToPx(originCol + metrics.columns),
-        viewportPx = metrics.viewportPixelWidth,
-      )
-    val axisY =
-      translatePixelAxis(
-        rawPx = pixelY,
-        originPx = metrics.rowToPx(originRow),
-        endPx = metrics.rowToPx(originRow + metrics.rows),
-        viewportPx = metrics.viewportPixelHeight,
-      )
-    return if (axisX == null || axisY == null) {
-      null
-    } else {
-      TranslatedPointer(
-        event =
-          event.copy(
-            col = localCol,
-            row = localRow,
-            pixelX = axisX.localPx,
-            pixelY = axisY.localPx,
-          ),
-        inBounds = axisX.inBounds && axisY.inBounds,
-      )
-    }
-  }
-  val hasFiniteCenter =
-    metrics.cellCenterX(localCol).isFinite() && metrics.cellCenterY(localRow).isFinite()
-  if (!hasFiniteCenter) return null
-  val inCellBounds =
-    localColLong in 0L until viewport.columns.toLong() &&
-      localRowLong in 0L until viewport.rows.toLong()
-  return TranslatedPointer(
-    event = event.copy(col = localCol, row = localRow),
-    inBounds = inCellBounds,
-  )
-}
-
-private fun translatePixelAxis(
-  rawPx: Float,
-  originPx: Float,
-  endPx: Float,
-  viewportPx: Float,
-): TranslatedAxis? {
-  if (!originPx.isFinite()) return null
-  val rawLocalPx = (rawPx.toDouble() - originPx.toDouble()).toFloat()
-  if (!rawLocalPx.isFinite()) return null
-  val inBounds =
-    if (endPx.isFinite()) {
-      rawPx >= originPx && rawPx < endPx
-    } else {
-      rawLocalPx >= 0f && rawLocalPx < viewportPx
-    }
-  val clampedLocalPx =
-    if (inBounds && rawLocalPx >= viewportPx) viewportPx.nextDown() else rawLocalPx
-  return TranslatedAxis(localPx = clampedLocalPx, inBounds = inBounds)
 }
