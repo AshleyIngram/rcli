@@ -1,0 +1,461 @@
+package codes.ingram.rcli.kitty.protocol
+
+import codes.ingram.rcli.core.surface.CellRect
+import codes.ingram.rcli.core.surface.GraphicsLayer
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import java.util.zip.Deflater
+
+/**
+ * Result of [KittyGraphicsEncoder.encodeVirtualPlacement] for `U=1` Unicode placeholder rendering.
+ *
+ * @property imageId Positive Kitty image ID allocated or reused from the LRU cache.
+ * @property placementId Positive Kitty placement ID bound to the `U=1` virtual placement.
+ * @property apcSequence Wire APC G sequence creating (and, on cache miss, transmitting) the virtual
+ *   placement.
+ */
+data class VirtualPlacement(
+  val imageId: Int,
+  val placementId: Int,
+  val apcSequence: String,
+)
+
+/**
+ * Stateful Kitty Graphics Protocol (`APC G`) encoder supporting RFC 1950 zlib compression (`o=z`),
+ * 4096-byte Base64 chunking, quiet mode (`q=2`), content-addressed LRU caching, z-indexed direct
+ * placements (`C=1`), virtual placements (`U=1`), and incremental layer diffing.
+ */
+class KittyGraphicsEncoder(
+  val maxCacheEntries: Int = DEFAULT_MAX_CACHE_ENTRIES,
+  val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+  val compress: Boolean = true,
+  val quietLevel: Int = DEFAULT_QUIET_LEVEL,
+) {
+  private data class CacheKey(val contentHash: Long, val pixelWidth: Int, val pixelHeight: Int)
+
+  private data class CacheEntry(val imageId: Int, val byteSize: Long)
+
+  private data class ActivePlacement(
+    val cacheKey: CacheKey,
+    val imageId: Int,
+    val placementId: Int,
+    val bounds: CellRect,
+    val zIndex: Int,
+    val offsetCol: Int,
+    val offsetRow: Int,
+    val ephemeral: Boolean,
+  )
+
+  private val cache = LinkedHashMap<CacheKey, CacheEntry>(16, 0.75f, true)
+  private val activePlacements = LinkedHashMap<Int, ActivePlacement>()
+  private var totalCachedBytes: Long = 0L
+  private var nextImageId: Int = 1
+  private var nextPlacementId: Int = 1
+
+  init {
+    require(maxCacheEntries >= 1) { "maxCacheEntries must be >= 1, was $maxCacheEntries" }
+    require(maxCacheBytes >= 1L) { "maxCacheBytes must be >= 1, was $maxCacheBytes" }
+    require(quietLevel in 0..2) { "quietLevel must be in 0..2, was $quietLevel" }
+  }
+
+  /** Number of images currently retained in the content-addressed LRU cache. */
+  val cachedImageCount: Int
+    get() = cache.size
+
+  /** Total uncompressed RGBA bytes currently accounted for in the LRU cache. */
+  val cachedByteSize: Long
+    get() = totalCachedBytes
+
+  /** Number of active on-screen placements currently tracked by this encoder. */
+  val activePlacementCount: Int
+    get() = activePlacements.size
+
+  /**
+   * Emits a full graphics frame for [layers] (sorted ascending by `zIndex`).
+   *
+   * When [clearExisting] is `true`, emits `a=d,d=a` to clear visible placements while retaining
+   * cached terminal image data for reuse; any previously active uncached ephemeral images are freed
+   * via `a=d,d=I`.
+   */
+  fun encodeFullLayers(
+    layers: List<GraphicsLayer>,
+    offsetCol: Int = 0,
+    offsetRow: Int = 0,
+    clearExisting: Boolean = true,
+  ): String {
+    validateFrameInputs(layers, offsetCol, offsetRow)
+    val sb = StringBuilder()
+    if (clearExisting) {
+      sb.append(encodeDeleteAll(freeData = false))
+    }
+    for (existing in activePlacements.values) {
+      if (existing.ephemeral) {
+        sb.append(encodeDeleteImage(existing.imageId, freeData = true))
+      }
+    }
+    activePlacements.clear()
+    for (layer in layers.sortedBy { it.zIndex }) {
+      val placement = emitDirectLayer(sb, layer, offsetCol, offsetRow)
+      activePlacements[layer.id] = placement
+    }
+    evictUnpinnedEntries(sb, activePinnedIds())
+    return sb.toString()
+  }
+
+  /**
+   * Emits the minimal Kitty Graphics Protocol delta transforming tracked placements into [layers].
+   *
+   * Returns `""` when [layers] and offsets are identical to the currently tracked placements.
+   */
+  fun encodeLayerDiff(
+    layers: List<GraphicsLayer>,
+    offsetCol: Int = 0,
+    offsetRow: Int = 0,
+  ): String {
+    validateFrameInputs(layers, offsetCol, offsetRow)
+    val sortedLayers = layers.sortedBy { it.zIndex }
+    val nextById = HashMap<Int, GraphicsLayer>(sortedLayers.size)
+    for (layer in sortedLayers) {
+      nextById[layer.id] = layer
+    }
+
+    val sb = StringBuilder()
+    val iterator = activePlacements.entries.iterator()
+    while (iterator.hasNext()) {
+      val (layerId, existing) = iterator.next()
+      val updated = nextById[layerId]
+      if (updated == null || !matchesPlacement(existing, updated, offsetCol, offsetRow)) {
+        iterator.remove()
+        if (existing.ephemeral) {
+          sb.append(encodeDeleteImage(existing.imageId, freeData = true))
+        } else {
+          sb.append(encodeDeletePlacement(existing.imageId, existing.placementId, freeData = false))
+        }
+      }
+    }
+
+    for (layer in sortedLayers) {
+      val existing = activePlacements[layer.id]
+      if (existing != null) {
+        if (!existing.ephemeral) {
+          cache[existing.cacheKey]
+        }
+      } else {
+        activePlacements[layer.id] = emitDirectLayer(sb, layer, offsetCol, offsetRow)
+      }
+    }
+
+    evictUnpinnedEntries(sb, activePinnedIds())
+    return sb.toString()
+  }
+
+  /**
+   * Transmits or reuses a cached image for [layer] and creates a `U=1` virtual placement (without
+   * cursor positioning or `C=1`) for rendering via [KittyUnicodePlaceholders].
+   */
+  fun encodeVirtualPlacement(layer: GraphicsLayer): VirtualPlacement {
+    val sb = StringBuilder()
+    val key = CacheKey(layer.contentHash, layer.pixelWidth, layer.pixelHeight)
+    val placementId = allocatePlacementId()
+    val cached = cache[key]
+    val imageId: Int
+    if (cached != null) {
+      imageId = cached.imageId
+      sb.append(
+        "${APC_PREFIX}a=p,U=1,i=$imageId,p=$placementId," +
+          "c=${layer.bounds.width},r=${layer.bounds.height}${quietSuffix()}$ST",
+      )
+    } else {
+      imageId = allocateImageId()
+      val header =
+        "a=T,U=1,f=32,s=${layer.pixelWidth},v=${layer.pixelHeight}," +
+          "i=$imageId,p=$placementId,c=${layer.bounds.width},r=${layer.bounds.height}" +
+          "${compressionSuffix()}${quietSuffix()}"
+      appendChunkedApc(sb, header, encodePayload(layer.copyRgbaPixels()))
+      val byteSize = layer.pixelByteSize.toLong()
+      if (byteSize <= maxCacheBytes) {
+        cache[key] = CacheEntry(imageId, byteSize)
+        totalCachedBytes += byteSize
+        val pinned = activePinnedIds().apply { add(imageId) }
+        evictUnpinnedEntries(sb, pinned)
+      }
+    }
+    return VirtualPlacement(
+      imageId = imageId,
+      placementId = placementId,
+      apcSequence = sb.toString(),
+    )
+  }
+
+  /**
+   * Clears all tracked placements and LRU cache entries, returning `a=d,d=A` to free all terminal
+   * image storage.
+   */
+  fun reset(): String {
+    activePlacements.clear()
+    cache.clear()
+    totalCachedBytes = 0L
+    return encodeDeleteAll(freeData = true)
+  }
+
+  /** Encodes a standalone `a=t` image transmission for raw RGBA8888 [rgbaPixels]. */
+  fun encodeTransmit(
+    rgbaPixels: ByteArray,
+    pixelWidth: Int,
+    pixelHeight: Int,
+    imageId: Int,
+  ): String {
+    require(imageId > 0) { "imageId must be > 0, was $imageId" }
+    require(pixelWidth > 0) { "pixelWidth must be > 0, was $pixelWidth" }
+    require(pixelHeight > 0) { "pixelHeight must be > 0, was $pixelHeight" }
+    val expectedBytes = pixelWidth.toLong() * pixelHeight.toLong() * 4L
+    require(rgbaPixels.size.toLong() == expectedBytes) {
+      "rgbaPixels size (${rgbaPixels.size}) must equal $expectedBytes " +
+        "(${pixelWidth}x${pixelHeight}x4)"
+    }
+    val header =
+      "a=t,f=32,s=$pixelWidth,v=$pixelHeight,i=$imageId${compressionSuffix()}${quietSuffix()}"
+    val sb = StringBuilder()
+    appendChunkedApc(sb, header, encodePayload(rgbaPixels))
+    return sb.toString()
+  }
+
+  /** Encodes a 1-based `CUP` cursor move followed by a cursor-preserving `a=p` placement. */
+  fun encodePlace(
+    imageId: Int,
+    placementId: Int,
+    bounds: CellRect,
+    zIndex: Int = 0,
+    offsetCol: Int = 0,
+    offsetRow: Int = 0,
+  ): String {
+    require(imageId > 0) { "imageId must be > 0, was $imageId" }
+    require(placementId > 0) { "placementId must be > 0, was $placementId" }
+    require(!bounds.isEmpty) { "bounds must not be empty: $bounds" }
+    require(bounds.left >= 0 && bounds.top >= 0) { "bounds origin must be >= 0: $bounds" }
+    require(offsetCol >= 0) { "offsetCol must be >= 0, was $offsetCol" }
+    require(offsetRow >= 0) { "offsetRow must be >= 0, was $offsetRow" }
+    val sb = StringBuilder()
+    appendCup(sb, bounds, offsetCol, offsetRow)
+    sb.append(
+      "${APC_PREFIX}a=p,i=$imageId,p=$placementId," +
+        "c=${bounds.width},r=${bounds.height},z=$zIndex,C=1${quietSuffix()}$ST",
+    )
+    return sb.toString()
+  }
+
+  /**
+   * Encodes deletion of a single placement by [imageId] and [placementId] (`d=i` keeps cached image
+   * data; `d=I` frees it when [freeData] is `true`).
+   */
+  fun encodeDeletePlacement(imageId: Int, placementId: Int, freeData: Boolean = false): String {
+    require(imageId > 0) { "imageId must be > 0, was $imageId" }
+    require(placementId > 0) { "placementId must be > 0, was $placementId" }
+    val selector = if (freeData) 'I' else 'i'
+    return "${APC_PREFIX}a=d,d=$selector,i=$imageId,p=$placementId${quietSuffix()}$ST"
+  }
+
+  /**
+   * Encodes deletion of an image by [imageId] (`d=I` frees stored terminal memory when [freeData]
+   * is `true`; `d=i` removes only visible placements).
+   */
+  fun encodeDeleteImage(imageId: Int, freeData: Boolean = true): String {
+    require(imageId > 0) { "imageId must be > 0, was $imageId" }
+    val selector = if (freeData) 'I' else 'i'
+    return "${APC_PREFIX}a=d,d=$selector,i=$imageId${quietSuffix()}$ST"
+  }
+
+  /**
+   * Encodes deletion of all visible placements (`d=a` keeps cached image data; `d=A` frees all
+   * stored terminal image data when [freeData] is `true`).
+   */
+  fun encodeDeleteAll(freeData: Boolean = false): String {
+    val selector = if (freeData) 'A' else 'a'
+    return "${APC_PREFIX}a=d,d=$selector${quietSuffix()}$ST"
+  }
+
+  private fun emitDirectLayer(
+    sb: StringBuilder,
+    layer: GraphicsLayer,
+    offsetCol: Int,
+    offsetRow: Int,
+  ): ActivePlacement {
+    val key = CacheKey(layer.contentHash, layer.pixelWidth, layer.pixelHeight)
+    val placementId = allocatePlacementId()
+    val cached = cache[key]
+    if (cached != null) {
+      sb.append(
+        encodePlace(cached.imageId, placementId, layer.bounds, layer.zIndex, offsetCol, offsetRow),
+      )
+      return ActivePlacement(
+        cacheKey = key,
+        imageId = cached.imageId,
+        placementId = placementId,
+        bounds = layer.bounds,
+        zIndex = layer.zIndex,
+        offsetCol = offsetCol,
+        offsetRow = offsetRow,
+        ephemeral = false,
+      )
+    }
+
+    val imageId = allocateImageId()
+    appendCup(sb, layer.bounds, offsetCol, offsetRow)
+    val header =
+      "a=T,f=32,s=${layer.pixelWidth},v=${layer.pixelHeight}," +
+        "i=$imageId,p=$placementId,c=${layer.bounds.width},r=${layer.bounds.height}," +
+        "z=${layer.zIndex},C=1${compressionSuffix()}${quietSuffix()}"
+    appendChunkedApc(sb, header, encodePayload(layer.copyRgbaPixels()))
+
+    val byteSize = layer.pixelByteSize.toLong()
+    val ephemeral = byteSize > maxCacheBytes
+    if (!ephemeral) {
+      cache[key] = CacheEntry(imageId, byteSize)
+      totalCachedBytes += byteSize
+    }
+    return ActivePlacement(
+      cacheKey = key,
+      imageId = imageId,
+      placementId = placementId,
+      bounds = layer.bounds,
+      zIndex = layer.zIndex,
+      offsetCol = offsetCol,
+      offsetRow = offsetRow,
+      ephemeral = ephemeral,
+    )
+  }
+
+  private fun evictUnpinnedEntries(sb: StringBuilder, pinnedImageIds: Set<Int>) {
+    if (cache.size <= maxCacheEntries && totalCachedBytes <= maxCacheBytes) {
+      return
+    }
+    val iterator = cache.entries.iterator()
+    while (
+      iterator.hasNext() && (cache.size > maxCacheEntries || totalCachedBytes > maxCacheBytes)
+    ) {
+      val entry = iterator.next().value
+      if (entry.imageId !in pinnedImageIds) {
+        iterator.remove()
+        totalCachedBytes -= entry.byteSize
+        sb.append(encodeDeleteImage(entry.imageId, freeData = true))
+      }
+    }
+  }
+
+  private fun activePinnedIds(): MutableSet<Int> {
+    val pinned = HashSet<Int>(activePlacements.size)
+    for (placement in activePlacements.values) {
+      if (!placement.ephemeral) {
+        pinned.add(placement.imageId)
+      }
+    }
+    return pinned
+  }
+
+  private fun validateFrameInputs(layers: List<GraphicsLayer>, offsetCol: Int, offsetRow: Int) {
+    require(offsetCol >= 0) { "offsetCol must be >= 0, was $offsetCol" }
+    require(offsetRow >= 0) { "offsetRow must be >= 0, was $offsetRow" }
+    val seenIds = HashSet<Int>(layers.size)
+    for (layer in layers) {
+      require(seenIds.add(layer.id)) { "Duplicate GraphicsLayer.id in frame: ${layer.id}" }
+    }
+  }
+
+  private fun matchesPlacement(
+    existing: ActivePlacement,
+    layer: GraphicsLayer,
+    offsetCol: Int,
+    offsetRow: Int,
+  ): Boolean {
+    val key = CacheKey(layer.contentHash, layer.pixelWidth, layer.pixelHeight)
+    return existing.cacheKey == key &&
+      existing.bounds == layer.bounds &&
+      existing.zIndex == layer.zIndex &&
+      existing.offsetCol == offsetCol &&
+      existing.offsetRow == offsetRow
+  }
+
+  private fun encodePayload(rgbaPixels: ByteArray): String {
+    val wireBytes = if (compress) compressZlib(rgbaPixels) else rgbaPixels
+    return Base64.getEncoder().encodeToString(wireBytes)
+  }
+
+  private fun compressionSuffix(): String = if (compress) ",o=z" else ""
+
+  private fun quietSuffix(): String = if (quietLevel > 0) ",q=$quietLevel" else ""
+
+  private fun allocateImageId(): Int {
+    val id = nextImageId
+    nextImageId = if (id == Int.MAX_VALUE) 1 else id + 1
+    return id
+  }
+
+  private fun allocatePlacementId(): Int {
+    val id = nextPlacementId
+    nextPlacementId = if (id == Int.MAX_VALUE) 1 else id + 1
+    return id
+  }
+
+  companion object {
+    const val DEFAULT_MAX_CACHE_ENTRIES: Int = 256
+    const val DEFAULT_MAX_CACHE_BYTES: Long = 64L * 1024L * 1024L
+    const val DEFAULT_QUIET_LEVEL: Int = 2
+    const val MAX_CHUNK_SIZE: Int = 4096
+
+    private const val APC_PREFIX: String = "\u001b_G"
+    private const val CSI: String = "\u001b["
+    private const val ST: String = "\u001b\\"
+    private const val DEFLATE_BUFFER_SIZE: Int = 4096
+
+    internal fun appendChunkedApc(sb: StringBuilder, header: String, payload: String) {
+      if (payload.isEmpty()) {
+        sb.append(APC_PREFIX).append(header).append(",m=0").append(ST)
+        return
+      }
+      if (payload.length <= MAX_CHUNK_SIZE) {
+        sb.append(APC_PREFIX).append(header).append(",m=0;").append(payload).append(ST)
+        return
+      }
+      var offset = 0
+      while (offset < payload.length) {
+        val end = minOf(offset + MAX_CHUNK_SIZE, payload.length)
+        val moreFlag = if (end == payload.length) 0 else 1
+        sb.append(APC_PREFIX)
+        if (offset == 0) {
+          sb.append(header).append(",m=").append(moreFlag)
+        } else {
+          sb.append("m=").append(moreFlag)
+        }
+        sb.append(';').append(payload, offset, end).append(ST)
+        offset = end
+      }
+    }
+
+    private fun appendCup(sb: StringBuilder, bounds: CellRect, offsetCol: Int, offsetRow: Int) {
+      val row1 = offsetRow.toLong() + bounds.top.toLong() + 1L
+      val col1 = offsetCol.toLong() + bounds.left.toLong() + 1L
+      sb.append(CSI).append(row1).append(';').append(col1).append('H')
+    }
+
+    private fun compressZlib(input: ByteArray): ByteArray {
+      val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, false)
+      try {
+        deflater.setInput(input)
+        deflater.finish()
+        val output = ByteArrayOutputStream(minOf(input.size, DEFLATE_BUFFER_SIZE))
+        val buffer = ByteArray(DEFLATE_BUFFER_SIZE)
+        while (!deflater.finished()) {
+          val written = deflater.deflate(buffer)
+          if (written > 0) {
+            output.write(buffer, 0, written)
+          } else if (deflater.needsInput()) {
+            break
+          }
+        }
+        return output.toByteArray()
+      } finally {
+        deflater.end()
+      }
+    }
+  }
+}
