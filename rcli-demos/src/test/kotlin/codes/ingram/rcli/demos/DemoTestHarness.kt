@@ -2,11 +2,7 @@ package codes.ingram.rcli.demos
 
 import androidx.compose.remote.core.RemoteClock
 import codes.ingram.rcli.ansi.StandardTerminalProfile
-import codes.ingram.rcli.core.events.HostActionEvent
-import codes.ingram.rcli.core.events.MouseButton
-import codes.ingram.rcli.core.events.PointerKind
 import codes.ingram.rcli.core.events.RenderResult
-import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.profile.ProfileCompatibilityReport
 import codes.ingram.rcli.core.profile.TerminalTheme
@@ -89,14 +85,8 @@ internal fun renderDemo(
   metrics: TerminalMetrics = TerminalMetrics(columns = 80, rows = 24),
   theme: TerminalTheme = TerminalTheme.DARK,
   clock: DemoTestClock = DemoTestClock(),
-  onHostAction: (HostActionEvent) -> Unit = {},
 ): RenderedDemoFrame {
-  val player =
-    TerminalDocumentPlayer(
-      profile = StandardTerminalProfile(),
-      clock = clock,
-      onHostAction = onHostAction,
-    )
+  val player = TerminalDocumentPlayer(profile = StandardTerminalProfile(), clock = clock)
   player.setViewport(metrics)
   player.setTheme(theme)
   val report = player.load(bytes)
@@ -148,13 +138,6 @@ internal fun CellGridSnapshot.allCells(): Sequence<Triple<Int, Int, Cell>> = seq
   }
 }
 
-internal fun CellGridSnapshot.brailleCells(): List<Triple<Int, Int, Cell>> =
-  allCells()
-    .filter { (_, _, cell) ->
-      cell.grapheme.length == 1 && cell.grapheme[0] in '\u2801'..'\u28FF'
-    }
-    .toList()
-
 internal fun CellGridSnapshot.halfBlockCells(): List<Triple<Int, Int, Cell>> =
   allCells()
     .filter { (_, _, cell) -> cell.grapheme == "\u2580" || cell.grapheme == "\u2584" }
@@ -166,34 +149,15 @@ internal fun CellGridSnapshot.cellsInRect(
   rightCol: Int,
   bottomRow: Int,
 ): List<Triple<Int, Int, Cell>> {
-  val l = leftCol.coerceIn(0, columns)
-  val r = rightCol.coerceIn(0, columns)
-  val t = topRow.coerceIn(0, rows)
-  val b = bottomRow.coerceIn(0, rows)
+  val startCol = leftCol.coerceIn(0, columns)
+  val endCol = rightCol.coerceIn(0, columns)
+  val startRow = topRow.coerceIn(0, rows)
+  val endRow = bottomRow.coerceIn(0, rows)
   return buildList {
-    for (row in t until b) {
-      for (col in l until r) add(Triple(col, row, this@cellsInRect[col, row]))
+    for (row in startRow until endRow) {
+      for (col in startCol until endCol) add(Triple(col, row, this@cellsInRect[col, row]))
     }
   }
-}
-
-internal fun TerminalDocumentPlayer.clickText(grid: CellGridSnapshot, needle: String): Boolean {
-  val (startCol, row) = requireNotNull(grid.findTextPosition(needle)) { "Text not found: $needle" }
-  val col = (startCol + needle.length / 2).coerceIn(0, grid.columns - 1)
-  val down =
-    dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col, row, MouseButton.LEFT))
-  val up = dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col, row, MouseButton.LEFT))
-  return down || up
-}
-
-internal fun TerminalDocumentPlayer.renderSettled(maxFrames: Int = 2): CellGridSnapshot {
-  var result = renderFrame()
-  var frames = 1
-  while (result.needsRepaint && frames < maxFrames) {
-    result = renderFrame()
-    frames++
-  }
-  return result.frame.grid
 }
 
 private val LAYOUT_LINE_REGEX =

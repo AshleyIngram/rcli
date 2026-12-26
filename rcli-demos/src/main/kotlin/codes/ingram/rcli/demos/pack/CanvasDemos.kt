@@ -1,12 +1,15 @@
 package codes.ingram.rcli.demos.pack
 
-import androidx.compose.remote.core.RemoteContext.FLOAT_CONTINUOUS_SEC
-import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression as Op
+import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression
 import androidx.compose.remote.creation.RemoteComposeContext
 import codes.ingram.rcli.demos.catalog.DemoNode.Category
 import codes.ingram.rcli.demos.pack.DemoDocumentBuilder.build
 
-/** Demo Pack 2 — Canvas, Paths & Charts category. */
+private const val TRACK_COLOR = 0xFF334155.toInt()
+private const val SPARKLINE_POINT_COUNT = 10
+
+/** Demo Pack 2a — Canvas, Paths & Charts category. */
 internal object CanvasDemos {
   const val PIE_CANVAS_ID = 2101
   const val RINGS_CANVAS_ID = 2102
@@ -14,105 +17,147 @@ internal object CanvasDemos {
   const val BEZIER_CANVAS_ID = 2104
 
   fun category(): Category {
-    val d1 =
-      entry("canvas-pie-and-rings", "Pie Chart & Rings", "Sectors.", "canvas,pie", ::pieRings)
-    val d2 =
-      entry("canvas-sparkline-and-bezier", "Sparkline & Bezier", "Curves.", "canvas", ::spark)
-    return Category("canvas", "Canvas, Paths & Charts", "Charts, rings & curves.", listOf(d1, d2))
+    val pieAndRingsEntry =
+      entry(
+        "canvas-pie-and-rings",
+        "Pie Chart & Rings",
+        "Braille pie sectors & concentric progress rings.",
+        "canvas,pie",
+        ::pieAndRings,
+      )
+    val sparklineAndBezierEntry =
+      entry(
+        "canvas-sparkline-and-bezier",
+        "Sparkline & Bezier",
+        "Live animated sparkline & quad/cubic Bezier paths.",
+        "canvas,paths",
+        ::sparklineAndBezier,
+      )
+    return Category(
+      id = "canvas",
+      title = "Canvas, Paths & Charts",
+      description = "Charts, rings & curves.",
+      children = listOf(pieAndRingsEntry, sparklineAndBezierEntry),
+    )
   }
 
-  private fun pieRings() =
+  private fun pieAndRings(): ByteArray =
     build("Pie Chart & Rings") {
       page("Pie Chart & Rings", "Braille drawSector pie & drawArc gauges") {
         gap()
         row(mod().fillMaxWidth().verticalWeight(1f)) {
-          cardCanvas("Resource Pie", CYAN, PIE_CANVAS_ID, "40% 25% 20% 15%") { w, h ->
-            drawPie(w, h)
+          cardCanvas("Resource Pie", CYAN, PIE_CANVAS_ID, "40% 25% 20% 15%") { width, height ->
+            drawPie(width, height)
           }
-          cardCanvas("Progress Rings", EMERALD, RINGS_CANVAS_ID, "C:80 M:65 I:45") { w, h ->
-            drawRings(w, h)
+          cardCanvas("Progress Rings", EMERALD, RINGS_CANVAS_ID, footer = "C:80 M:65 I:45") {
+            width,
+            height ->
+            drawRings(width, height)
           }
         }
       }
     }
 
-  private fun spark() =
+  private fun sparklineAndBezier(): ByteArray =
     build("Sparkline & Bezier") {
       page("Sparkline & Bezier", "Live sparkline + quad/cubic curves") {
         gap()
         column(mod().fillMaxWidth().verticalWeight(1f).card(CYAN)) {
           demoText("Live Sparkline", CYAN, bold = true)
-          clipCanvas(SPARK_CANVAS_ID) { w, h -> drawSparkline(w, h) }
+          clipCanvas(SPARK_CANVAS_ID) { width, height -> drawSparkline(width, height) }
         }
         gap()
         column(mod().fillMaxWidth().verticalWeight(1f).card(VIOLET)) {
           demoText("Quad & Cubic Bezier", VIOLET, bold = true)
-          clipCanvas(BEZIER_CANVAS_ID) { w, h -> drawBeziers(w, h) }
+          clipCanvas(BEZIER_CANVAS_ID) { width, height -> drawBeziers(width, height) }
         }
       }
     }
 }
 
-private fun RemoteComposeContext.drawPie(w: Float, h: Float) {
-  val g = cxCyR(w, h)
-  val s = floatArrayOf(-90f, 54f, 144f, 216f)
-  val sw = floatArrayOf(144f, 90f, 72f, 54f)
-  val cs = intArrayOf(CYAN, EMERALD, AMBER, ROSE)
-  for (i in 0..3) {
-    paint(cs[i], fill = true)
-    arc(g, g.third, s[i], sw[i], sec = true)
+private fun RemoteComposeContext.drawPie(width: Float, height: Float) {
+  val geometry = circleGeometry(width, height)
+  val startAngles = floatArrayOf(-90f, 54f, 144f, 216f)
+  val sweepAngles = floatArrayOf(144f, 90f, 72f, 54f)
+  val sliceColors = intArrayOf(CYAN, EMERALD, AMBER, ROSE)
+  for (index in startAngles.indices) {
+    paint(sliceColors[index], filled = true)
+    drawCenteredArc(geometry, geometry.radius, startAngles[index], sweepAngles[index], true)
   }
 }
 
-private fun RemoteComposeContext.drawRings(w: Float, h: Float) {
-  val g = cxCyR(w, h)
-  paint(0xFF334155.toInt())
-  drawCircle(g.first, g.second, g.third)
-  val sc = floatArrayOf(0.96f, 0.70f, 0.44f)
-  val sw = floatArrayOf(288f, 234f, 162f)
-  val cs = intArrayOf(CYAN, EMERALD, AMBER)
-  for (i in 0..2) {
-    paint(cs[i])
-    arc(g, mul(g.third, sc[i]), -90f, sw[i])
+private fun RemoteComposeContext.drawRings(width: Float, height: Float) {
+  val geometry = circleGeometry(width, height)
+  paint(TRACK_COLOR)
+  drawCircle(geometry.centerX, geometry.centerY, geometry.radius)
+  val radiusScales = floatArrayOf(0.96f, 0.70f, 0.44f)
+  val sweepAngles = floatArrayOf(288f, 234f, 162f)
+  val ringColors = intArrayOf(CYAN, EMERALD, AMBER)
+  for (index in radiusScales.indices) {
+    paint(ringColors[index])
+    val ringRadius = multiply(geometry.radius, radiusScales[index])
+    drawCenteredArc(geometry, ringRadius, startAngle = -90f, sweepAngle = sweepAngles[index])
   }
 }
 
-private fun RemoteComposeContext.drawSparkline(w: Float, h: Float) {
-  val mid = mul(h, 0.5f)
-  paint(0xFF334155.toInt())
-  drawLine(0f, mid, w, mid)
-  var id = -1
-  var lx = 0f
-  var ly = mid
-  for (i in 0 until 10) {
-    lx = mul(w, (i + 0.5f) / 10f)
-    val ph = floatExpression(FLOAT_CONTINUOUS_SEC, 1.5f, Op.MUL, i * 0.65f, Op.ADD)
-    ly = floatExpression(mid, ph, Op.SIN, h, 0.36f, Op.MUL, Op.MUL, Op.ADD)
-    if (i == 0) id = pathCreate(lx, ly) else pathAppendLineTo(id, lx, ly)
+private fun RemoteComposeContext.drawSparkline(width: Float, height: Float) {
+  val midY = multiply(height, 0.5f)
+  val amplitude = multiply(height, 0.36f)
+  paint(TRACK_COLOR)
+  drawLine(0f, midY, width, midY)
+  var pathId = -1
+  var pointX = 0f
+  var pointY = midY
+  for (step in 0 until SPARKLINE_POINT_COUNT) {
+    pointX = multiply(width, (step + 0.5f) / SPARKLINE_POINT_COUNT)
+    val phase =
+      floatExpression(
+        RemoteContext.FLOAT_CONTINUOUS_SEC,
+        1.5f,
+        AnimatedFloatExpression.MUL,
+        step * 0.65f,
+        AnimatedFloatExpression.ADD,
+      )
+    pointY =
+      floatExpression(
+        midY,
+        phase,
+        AnimatedFloatExpression.SIN,
+        amplitude,
+        AnimatedFloatExpression.MUL,
+        AnimatedFloatExpression.ADD,
+      )
+    if (step == 0) pathId = pathCreate(pointX, pointY) else pathAppendLineTo(pathId, pointX, pointY)
   }
   paint(CYAN)
-  drawPath(id)
-  paint(AMBER, fill = true)
-  drawCircle(lx, ly, 6f)
+  drawPath(pathId)
+  paint(AMBER, filled = true)
+  drawCircle(pointX, pointY, 6f)
 }
 
-private fun RemoteComposeContext.drawBeziers(w: Float, h: Float) {
-  val x0 = mul(w, 0.05f)
-  val x1 = mul(w, 0.95f)
-  val yL = mul(h, 0.80f)
-  val q = pathCreate(x0, yL)
-  pathAppendQuadTo(q, mul(w, 0.5f), mul(h, 0.05f), x1, yL)
+private fun RemoteComposeContext.drawBeziers(width: Float, height: Float) {
+  val startX = multiply(width, 0.05f)
+  val endX = multiply(width, 0.95f)
+  val baselineY = multiply(height, 0.80f)
+  val quadPathId = pathCreate(startX, baselineY)
+  pathAppendQuadTo(quadPathId, multiply(width, 0.5f), multiply(height, 0.05f), endX, baselineY)
   paint(EMERALD)
-  drawPath(q)
-  val c1x = mul(w, 0.35f)
-  val c1y = mul(h, 0.95f)
-  val c2x = mul(w, 0.65f)
-  val c2y = mul(h, 0.05f)
-  val cu = pathCreate(x0, mul(h, 0.2f))
-  writer.pathAppendCubicTo(cu, c1x, c1y, c2x, c2y, x1, yL)
+  drawPath(quadPathId)
+
+  val cubicPathId = pathCreate(startX, multiply(height, 0.20f))
+  writer.pathAppendCubicTo(
+    cubicPathId,
+    multiply(width, 0.35f),
+    multiply(height, 0.95f),
+    multiply(width, 0.65f),
+    multiply(height, 0.05f),
+    endX,
+    baselineY,
+  )
   paint(VIOLET)
-  drawPath(cu)
-  paint(ROSE, fill = true)
-  drawCircle(x0, yL, 4f)
-  drawCircle(x1, yL, 4f)
+  drawPath(cubicPathId)
+
+  paint(ROSE, filled = true)
+  drawCircle(startX, baselineY, 4f)
+  drawCircle(endX, baselineY, 4f)
 }

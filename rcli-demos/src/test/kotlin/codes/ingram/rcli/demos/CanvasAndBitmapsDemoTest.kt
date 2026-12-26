@@ -31,8 +31,8 @@ class CanvasAndBitmapsDemoTest {
     val pieCells = cardCanvasCells(grid, "Resource Pie", nodes.getValue(CanvasDemos.PIE_CANVAS_ID))
     val ringCells =
       cardCanvasCells(grid, "Progress Rings", nodes.getValue(CanvasDemos.RINGS_CANVAS_ID))
-    val pieBraille = pieCells.filter { (_, _, c) -> isBraille(c) }
-    val ringBraille = ringCells.filter { (_, _, c) -> isBraille(c) }
+    val pieBraille = pieCells.filter { (_, _, cell) -> isBraille(cell) }
+    val ringBraille = ringCells.filter { (_, _, cell) -> isBraille(cell) }
 
     assertThat(pieBraille).isNotEmpty()
     assertThat(pieBraille.map { it.third.fg })
@@ -55,8 +55,8 @@ class CanvasAndBitmapsDemoTest {
         "Progress Rings",
         narrowNodes.getValue(CanvasDemos.RINGS_CANVAS_ID),
       )
-    assertThat(narrowPie.any { (_, _, c) -> isBraille(c) }).isTrue()
-    assertThat(narrowRing.any { (_, _, c) -> isBraille(c) }).isTrue()
+    assertThat(narrowPie.any { (_, _, cell) -> isBraille(cell) }).isTrue()
+    assertThat(narrowRing.any { (_, _, cell) -> isBraille(cell) }).isTrue()
     // Clipping negative control: outer margin cell stays canvas background with no Braille bleed
     val corner = narrow.frame.grid[0, 0]
     assertThat(corner.bg).isEqualTo(rgb(BG_CANVAS))
@@ -77,9 +77,9 @@ class CanvasAndBitmapsDemoTest {
     val bezierNode = nodes.getValue(CanvasDemos.BEZIER_CANVAS_ID)
     val spark0 = cardCanvasCells(grid0, "Live Sparkline", sparkNode)
     val bezier0 = cardCanvasCells(grid0, "Quad & Cubic Bezier", bezierNode)
-    assertThat(spark0.filter { (_, _, c) -> isBraille(c) }.map { it.third.fg })
+    assertThat(spark0.filter { (_, _, cell) -> isBraille(cell) }.map { it.third.fg })
       .containsAtLeast(rgb(CYAN), rgb(AMBER))
-    assertThat(bezier0.filter { (_, _, c) -> isBraille(c) }.map { it.third.fg })
+    assertThat(bezier0.filter { (_, _, cell) -> isBraille(cell) }.map { it.third.fg })
       .containsAtLeast(rgb(EMERALD), rgb(VIOLET), rgb(ROSE))
 
     // Negative control: zero time delta produces identical frame
@@ -140,16 +140,18 @@ class CanvasAndBitmapsDemoTest {
     val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
     val specCells =
       cardCanvasCells(grid, "RGB Spectrum", nodes.getValue(BitmapsDemos.SPECTRUM_BMP_ID))
-    val specHalf = specCells.filter { (_, _, c) -> c.grapheme == "\u2580" }
+    val specHalf = specCells.filter { (_, _, cell) -> cell.grapheme == "\u2580" }
     assertThat(specHalf).isNotEmpty()
-    assertThat(specHalf.any { (_, _, c) -> c.fg != c.bg }).isTrue()
-    val distinctPalette = specHalf.flatMap { (_, _, c) -> listOf(c.fg, c.bg) }.toSet()
+    assertThat(specHalf.any { (_, _, cell) -> cell.fg != cell.bg }).isTrue()
+    val distinctPalette = specHalf.flatMap { (_, _, cell) -> listOf(cell.fg, cell.bg) }.toSet()
     assertThat(distinctPalette.size).isAtLeast(8)
 
     val embCells = cardCanvasCells(grid, "ARGB Emblem", nodes.getValue(BitmapsDemos.EMBLEM_BMP_ID))
-    val embHalf = embCells.filter { (_, _, c) -> c.grapheme == "\u2580" || c.grapheme == "\u2584" }
+    val embHalf = embCells.filter { (_, _, cell) ->
+      cell.grapheme == "\u2580" || cell.grapheme == "\u2584"
+    }
     assertThat(embHalf).isNotEmpty()
-    val embColors = embCells.flatMap { (_, _, c) -> listOf(c.fg, c.bg) }.toSet()
+    val embColors = embCells.flatMap { (_, _, cell) -> listOf(cell.fg, cell.bg) }.toSet()
     assertThat(embColors).containsAtLeast(rgb(AMBER), rgb(CYAN), rgb(EMERALD))
     // Alpha compositing negative control: transparent corners preserve BG_CARD
     assertThat(embCells.first().third.bg).isEqualTo(rgb(BG_CARD))
@@ -183,7 +185,7 @@ class CanvasAndBitmapsDemoTest {
     cell.grapheme.length == 1 && cell.grapheme[0] in '\u2801'..'\u28FF'
 
   private fun shaderColors(cells: List<Triple<Int, Int, Cell>>): Set<TerminalColor> =
-    cells.flatMap { (_, _, c) -> listOf(c.fg, c.bg) }.toSet()
+    cells.flatMap { (_, _, cell) -> listOf(cell.fg, cell.bg) }.toSet()
 
   private fun rgb(argb: Int): TerminalColor.Rgb = TerminalColor.Rgb(argb)
 }

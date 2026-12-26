@@ -15,35 +15,15 @@ class DemoCatalogTest {
     val catalog = DemoCatalog.default
     assertThat(catalog.root.id).isEqualTo(DemoCatalog.ROOT_ID)
     assertThat(catalog.root.children.map { it.id })
-      .containsExactly(
-        "layouts",
-        "text",
-        "themes",
-        "canvas",
-        "bitmaps",
-        "animations",
-        "interactivity",
-        "showcase",
-      )
+      .containsExactly("layouts", "text", "themes", "canvas", "bitmaps")
       .inOrder()
 
     val allDemos = catalog.allDemos()
     val allCategories = catalog.allCategories()
-    assertThat(allDemos.map { it.id }).hasSize(18)
+    assertThat(allDemos.map { it.id }).hasSize(11)
     assertThat(catalog.root.totalDemoCount).isEqualTo(allDemos.size)
     assertThat(allCategories.map { it.id })
-      .containsExactly(
-        "root",
-        "layouts",
-        "layouts-adaptive",
-        "text",
-        "themes",
-        "canvas",
-        "bitmaps",
-        "animations",
-        "interactivity",
-        "showcase",
-      )
+      .containsExactly("root", "layouts", "layouts-adaptive", "text", "themes", "canvas", "bitmaps")
       .inOrder()
 
     for (demo in allDemos) {
@@ -61,9 +41,13 @@ class DemoCatalogTest {
     assertThat(deepPath?.map { it.id })
       .containsExactly("root", "layouts", "layouts-adaptive", "layouts-responsive-collapsible")
       .inOrder()
-    val pack2Path = catalog.breadcrumbPathTo("interactivity-focus-grid")
-    assertThat(pack2Path?.map { it.id })
-      .containsExactly("root", "interactivity", "interactivity-focus-grid")
+    val canvasPath = catalog.breadcrumbPathTo("canvas-pie-and-rings")
+    assertThat(canvasPath?.map { it.id })
+      .containsExactly("root", "canvas", "canvas-pie-and-rings")
+      .inOrder()
+    val bitmapsPath = catalog.breadcrumbPathTo("bitmaps-half-block-rgb")
+    assertThat(bitmapsPath?.map { it.id })
+      .containsExactly("root", "bitmaps", "bitmaps-half-block-rgb")
       .inOrder()
 
     // Negative controls
@@ -72,6 +56,7 @@ class DemoCatalogTest {
     assertThat(catalog.findNodeById("nonexistent-demo")).isNull()
     assertThat(catalog.findDemoById("layouts")).isNull()
     assertThat(catalog.findDemoById("canvas")).isNull()
+    assertThat(catalog.findDemoById("bitmaps")).isNull()
     assertThat(catalog.breadcrumbPathTo("nonexistent-demo")).isNull()
   }
 
