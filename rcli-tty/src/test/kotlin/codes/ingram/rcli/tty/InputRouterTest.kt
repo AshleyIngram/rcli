@@ -27,6 +27,9 @@ import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import com.google.common.truth.Truth.assertThat
+import java.io.IOError
+import java.io.IOException
+import java.io.UncheckedIOException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertFailsWith
@@ -168,10 +171,14 @@ class InputRouterTest {
       assertThat(router.poll(0L)).isEmpty()
       assertThat(backend.recordedReadTimeouts).isEmpty()
 
-      // Seed a pending ESC, advance past timeout, and send SIGINT.
+      // Seed a pending ESC; negative control: poll(0L) before expiry returns empty without reading.
       backend.enqueue(0x1B)
       assertThat(router.poll(5L)).isEmpty()
       val readCountBeforeZeroPoll = backend.recordedReadTimeouts.size
+      assertThat(router.poll(0L)).isEmpty()
+      assertThat(backend.recordedReadTimeouts).hasSize(readCountBeforeZeroPoll)
+
+      // Advance past timeout and send SIGINT; poll(0L) drains both without reading backend.
       backend.advanceMs(25L)
       backend.emitSignal(TerminalSignal.INT)
 
@@ -179,6 +186,96 @@ class InputRouterTest {
         .containsExactly(TerminalEvent.Interrupt, keyEvent(KeyCode.Escape))
         .inOrder()
       assertThat(backend.recordedReadTimeouts).hasSize(readCountBeforeZeroPoll)
+    }
+  }
+
+  @Test
+  fun poll_earlyReadTimeoutWakeup_finishesEscapeWaitAndEmitsEscape() {
+    val backend = FakeClockBackend()
+    backend.enqueueStep { 0x1B }
+    backend.enqueueStep {
+      backend.advanceNanos(24_500_000L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    InputRouter(backend, VtInputParser(), 25L, null, 0, 0, backend::nowNanos).use { router ->
+      val events = router.poll(100L)
+      assertThat(events).containsExactly(keyEvent(KeyCode.Escape))
+      assertThat(backend.recordedReadTimeouts).containsExactly(100L, 25L, 1L).inOrder()
+      assertThat(backend.nowNanos).isEqualTo(25_500_000L)
+    }
+
+    // Negative control: when poll budget itself is shorter than escapeTimeoutMs, finishes the
+    // remaining poll budget cleanly without flushing ESC early.
+    val shortBudgetBackend = FakeClockBackend()
+    shortBudgetBackend.enqueueStep { 0x1B }
+    shortBudgetBackend.enqueueStep {
+      shortBudgetBackend.advanceNanos(20_000_000L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    InputRouter(
+        shortBudgetBackend,
+        VtInputParser(),
+        25L,
+        null,
+        0,
+        0,
+        shortBudgetBackend::nowNanos,
+      )
+      .use { router ->
+        assertThat(router.poll(24L)).isEmpty()
+        assertThat(shortBudgetBackend.recordedReadTimeouts).containsExactly(24L, 24L, 4L).inOrder()
+        assertThat(shortBudgetBackend.nowNanos).isEqualTo(24_000_000L)
+      }
+  }
+
+  @Test
+  fun poll_signalAndExpiredEscapeOnReadTimeout_emitsBothEvents() {
+    val intBackend = FakeClockBackend()
+    intBackend.enqueueStep { 0x1B }
+    intBackend.enqueueStep {
+      intBackend.advanceMs(25L)
+      intBackend.emitSignal(TerminalSignal.INT)
+      TerminalBackend.READ_TIMEOUT
+    }
+    InputRouter(intBackend, VtInputParser(), 25L, null, 0, 0, intBackend::nowNanos).use { router ->
+      assertThat(router.poll(100L))
+        .containsExactly(TerminalEvent.Interrupt, keyEvent(KeyCode.Escape))
+        .inOrder()
+    }
+
+    val winchBackend = FakeClockBackend(initialSize = TerminalSize(80, 24))
+    winchBackend.enqueueStep { 0x1B }
+    winchBackend.enqueueStep {
+      winchBackend.advanceMs(25L)
+      winchBackend.currentSize = TerminalSize(100, 35)
+      winchBackend.emitSignal(TerminalSignal.WINCH)
+      TerminalBackend.READ_TIMEOUT
+    }
+    InputRouter(winchBackend, VtInputParser(), 25L, null, 0, 0, winchBackend::nowNanos).use { router
+      ->
+      assertThat(router.poll(100L))
+        .containsExactly(TerminalEvent.Resize(TerminalSize(100, 35)), keyEvent(KeyCode.Escape))
+        .inOrder()
+    }
+  }
+
+  @Test
+  fun poll_preExistingPendingEscapeAndExternalReset_syncsEscapeTimer() {
+    val backend = FakeClockBackend()
+    val parser = VtInputParser()
+    assertThat(parser.feed(byteArrayOf(0x1B))).isEmpty()
+
+    InputRouter(backend, parser, 25L, null, 0, 0, backend::nowNanos).use { router ->
+      assertThat(router.poll(10L)).isEmpty()
+      assertThat(router.poll(20L)).containsExactly(keyEvent(KeyCode.Escape))
+      assertThat(backend.nowNanos).isEqualTo(25_000_000L)
+
+      // External parser.reset() clears stale timer without emitting a spurious Escape.
+      backend.enqueue(0x1B)
+      assertThat(router.poll(5L)).isEmpty()
+      parser.reset()
+      backend.advanceMs(50L)
+      assertThat(router.poll(0L)).isEmpty()
     }
   }
 
@@ -320,6 +417,41 @@ class InputRouterTest {
   }
 
   @Test
+  fun poll_winchConcurrentCloseIoErrors_dropsWhenClosedAndPropagatesWhenOpen() {
+    val factories: List<() -> Throwable> =
+      listOf(
+        { IOError(IOException("pty closed")) },
+        { IOException("ebadf") },
+        { UncheckedIOException(IOException("closed stream")) },
+      )
+
+    for (factory in factories) {
+      // Concurrent close: backend becomes closed before throwing -> resize is dropped cleanly.
+      val racingBackend = FakeClockBackend()
+      racingBackend.onSizeCalled = {
+        racingBackend.close()
+        throw factory()
+      }
+      InputRouter(racingBackend, VtInputParser(), 25L, null, 0, 0, racingBackend::nowNanos).use {
+        router ->
+        racingBackend.emitSignal(TerminalSignal.WINCH)
+        assertThat(router.poll(0L)).isEmpty()
+      }
+
+      // Negative control: same exception while backend is still OPEN MUST propagate.
+      val openBackend = FakeClockBackend()
+      val expected = factory()
+      openBackend.onSizeCalled = { throw expected }
+      InputRouter(openBackend, VtInputParser(), 25L, null, 0, 0, openBackend::nowNanos).use { router
+        ->
+        openBackend.emitSignal(TerminalSignal.WINCH)
+        val thrown = assertFailsWith<Throwable> { router.poll(0L) }
+        assertThat(thrown).isSameInstanceAs(expected)
+      }
+    }
+  }
+
+  @Test
   fun constructor_winchRegistrationFails_rollsBackIntHandleAndPreservesSuppressed() {
     val intClosed = AtomicInteger(0)
     val backend = FakeClockBackend()
@@ -370,6 +502,36 @@ class InputRouterTest {
     assertThat(backend.isClosed).isFalse()
   }
 
+  @Test
+  fun poll_testTerminalBackendInputAndSignals_routesEscapeMouseAndResize() {
+    TestTerminalBackend(initialSize = TerminalSize(80, 24)).use { backend ->
+      InputRouter(backend).use { router ->
+        backend.pushInput("\u001B[A")
+        assertThat(router.poll(50L)).containsExactly(keyEvent(KeyCode.Up))
+
+        backend.pushInput("\u001B[<0;5;3M")
+        assertThat(router.poll(50L))
+          .containsExactly(
+            TerminalEvent.Input(
+              TerminalInputEvent.Pointer(PointerKind.DOWN, col = 4, row = 2, MouseButton.LEFT),
+            ),
+          )
+
+        backend.resize(100, 30, emitSignal = true)
+        assertThat(router.poll(0L)).containsExactly(TerminalEvent.Resize(TerminalSize(100, 30)))
+
+        backend.pushInput(byteArrayOf(0x03))
+        val ctrlCEvent = router.poll(50L).single() as TerminalEvent.Input
+        assertThat(InputRouter.isInterruptKey(ctrlCEvent.event as TerminalInputEvent.Key)).isTrue()
+
+        backend.pushEof()
+        assertThat(router.poll(50L)).containsExactly(TerminalEvent.Eof)
+      }
+    }
+  }
+}
+
+class InputRouterDispatchTest {
   @Test
   fun mapPointer_subViewportBounds_translatesInBoundsAndDropsOutOfBoundsDownAndScroll() {
     val backend = FakeClockBackend()
@@ -422,6 +584,210 @@ class InputRouterTest {
         router.setViewportBounds(size = null, originCol = 4, originRow = 2)
         val outsideDown = TerminalInputEvent.Pointer(PointerKind.DOWN, col = 0, row = 0)
         assertThat(router.mapPointer(outsideDown)).isEqualTo(outsideDown.copy(col = -4, row = -2))
+      }
+  }
+
+  @Test
+  fun constructorAndSetViewportBounds_negativeOrigin_throwsWithoutLeakingOrMutating() {
+    val backend = FakeClockBackend()
+    assertFailsWith<IllegalArgumentException> {
+      InputRouter(backend, originCol = -1, originRow = 0)
+    }
+    assertFailsWith<IllegalArgumentException> {
+      InputRouter(backend, originCol = 0, originRow = -1)
+    }
+    assertFailsWith<IllegalArgumentException> {
+      InputRouter(backend, originCol = -3, originRow = -2)
+    }
+    // Validation must fail before registering any signal handlers.
+    assertThat(backend.activeSignalCount(TerminalSignal.INT)).isEqualTo(0)
+    assertThat(backend.activeSignalCount(TerminalSignal.WINCH)).isEqualTo(0)
+
+    InputRouter(
+        backend,
+        viewportSize = TerminalSize(10, 5),
+        originCol = 4,
+        originRow = 2,
+      )
+      .use { router ->
+        assertFailsWith<IllegalArgumentException> {
+          router.setViewportBounds(TerminalSize(20, 10), originCol = -1, originRow = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+          router.setViewportBounds(TerminalSize(20, 10), originCol = 3, originRow = -1)
+        }
+        // Prior bounds (10x5 at origin 4,2) MUST remain intact after rejected mutations.
+        val topLeft = TerminalInputEvent.Pointer(PointerKind.DOWN, col = 4, row = 2)
+        assertThat(router.mapPointer(topLeft)).isEqualTo(topLeft.copy(col = 0, row = 0))
+        assertThat(
+            router.mapPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 14, row = 2)),
+          )
+          .isNull()
+      }
+  }
+
+  @Test
+  fun mapPointerAndDispatch_pixelCoordsWithOrigins_clearsAtNonZeroAndPreservesAtZero() {
+    val actions = mutableListOf<HostActionEvent>()
+    val player =
+      TerminalDocumentPlayer(
+        profile = StandardTerminalProfile(),
+        onHostAction = { actions.add(it) },
+      )
+    player.setViewport(TerminalMetrics(columns = 20, rows = 8))
+    player.load(encodeButtonOnlyDocument(actionId = 505))
+    player.renderFrame()
+
+    val backend = FakeClockBackend()
+    InputRouter(
+        backend,
+        viewportSize = TerminalSize(20, 8),
+        originCol = 10,
+        originRow = 5,
+      )
+      .use { router ->
+        val globalDown =
+          TerminalInputEvent.Pointer(
+            PointerKind.DOWN,
+            col = 12,
+            row = 6,
+            pixelX = 100f,
+            pixelY = 104f,
+          )
+        val globalUp = globalDown.copy(kind = PointerKind.UP)
+
+        assertThat(router.mapPointer(globalDown))
+          .isEqualTo(globalDown.copy(col = 2, row = 1, pixelX = null, pixelY = null))
+
+        // Dispatching with global pixel coords hits the translated local button (not local
+        // 100,104).
+        router.dispatch(globalDown, player)
+        assertThat(router.dispatch(globalUp, player)).isTrue()
+        assertThat(actions).containsExactly(HostActionEvent.IdAction(505, ""))
+
+        // Outside-viewport UP carrying global pixel coords inside local button MUST NOT spoof a
+        // tap.
+        actions.clear()
+        router.dispatch(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 10, row = 5), player)
+        val spoofedUp =
+          TerminalInputEvent.Pointer(
+            PointerKind.UP,
+            col = 0,
+            row = 0,
+            pixelX = 4f,
+            pixelY = 8f,
+          )
+        assertThat(router.mapPointer(spoofedUp))
+          .isEqualTo(spoofedUp.copy(col = -10, row = -5, pixelX = null, pixelY = null))
+        router.dispatch(spoofedUp, player)
+        assertThat(actions).isEmpty()
+
+        // Negative control: at (0, 0) origin, sub-cell pixelX/pixelY are preserved verbatim.
+        router.setViewportBounds(TerminalSize(20, 8), originCol = 0, originRow = 0)
+        val zeroOriginDown =
+          TerminalInputEvent.Pointer(
+            PointerKind.DOWN,
+            col = 2,
+            row = 1,
+            pixelX = 19.5f,
+            pixelY = 23.25f,
+          )
+        assertThat(router.mapPointer(zeroOriginDown)).isSameInstanceAs(zeroOriginDown)
+      }
+  }
+
+  @Test
+  fun mapPointer_extremeIntCoordinates_preventsOverflowAndSaturates() {
+    val backend = FakeClockBackend()
+    val hugeOriginCol = Int.MAX_VALUE - 4
+    val hugeOriginRow = Int.MAX_VALUE - 2
+    InputRouter(
+        backend,
+        viewportSize = TerminalSize(10, 5),
+        originCol = hugeOriginCol,
+        originRow = hugeOriginRow,
+      )
+      .use { router ->
+        // Int.MIN_VALUE - (Int.MAX_VALUE - 4) would wrap to +5 in 32-bit Int; must drop as OOB!
+        assertThat(
+            router.mapPointer(
+              TerminalInputEvent.Pointer(
+                PointerKind.DOWN,
+                col = Int.MIN_VALUE,
+                row = hugeOriginRow,
+              ),
+            ),
+          )
+          .isNull()
+        assertThat(
+            router.mapPointer(
+              TerminalInputEvent.Pointer(
+                PointerKind.SCROLL,
+                col = hugeOriginCol,
+                row = Int.MIN_VALUE,
+                button = MouseButton.NONE,
+                scrollDeltaY = 1,
+              ),
+            ),
+          )
+          .isNull()
+
+        // MOVE and UP saturate to Int.MIN_VALUE instead of wrapping to positive in-bounds coords.
+        for (kind in listOf(PointerKind.MOVE, PointerKind.UP)) {
+          val ev =
+            TerminalInputEvent.Pointer(
+              kind,
+              col = Int.MIN_VALUE,
+              row = Int.MIN_VALUE,
+              pixelX = 12f,
+              pixelY = 16f,
+            )
+          assertThat(router.mapPointer(ev))
+            .isEqualTo(
+              ev.copy(col = Int.MIN_VALUE, row = Int.MIN_VALUE, pixelX = null, pixelY = null),
+            )
+        }
+
+        // Positive control: Int.MAX_VALUE lands cleanly in bounds at local (4, 2).
+        val maxInBounds =
+          TerminalInputEvent.Pointer(PointerKind.DOWN, col = Int.MAX_VALUE, row = Int.MAX_VALUE)
+        assertThat(router.mapPointer(maxInBounds))
+          .isEqualTo(maxInBounds.copy(col = 4, row = 2, pixelX = null, pixelY = null))
+      }
+  }
+
+  @Test
+  fun dispatch_dragOutsideViewport_cancelsTapWithoutWedgingSubsequentClick() {
+    val actions = mutableListOf<HostActionEvent>()
+    val player =
+      TerminalDocumentPlayer(
+        profile = StandardTerminalProfile(),
+        onHostAction = { actions.add(it) },
+      )
+    player.setViewport(TerminalMetrics(columns = 20, rows = 8))
+    player.load(encodeButtonOnlyDocument(actionId = 606))
+    player.renderFrame()
+
+    InputRouter(
+        FakeClockBackend(),
+        viewportSize = TerminalSize(20, 8),
+        originCol = 10,
+        originRow = 5,
+      )
+      .use { router ->
+        // Press inside button at local (2, 1), drag & release outside viewport at local (-8, -4).
+        router.dispatch(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 12, row = 6), player)
+        router.dispatch(TerminalInputEvent.Pointer(PointerKind.MOVE, col = 2, row = 1), player)
+        router.dispatch(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1), player)
+        assertThat(actions).isEmpty()
+
+        // Subsequent in-bounds click MUST succeed (gesture tracker not wedged).
+        router.dispatch(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 12, row = 6), player)
+        assertThat(
+            router.dispatch(TerminalInputEvent.Pointer(PointerKind.UP, col = 12, row = 6), player),
+          )
+          .isTrue()
+        assertThat(actions).containsExactly(HostActionEvent.IdAction(606, ""))
       }
   }
 
@@ -482,15 +848,22 @@ class InputRouterTest {
       .isTrue()
 
     InputRouter(FakeClockBackend()).use { router ->
-      // Negative controls: empty paste and control-only paste return false without mutating text.
+      // Negative controls: empty paste and control/surrogate-only paste return false cleanly.
       assertThat(router.dispatchPaste(TerminalEvent.Paste(""), player)).isFalse()
       assertThat(
-          router.dispatchPaste(TerminalEvent.Paste("\u0000\u0007\u0009\u007F\u0085"), player),
+          router.dispatchPaste(
+            TerminalEvent.Paste(
+              "\u0000\u0003\u0007\u0009\u001B\u007F\u0080\u0085\u009F\uDFFF\uD800",
+            ),
+            player,
+          ),
         )
         .isFalse()
       assertThat(player.snapshotState()[TEXT_DATA_ID]).isEqualTo("")
 
-      val payload = "Hi \uD83D\uDE80\r\nline2\rline3\n\u0000\u0007\t\u007F\u0085\uD800end"
+      val payload =
+        "Hi \uD83D\uDE80\r\nline2\rline3\n" +
+          "\u0000\u0003\u0007\t\u001B\u007F\u0080\u0085\u009F\uDFFF\uD800end"
       assertThat(router.dispatchPaste(TerminalEvent.Paste(payload), player)).isTrue()
       assertThat(player.snapshotState()[TEXT_DATA_ID])
         .isEqualTo("Hi \uD83D\uDE80\nline2\nline3\nend")
@@ -524,6 +897,29 @@ class InputRouterTest {
       // Verify button really is still focused (proving the guard prevented activation).
       assertThat(player.dispatchKey(TerminalInputEvent.Key(KeyCode.Char(' '.code)))).isTrue()
       assertThat(actions).containsExactly(HostActionEvent.IdAction(303, ""))
+
+      // Bare CR commits single-line input identically without leaking trailing "b " to the button.
+      val crActions = mutableListOf<HostActionEvent>()
+      val crPlayer =
+        TerminalDocumentPlayer(
+          profile = StandardTerminalProfile(),
+          onHostAction = { crActions.add(it) },
+        )
+      crPlayer.setViewport(TerminalMetrics(columns = 20, rows = 8))
+      crPlayer.load(encodeTextInputAndButtonDocument(singleLine = true, actionId = 304))
+      crPlayer.renderFrame()
+      assertThat(crPlayer.dispatchKey(TerminalInputEvent.Key(KeyCode.Tab))).isTrue()
+      crPlayer.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 2, row = 1))
+      assertThat(
+          crPlayer.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 2, row = 1)),
+        )
+        .isTrue()
+
+      assertThat(router.dispatchPaste(TerminalEvent.Paste("a\rb "), crPlayer)).isTrue()
+      assertThat(crPlayer.snapshotState()[TEXT_DATA_ID]).isEqualTo("a")
+      assertThat(crActions).isEmpty()
+      assertThat(crPlayer.dispatchKey(TerminalInputEvent.Key(KeyCode.Char(' '.code)))).isTrue()
+      assertThat(crActions).containsExactly(HostActionEvent.IdAction(304, ""))
     }
   }
 
@@ -570,6 +966,7 @@ class InputRouterTest {
       listOf(
         TerminalInputEvent.Key(KeyCode.Char('c'.code), KeyModifiers(ctrl = true, shift = true)),
         TerminalInputEvent.Key(KeyCode.Char('c'.code), KeyModifiers(ctrl = true, alt = true)),
+        TerminalInputEvent.Key(KeyCode.Char('c'.code), KeyModifiers(ctrl = true, meta = true)),
         TerminalInputEvent.Key(KeyCode.Char('c'.code), ctrl, KeyEventType.RELEASE),
         TerminalInputEvent.Key(KeyCode.Char('c'.code), ctrl, KeyEventType.REPEAT),
         TerminalInputEvent.Key(KeyCode.Char('c'.code), KeyModifiers.NONE),
@@ -581,111 +978,81 @@ class InputRouterTest {
       assertThat(InputRouter.isInterruptKey(key)).isFalse()
     }
   }
-
-  @Test
-  fun poll_testTerminalBackendInputAndSignals_routesEscapeMouseAndResize() {
-    TestTerminalBackend(initialSize = TerminalSize(80, 24)).use { backend ->
-      InputRouter(backend).use { router ->
-        backend.pushInput("\u001B[A")
-        assertThat(router.poll(50L)).containsExactly(keyEvent(KeyCode.Up))
-
-        backend.pushInput("\u001B[<0;5;3M")
-        assertThat(router.poll(50L))
-          .containsExactly(
-            TerminalEvent.Input(
-              TerminalInputEvent.Pointer(PointerKind.DOWN, col = 4, row = 2, MouseButton.LEFT),
-            ),
-          )
-
-        backend.resize(100, 30, emitSignal = true)
-        assertThat(router.poll(0L)).containsExactly(TerminalEvent.Resize(TerminalSize(100, 30)))
-
-        backend.pushInput(byteArrayOf(0x03))
-        val ctrlCEvent = router.poll(50L).single() as TerminalEvent.Input
-        assertThat(InputRouter.isInterruptKey(ctrlCEvent.event as TerminalInputEvent.Key)).isTrue()
-
-        backend.pushEof()
-        assertThat(router.poll(50L)).containsExactly(TerminalEvent.Eof)
-      }
-    }
-  }
-
-  private companion object {
-    const val TEXT_DATA_ID: Int = 42
-
-    fun keyEvent(code: KeyCode, mods: KeyModifiers = KeyModifiers.NONE): TerminalEvent.Input =
-      TerminalEvent.Input(TerminalInputEvent.Key(code, mods))
-
-    fun encodeDocument(build: (WireBuffer) -> Unit): ByteArray {
-      val wb = WireBuffer()
-      build(wb)
-      return wb.buffer.copyOf(wb.size())
-    }
-
-    fun writeV8Header(wb: WireBuffer, width: Int, height: Int) {
-      wb.start(Operations.HEADER)
-      wb.writeInt(76283905)
-      wb.writeInt(2)
-      wb.writeInt(0)
-      wb.writeInt(3)
-      writeIntProperty(wb, Header.DOC_WIDTH, width)
-      writeIntProperty(wb, Header.DOC_HEIGHT, height)
-      writeIntProperty(
-        wb,
-        Header.DOC_PROFILES,
-        RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
-      )
-    }
-
-    fun writeIntProperty(wb: WireBuffer, key: Short, value: Int) {
-      wb.writeShort(key.toInt())
-      wb.writeShort(Int.SIZE_BYTES)
-      wb.writeInt(value)
-    }
-
-    fun encodeButtonOnlyDocument(actionId: Int): ByteArray = encodeDocument { wb ->
-      writeV8Header(wb, width = 160, height = 128)
-      RootLayoutComponent.apply(wb, 1)
-      BoxLayout.apply(wb, 10, -1, 0, 0)
-      WidthModifierOperation.apply(wb, 0, 80f)
-      HeightModifierOperation.apply(wb, 0, 32f)
-      PropertyBundleModifierOperation.apply(wb, 100, -1, intArrayOf(1, 34), intArrayOf(0, 1))
-      ClickModifierOperation.apply(wb)
-      HostActionOperation.apply(wb, actionId)
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-      ContainerEnd.apply(wb)
-    }
-
-    fun encodeTextInputAndButtonDocument(singleLine: Boolean, actionId: Int): ByteArray =
-      encodeDocument { wb ->
-        writeV8Header(wb, width = 160, height = 128)
-        TextData.apply(wb, TEXT_DATA_ID, "")
-        RootLayoutComponent.apply(wb, 1)
-        ColumnLayout.apply(wb, 2, -1, 0, 0, 0f)
-        LayoutComponentContent.apply(wb, 3)
-
-        val flags = if (singleLine) TextInputLayout.FLAG_SINGLE_LINE else 0
-        TextInputLayout.apply(wb, 10, -1, TEXT_DATA_ID, 0, 0, flags, 0, 0, 0, 0)
-        WidthModifierOperation.apply(wb, 0, 120f)
-        HeightModifierOperation.apply(wb, 0, 32f)
-        ContainerEnd.apply(wb)
-
-        BoxLayout.apply(wb, 20, -1, 0, 0)
-        WidthModifierOperation.apply(wb, 0, 80f)
-        HeightModifierOperation.apply(wb, 0, 32f)
-        PropertyBundleModifierOperation.apply(wb, 200, -1, intArrayOf(1, 34), intArrayOf(0, 1))
-        ClickModifierOperation.apply(wb)
-        HostActionOperation.apply(wb, actionId)
-        ContainerEnd.apply(wb)
-        ContainerEnd.apply(wb)
-
-        ContainerEnd.apply(wb)
-        ContainerEnd.apply(wb)
-        ContainerEnd.apply(wb)
-      }
-  }
 }
+
+private const val TEXT_DATA_ID: Int = 42
+
+private fun keyEvent(code: KeyCode, mods: KeyModifiers = KeyModifiers.NONE): TerminalEvent.Input =
+  TerminalEvent.Input(TerminalInputEvent.Key(code, mods))
+
+private fun encodeDocument(build: (WireBuffer) -> Unit): ByteArray {
+  val wb = WireBuffer()
+  build(wb)
+  return wb.buffer.copyOf(wb.size())
+}
+
+private fun writeV8Header(wb: WireBuffer, width: Int, height: Int) {
+  wb.start(Operations.HEADER)
+  wb.writeInt(76283905)
+  wb.writeInt(2)
+  wb.writeInt(0)
+  wb.writeInt(3)
+  writeIntProperty(wb, Header.DOC_WIDTH, width)
+  writeIntProperty(wb, Header.DOC_HEIGHT, height)
+  writeIntProperty(
+    wb,
+    Header.DOC_PROFILES,
+    RcProfiles.PROFILE_ANDROIDX or RcProfiles.PROFILE_EXPERIMENTAL,
+  )
+}
+
+private fun writeIntProperty(wb: WireBuffer, key: Short, value: Int) {
+  wb.writeShort(key.toInt())
+  wb.writeShort(Int.SIZE_BYTES)
+  wb.writeInt(value)
+}
+
+private fun encodeButtonOnlyDocument(actionId: Int): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 160, height = 128)
+  RootLayoutComponent.apply(wb, 1)
+  BoxLayout.apply(wb, 10, -1, 0, 0)
+  WidthModifierOperation.apply(wb, 0, 80f)
+  HeightModifierOperation.apply(wb, 0, 32f)
+  PropertyBundleModifierOperation.apply(wb, 100, -1, intArrayOf(1, 34), intArrayOf(0, 1))
+  ClickModifierOperation.apply(wb)
+  HostActionOperation.apply(wb, actionId)
+  ContainerEnd.apply(wb)
+  ContainerEnd.apply(wb)
+  ContainerEnd.apply(wb)
+}
+
+private fun encodeTextInputAndButtonDocument(singleLine: Boolean, actionId: Int): ByteArray =
+  encodeDocument { wb ->
+    writeV8Header(wb, width = 160, height = 128)
+    TextData.apply(wb, TEXT_DATA_ID, "")
+    RootLayoutComponent.apply(wb, 1)
+    ColumnLayout.apply(wb, 2, -1, 0, 0, 0f)
+    LayoutComponentContent.apply(wb, 3)
+
+    val flags = if (singleLine) TextInputLayout.FLAG_SINGLE_LINE else 0
+    TextInputLayout.apply(wb, 10, -1, TEXT_DATA_ID, 0, 0, flags, 0, 0, 0, 0)
+    WidthModifierOperation.apply(wb, 0, 120f)
+    HeightModifierOperation.apply(wb, 0, 32f)
+    ContainerEnd.apply(wb)
+
+    BoxLayout.apply(wb, 20, -1, 0, 0)
+    WidthModifierOperation.apply(wb, 0, 80f)
+    HeightModifierOperation.apply(wb, 0, 32f)
+    PropertyBundleModifierOperation.apply(wb, 200, -1, intArrayOf(1, 34), intArrayOf(0, 1))
+    ClickModifierOperation.apply(wb)
+    HostActionOperation.apply(wb, actionId)
+    ContainerEnd.apply(wb)
+    ContainerEnd.apply(wb)
+
+    ContainerEnd.apply(wb)
+    ContainerEnd.apply(wb)
+    ContainerEnd.apply(wb)
+  }
 
 private class FakeClockBackend(
   initialSize: TerminalSize = TerminalSize.DEFAULT,
@@ -709,6 +1076,10 @@ private class FakeClockBackend(
 
   fun advanceMs(ms: Long) {
     nowNanos += ms * 1_000_000L
+  }
+
+  fun advanceNanos(nanos: Long) {
+    nowNanos += nanos
   }
 
   fun enqueue(vararg values: Int) {

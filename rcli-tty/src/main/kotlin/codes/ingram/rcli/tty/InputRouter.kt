@@ -6,6 +6,9 @@ import codes.ingram.rcli.core.events.KeyModifiers
 import codes.ingram.rcli.core.events.PointerKind
 import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
+import java.io.IOError
+import java.io.IOException
+import java.io.UncheckedIOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -13,7 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * OS signal coalescing (`SIGINT` / `SIGWINCH`), sub-viewport pointer translation, and safe
  * bracketed-paste dispatch into [TerminalDocumentPlayer].
  *
- * Closing this router unregisters its signal handlers idempotently without closing [backend].
+ * [poll], [setViewportBounds], [mapPointer], [dispatch], and [dispatchPaste] are confined to a
+ * single polling/event-loop thread, while OS signal delivery and [close] are thread-safe. Closing
+ * this router unregisters its signal handlers idempotently without closing [backend].
  */
 class InputRouter
 internal constructor(
@@ -56,6 +61,8 @@ internal constructor(
 
   init {
     require(escapeTimeoutMs >= 1L) { "escapeTimeoutMs must be >= 1, was $escapeTimeoutMs" }
+    require(originCol >= 0) { "originCol must be >= 0, was $originCol" }
+    require(originRow >= 0) { "originRow must be >= 0, was $originRow" }
     escapeTimeoutNanos = clampMillisToNanos(escapeTimeoutMs)
     val registeredInt = backend.onSignal(TerminalSignal.INT) { pendingInterrupt.set(true) }
     winchHandle = registerWinchOrRollback(registeredInt)
@@ -86,8 +93,14 @@ internal constructor(
     return events
   }
 
-  /** Updates the sub-viewport bounds used by [mapPointer] and [dispatch]. */
+  /**
+   * Updates the sub-viewport bounds used by [mapPointer] and [dispatch]. Both [originCol] and
+   * [originRow] must be non-negative; invalid values throw [IllegalArgumentException] without
+   * mutating existing bounds.
+   */
   fun setViewportBounds(size: TerminalSize?, originCol: Int = 0, originRow: Int = 0) {
+    require(originCol >= 0) { "originCol must be >= 0, was $originCol" }
+    require(originRow >= 0) { "originRow must be >= 0, was $originRow" }
     this.viewportSize = size
     this.originCol = originCol
     this.originRow = originRow
@@ -98,22 +111,26 @@ internal constructor(
    *
    * When a [viewportSize] is configured, out-of-bounds [PointerKind.DOWN] and [PointerKind.SCROLL]
    * events are dropped (`null`), while [PointerKind.MOVE], [PointerKind.UP], and
-   * [PointerKind.CANCEL] are forwarded unclamped so active drags terminate cleanly.
+   * [PointerKind.CANCEL] are forwarded with saturated local coordinates so active drags terminate
+   * cleanly. When `originCol != 0 || originRow != 0`, terminal-global `pixelX`/`pixelY` are cleared
+   * (`null`) so downstream hit-testing derives local coordinates from the translated cell position;
+   * at `(0, 0)` origin the original event (including any sub-cell `pixelX`/`pixelY`) is preserved.
    */
   fun mapPointer(event: TerminalInputEvent.Pointer): TerminalInputEvent.Pointer? {
-    val localCol = event.col - originCol
-    val localRow = event.row - originRow
+    val localColLong = event.col.toLong() - originCol.toLong()
+    val localRowLong = event.row.toLong() - originRow.toLong()
     val bounds = viewportSize
     val outsideBounds =
-      bounds != null && (localCol !in 0 until bounds.columns || localRow !in 0 until bounds.rows)
+      bounds != null &&
+        (localColLong !in 0L until bounds.columns.toLong() ||
+          localRowLong !in 0L until bounds.rows.toLong())
     if (outsideBounds && (event.kind == PointerKind.DOWN || event.kind == PointerKind.SCROLL)) {
       return null
     }
-    return if (localCol == event.col && localRow == event.row) {
-      event
-    } else {
-      event.copy(col = localCol, row = localRow)
-    }
+    if (originCol == 0 && originRow == 0) return event
+    val localCol = localColLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    val localRow = localRowLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    return event.copy(col = localCol, row = localRow, pixelX = null, pixelY = null)
   }
 
   /**
@@ -190,10 +207,14 @@ internal constructor(
 
     val waitNanos = computeWaitNanos(pollRemaining, now)
     val readTimeoutMs = (waitNanos.coerceAtLeast(1L) - 1L) / NANOS_PER_MILLI + 1L
-    return handleReadResult(backend.readByte(readTimeoutMs), events)
+    return handleReadResult(backend.readByte(readTimeoutMs), now, events)
   }
 
-  private fun handleReadResult(byte: Int, events: MutableList<TerminalEvent>): Boolean =
+  private fun handleReadResult(
+    byte: Int,
+    beforeReadNanos: Long,
+    events: MutableList<TerminalEvent>,
+  ): Boolean =
     when (byte) {
       TerminalBackend.READ_EOF -> {
         parser.flushEof(events)
@@ -202,9 +223,10 @@ internal constructor(
         false
       }
       TerminalBackend.READ_TIMEOUT -> {
+        val afterRead = clockNanos()
         drainSignals(events)
-        if (events.isEmpty()) flushExpiredEscape(clockNanos(), events)
-        false
+        flushExpiredEscape(afterRead, events)
+        events.isEmpty() && (afterRead - beforeReadNanos) > 0L
       }
       else -> {
         val wasPending = parser.hasPendingEscape
@@ -244,9 +266,18 @@ internal constructor(
     return try {
       backend.size()
     } catch (e: IllegalStateException) {
-      if (backend.isClosed) null else throw e
+      nullIfClosedOrRethrow(e)
+    } catch (e: IOException) {
+      nullIfClosedOrRethrow(e)
+    } catch (e: UncheckedIOException) {
+      nullIfClosedOrRethrow(e)
+    } catch (e: IOError) {
+      nullIfClosedOrRethrow(e)
     }
   }
+
+  private fun nullIfClosedOrRethrow(e: Throwable): TerminalSize? =
+    if (backend.isClosed) null else throw e
 
   private fun flushExpiredEscape(nowNanos: Long, events: MutableList<TerminalEvent>) {
     if (!parser.hasPendingEscape || !hasEscapeTimer) return
