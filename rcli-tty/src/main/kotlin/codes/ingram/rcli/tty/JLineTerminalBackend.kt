@@ -3,6 +3,7 @@ package codes.ingram.rcli.tty
 import java.io.IOError
 import java.io.IOException
 import java.io.OutputStream
+import java.io.UncheckedIOException
 import java.nio.charset.StandardCharsets
 import java.util.EnumMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -17,14 +18,12 @@ import org.jline.utils.NonBlockingInputStream
 internal interface ShutdownHookRegistry {
   fun register(hook: Thread)
 
-  fun unregister(hook: Thread)
+  fun unregister(hook: Thread): Boolean
 
   object JvmRuntime : ShutdownHookRegistry {
     override fun register(hook: Thread) = Runtime.getRuntime().addShutdownHook(hook)
 
-    override fun unregister(hook: Thread) {
-      Runtime.getRuntime().removeShutdownHook(hook)
-    }
+    override fun unregister(hook: Thread) = Runtime.getRuntime().removeShutdownHook(hook)
   }
 }
 
@@ -98,8 +97,8 @@ internal constructor(
     synchronized(stateLock) {
       if (closed.get()) return
       val saved = originalAttributes ?: return
-      originalAttributes = null
       terminal.setAttributes(saved)
+      originalAttributes = null
     }
   }
 
@@ -109,7 +108,8 @@ internal constructor(
     return try {
       when (val value = nonBlockingInput.read(timeoutMs)) {
         NonBlockingInputStream.EOF -> TerminalBackend.READ_EOF
-        NonBlockingInputStream.READ_EXPIRED -> TerminalBackend.READ_TIMEOUT
+        NonBlockingInputStream.READ_EXPIRED ->
+          if (closed.get()) TerminalBackend.READ_EOF else TerminalBackend.READ_TIMEOUT
         else -> value and 0xFF
       }
     } catch (_: ClosedException) {
@@ -136,7 +136,9 @@ internal constructor(
       synchronized(stateLock) {
         checkNotClosed()
         if (signals.isEmpty(signal)) {
-          previousHandlers[signal] = terminal.handle(signal.toJLine()) { dispatchSignal(signal) }
+          previousHandlers[signal] =
+            terminal.handle(signal.toJLine()) { dispatchSignal(signal) }
+              ?: Terminal.SignalHandler.SIG_DFL
         }
         signals.add(signal, handler)
       }
@@ -157,50 +159,56 @@ internal constructor(
   private fun closeInternal(fromShutdownHook: Boolean) {
     if (!closed.compareAndSet(false, true)) return
     val hook = synchronized(stateLock) { shutdownHook.also { shutdownHook = null } }
-    if (!fromShutdownHook && hook != null) {
-      try {
-        shutdownHookRegistry?.unregister(hook)
-      } catch (_: IllegalStateException) {}
-    }
-    restoreTerminalStateSafely()
-    nonBlockingInput.shutdown()
-    try {
-      synchronized(writeLock) { outputStream.flush() }
-    } catch (_: IOException) {}
-    try {
-      terminal.close()
-    } catch (e: IOException) {
-      if (!fromShutdownHook) throw e
-    }
+    runAll(
+      listOf(
+        ::restoreTerminalStateSafely,
+        { ignoreCleanupIoErrors { synchronized(writeLock) { outputStream.flush() } } },
+        {
+          try {
+            terminal.close()
+          } catch (e: IOException) {
+            if (!fromShutdownHook) throw e
+          }
+        },
+        nonBlockingInput::shutdown,
+        {
+          if (!fromShutdownHook && hook != null) {
+            ignoreCleanupIoErrors { shutdownHookRegistry?.unregister(hook) }
+          }
+        },
+      ),
+    )
   }
 
   private fun restoreTerminalStateSafely() {
-    val saved = synchronized(stateLock) { originalAttributes.also { originalAttributes = null } }
-    if (saved != null) {
-      try {
-        terminal.setAttributes(saved)
-      } catch (_: IllegalStateException) {} catch (_: IOError) {}
-    }
-    val toRestore =
+    val (saved, toRestore) =
       synchronized(stateLock) {
+        val attrs = originalAttributes.also { originalAttributes = null }
         signals.clear()
-        previousHandlers.toList().also { previousHandlers.clear() }
+        attrs to previousHandlers.toList().also { previousHandlers.clear() }
       }
-    for ((signal, previous) in toRestore) restoreSignalHandler(signal, previous)
+    runAll(
+      buildList {
+        if (saved != null) add { ignoreCleanupIoErrors { terminal.setAttributes(saved) } }
+        for ((sig, prev) in toRestore) add { restoreSignalHandler(sig, prev) }
+      },
+    )
   }
 
-  private fun restoreSignalHandler(signal: TerminalSignal, previous: Terminal.SignalHandler) {
+  private fun restoreSignalHandler(sig: TerminalSignal, prev: Terminal.SignalHandler) =
+    ignoreCleanupIoErrors {
+      terminal.handle(sig.toJLine(), prev)
+    }
+
+  private fun ignoreCleanupIoErrors(block: () -> Unit) {
     try {
-      terminal.handle(signal.toJLine(), previous)
-    } catch (_: IllegalStateException) {}
+      block()
+    } catch (_: IOException) {} catch (_: UncheckedIOException) {} catch (_: IOError) {} catch (
+      _: IllegalStateException,) {}
   }
 
   private fun dispatchSignal(signal: TerminalSignal) {
-    if (closed.get()) return
-    for (handler in synchronized(stateLock) { signals.snapshot(signal) }) {
-      if (closed.get()) return
-      handler.invoke()
-    }
+    if (!closed.get()) runAll(synchronized(stateLock) { signals.snapshot(signal) }, closed::get)
   }
 
   private fun checkNotClosed() = check(!closed.get()) { "TerminalBackend is closed" }
@@ -210,8 +218,8 @@ internal constructor(
 
   companion object {
     /** Opens the process's system terminal via JLine 4 with UTF-8 encoding and native signals. */
-    fun open(defaultSize: TerminalSize = TerminalSize.DEFAULT): JLineTerminalBackend {
-      val terminal =
+    fun open(defaultSize: TerminalSize = TerminalSize.DEFAULT): JLineTerminalBackend =
+      JLineTerminalBackend(
         TerminalBuilder.builder()
           .system(true)
           .jni(true)
@@ -219,8 +227,8 @@ internal constructor(
           .dumb(true)
           .nativeSignals(true)
           .encoding(StandardCharsets.UTF_8)
-          .build()
-      return JLineTerminalBackend(terminal, defaultSize)
-    }
+          .build(),
+        defaultSize,
+      )
   }
 }

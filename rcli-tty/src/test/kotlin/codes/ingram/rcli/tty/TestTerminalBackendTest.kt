@@ -253,7 +253,7 @@ class TestTerminalBackendTest {
   }
 
   @Test
-  fun enterRawMode_andExitRawMode_tracksStateAndTransitionsIdempotently() {
+  fun rawMode_repeatedEnterExitAndClose_tracksTransitionsIdempotently() {
     val backend = TestTerminalBackend()
     assertThat(backend.isRawMode).isFalse()
     assertThat(backend.rawModeTransitions).isEqualTo(0)
@@ -346,6 +346,31 @@ class TestTerminalBackendTest {
       backend.sendSignal(TerminalSignal.INT)
       assertThat(count.get()).isEqualTo(3)
     }
+  }
+
+  @Test
+  fun sendSignal_firstListenerThrows_stillInvokesSecondListener() {
+    TestTerminalBackend().use { backend ->
+      val firstCalls = AtomicInteger(0)
+      val secondCalls = AtomicInteger(0)
+      backend.onSignal(TerminalSignal.WINCH) {
+        firstCalls.incrementAndGet()
+        error("boom in listener 1")
+      }
+      backend.onSignal(TerminalSignal.WINCH) { secondCalls.incrementAndGet() }
+
+      assertFailsWith<IllegalStateException> { backend.sendSignal(TerminalSignal.WINCH) }
+      assertThat(firstCalls.get()).isEqualTo(1)
+      assertThat(secondCalls.get()).isEqualTo(1)
+    }
+
+    val closingBackend = TestTerminalBackend()
+    val afterCloseCalls = AtomicInteger(0)
+    closingBackend.onSignal(TerminalSignal.WINCH) { closingBackend.close() }
+    closingBackend.onSignal(TerminalSignal.WINCH) { afterCloseCalls.incrementAndGet() }
+    closingBackend.sendSignal(TerminalSignal.WINCH)
+    assertThat(closingBackend.isClosed).isTrue()
+    assertThat(afterCloseCalls.get()).isEqualTo(0)
   }
 
   @Test

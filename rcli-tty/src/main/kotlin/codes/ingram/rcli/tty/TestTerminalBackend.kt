@@ -52,19 +52,10 @@ class TestTerminalBackend(
 
   override fun enterRawMode() = lock.withLock {
     checkNotClosed()
-    if (!rawMode) {
-      rawMode = true
-      rawTransitions++
-    }
+    setRawModeLocked(true)
   }
 
-  override fun exitRawMode() {
-    lock.withLock {
-      if (closed || !rawMode) return
-      rawMode = false
-      rawTransitions++
-    }
-  }
+  override fun exitRawMode() = lock.withLock { if (!closed) setRawModeLocked(false) }
 
   override fun readByte(timeoutMs: Long): Int {
     require(timeoutMs >= 1L) { "timeoutMs must be >= 1, was $timeoutMs" }
@@ -101,11 +92,9 @@ class TestTerminalBackend(
     }
   }
 
-  override fun flush() {
-    lock.withLock {
-      checkNotClosed()
-      flushes++
-    }
+  override fun flush(): Unit = lock.withLock {
+    checkNotClosed()
+    flushes++
   }
 
   override fun onSignal(signal: TerminalSignal, handler: () -> Unit): AutoCloseable {
@@ -118,17 +107,12 @@ class TestTerminalBackend(
 
   override fun getEnv(name: String): String? = envVars[name]
 
-  override fun close() {
-    lock.withLock {
-      if (closed) return
-      closed = true
-      if (rawMode) {
-        rawMode = false
-        rawTransitions++
-      }
-      signals.clear()
-      inputAvailable.signalAll()
-    }
+  override fun close(): Unit = lock.withLock {
+    if (closed) return
+    closed = true
+    setRawModeLocked(false)
+    signals.clear()
+    inputAvailable.signalAll()
   }
 
   /** Appends raw input [bytes] into the input queue and wakes any blocked [readByte] callers. */
@@ -166,10 +150,7 @@ class TestTerminalBackend(
       checkNotClosed()
       signals.snapshot(signal)
     }
-    for (handler in snapshot) {
-      if (isClosed) return
-      handler.invoke()
-    }
+    runAll(snapshot, ::isClosed)
   }
 
   /** Returns a defensive copy of all bytes written since construction or [clearOutput]. */
@@ -184,6 +165,13 @@ class TestTerminalBackend(
   private fun enqueueBytesLocked(bytes: ByteArray) {
     for (byte in bytes) inputQueue.addLast(byte.toInt() and 0xFF)
     inputAvailable.signalAll()
+  }
+
+  private fun setRawModeLocked(enabled: Boolean) {
+    if (rawMode != enabled) {
+      rawMode = enabled
+      rawTransitions++
+    }
   }
 
   private fun shouldWaitForInput(): Boolean = !closed && !eofSignaled && inputQueue.isEmpty()

@@ -112,3 +112,12 @@ internal class SignalRegistry {
 
   fun clear() = listeners.clear()
 }
+
+internal fun runAll(actions: List<() -> Unit>, stop: () -> Boolean = { false }, index: Int = 0) {
+  if (index >= actions.size || stop()) return
+  try {
+    actions[index]()
+  } finally {
+    runAll(actions, stop, index + 1)
+  }
+}
