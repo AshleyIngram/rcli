@@ -113,13 +113,15 @@ class VtSequenceDecoderTest {
 
   @Test
   fun feed_csiF1ToF4AndCprDisambiguation_acceptsValidF3AndRejectsCpr() {
-    val validStream = "\u001B[P\u001B[1Q\u001B[R\u001B[1;2R\u001B[1;1:2R\u001B[1;:3R\u001B[1;5S"
+    val validStream =
+      "\u001B[P\u001B[1Q\u001B[R\u001B[1;2R\u001B[1;1:1R\u001B[1;1:2R\u001B[1;:3R\u001B[1;5S"
     assertThat(feedUtf8(validStream))
       .containsExactly(
         TerminalEvent.SpecialKeyEvent(SpecialKey.F1),
         TerminalEvent.SpecialKeyEvent(SpecialKey.F2),
         TerminalEvent.SpecialKeyEvent(SpecialKey.F3),
         TerminalEvent.SpecialKeyEvent(SpecialKey.F3, KeyModifiers(shift = true)),
+        TerminalEvent.SpecialKeyEvent(SpecialKey.F3, KeyModifiers.NONE, KeyEventType.PRESS),
         TerminalEvent.SpecialKeyEvent(SpecialKey.F3, KeyModifiers.NONE, KeyEventType.REPEAT),
         TerminalEvent.SpecialKeyEvent(SpecialKey.F3, KeyModifiers.NONE, KeyEventType.RELEASE),
         TerminalEvent.SpecialKeyEvent(SpecialKey.F4, KeyModifiers(ctrl = true)),
@@ -135,7 +137,7 @@ class VtSequenceDecoderTest {
   fun feed_csiInvalidLeadingParamOrIntermediates_ignoresMalformedSequences() {
     val malformed =
       "\u001B[2A\u001B[0A\u001B[1;2;3A\u001B[1;0A\u001B[1;1:4A\u001B[1;1:2:3A" +
-        "\u001B[1\$A\u001B[?1A\u001B[>0c\u001B[E"
+        "\u001B[1\$A\u001B[?1A\u001B[>0c\u001B[E\u001B[<0;1;1A\u001B[?997;1m"
     assertThat(feedUtf8(malformed)).isEmpty()
   }
 
@@ -254,6 +256,8 @@ class VtSequenceDecoderTest {
         "\u001B[57417u\u001B[57418u\u001B[57419u\u001B[57420u" +
         "\u001B[57421u\u001B[57422u\u001B[57423u\u001B[57424u" +
         "\u001B[57425;5:3u\u001B[57426u" +
+        // PUA boundary neighbors just outside 57358..57454 remain valid KeyCode.Char values.
+        "\u001B[57357u\u001B[57455u" +
         // Negative controls: modifier-only, F13, CapsLock, media keys in PUA 57358..57454.
         "\u001B[57358u\u001B[57376u\u001B[57427u\u001B[57428u\u001B[57441u\u001B[57454u"
     assertThat(feedUtf8(stream))
@@ -286,6 +290,55 @@ class VtSequenceDecoderTest {
           KeyEventType.RELEASE,
         ),
         keyOf(KeyCode.Delete),
+        keyOf(KeyCode.Char(57_357)),
+        keyOf(KeyCode.Char(57_455)),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun feed_kittyCsiUCommandChordsWithTextAndShifted_prefersBaseKeyCode() {
+    val stream =
+      "\u001B[99:67;6;67u" + // Ctrl+Shift+c with textField 'C' -> 'c'
+        "\u001B[97:65;4;65u" + // Alt+Shift+a with textField 'A' -> 'a'
+        "\u001B[97:65;4u" + // Alt+Shift+a with shifted 'A' -> 'a'
+        "\u001B[97;3;65u" + // Alt+a with textField 'A' -> 'a'
+        "\u001B[97:65;10;65u" + // Meta+Shift+a with textField 'A' -> 'a'
+        "\u001B[97:65;10u" + // Meta+Shift+a with shifted 'A' -> 'a'
+        "\u001B[97;9;65u" // Meta+a with textField 'A' -> 'a'
+    assertThat(feedUtf8(stream))
+      .containsExactly(
+        keyOf(KeyCode.Char('c'.code), KeyModifiers(shift = true, ctrl = true)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(shift = true, alt = true)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(shift = true, alt = true)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(alt = true)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(shift = true, meta = true)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(shift = true, meta = true)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(meta = true)),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun feed_kittyCsiUInvalidTextAndShiftedScalars_filtersControlsAndFallsBack() {
+    // Negative controls: surrogate, out-of-range, C0, DEL, and C1 scalars in textField emit none.
+    val invalidText =
+      "\u001B[97;1;55296u\u001B[97;1;1114112u\u001B[97;1;0u" +
+        "\u001B[97;1;10u\u001B[97;1;127u\u001B[97;1;159u"
+    assertThat(feedUtf8(invalidText)).isEmpty()
+
+    val stream =
+      "\u001B[0;1;10:97:55296:127:98u" + // Mixed textField keeps only printable 'a', 'b'
+        "\u001B[97:55296;2u" + // Surrogate shiftedCp falls back safely to 'a' + Shift
+        "\u001B[97:10;2u" + // Control shiftedCp falls back safely to 'a' + Shift
+        "\u001B[97;1;u" // Empty 3rd Kitty text parameter decodes base key 'a'
+    assertThat(feedUtf8(stream))
+      .containsExactly(
+        keyOf(KeyCode.Char('a'.code)),
+        keyOf(KeyCode.Char('b'.code)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(shift = true)),
+        keyOf(KeyCode.Char('a'.code), KeyModifiers(shift = true)),
+        keyOf(KeyCode.Char('a'.code)),
       )
       .inOrder()
   }
@@ -451,9 +504,9 @@ class VtSequenceDecoderTest {
 
     // Negative controls: zero/overflow cell dims, unpaired pixels, pixel overflow, probe CSI 4t.
     val invalid =
-      "\u001B[48;0;80;768;1280t\u001B[48;24;0;768;1280t\u001B[48;65536;80t" +
+      "\u001B[48;0;80;768;1280t\u001B[48;24;0;768;1280t\u001B[48;65536;80t\u001B[48;24;65536t" +
         "\u001B[48;24;80;768;0t\u001B[48;24;80;0;1280t\u001B[48;24;80;65536;1280t" +
-        "\u001B[4;768;1280t\u001B[48;24;80;768t"
+        "\u001B[48;24;80;768;65536t\u001B[4;768;1280t\u001B[48;24;80;768t"
     assertThat(feedUtf8(invalid)).isEmpty()
   }
 
