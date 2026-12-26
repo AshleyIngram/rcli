@@ -15,15 +15,35 @@ class DemoCatalogTest {
     val catalog = DemoCatalog.default
     assertThat(catalog.root.id).isEqualTo(DemoCatalog.ROOT_ID)
     assertThat(catalog.root.children.map { it.id })
-      .containsExactly("layouts", "text", "themes", "canvas", "bitmaps")
+      .containsExactly(
+        "layouts",
+        "text",
+        "themes",
+        "canvas",
+        "bitmaps",
+        "animations",
+        "interactivity",
+        "showcase",
+      )
       .inOrder()
 
     val allDemos = catalog.allDemos()
     val allCategories = catalog.allCategories()
-    assertThat(allDemos.map { it.id }).hasSize(11)
+    assertThat(allDemos.map { it.id }).hasSize(18)
     assertThat(catalog.root.totalDemoCount).isEqualTo(allDemos.size)
     assertThat(allCategories.map { it.id })
-      .containsExactly("root", "layouts", "layouts-adaptive", "text", "themes", "canvas", "bitmaps")
+      .containsExactly(
+        "root",
+        "layouts",
+        "layouts-adaptive",
+        "text",
+        "themes",
+        "canvas",
+        "bitmaps",
+        "animations",
+        "interactivity",
+        "showcase",
+      )
       .inOrder()
 
     for (demo in allDemos) {
@@ -49,6 +69,18 @@ class DemoCatalogTest {
     assertThat(bitmapsPath?.map { it.id })
       .containsExactly("root", "bitmaps", "bitmaps-half-block-rgb")
       .inOrder()
+    val animationsPath = catalog.breadcrumbPathTo("animations-touch-scrub")
+    assertThat(animationsPath?.map { it.id })
+      .containsExactly("root", "animations", "animations-touch-scrub")
+      .inOrder()
+    val interactivityPath = catalog.breadcrumbPathTo("interactivity-focus-grid")
+    assertThat(interactivityPath?.map { it.id })
+      .containsExactly("root", "interactivity", "interactivity-focus-grid")
+      .inOrder()
+    val showcasePath = catalog.breadcrumbPathTo("showcase-media-player")
+    assertThat(showcasePath?.map { it.id })
+      .containsExactly("root", "showcase", "showcase-media-player")
+      .inOrder()
 
     // Negative controls
     assertThat(catalog.findNodeById("")).isNull()
@@ -57,6 +89,9 @@ class DemoCatalogTest {
     assertThat(catalog.findDemoById("layouts")).isNull()
     assertThat(catalog.findDemoById("canvas")).isNull()
     assertThat(catalog.findDemoById("bitmaps")).isNull()
+    assertThat(catalog.findDemoById("animations")).isNull()
+    assertThat(catalog.findDemoById("interactivity")).isNull()
+    assertThat(catalog.findDemoById("showcase")).isNull()
     assertThat(catalog.breadcrumbPathTo("nonexistent-demo")).isNull()
   }
 

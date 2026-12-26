@@ -1,8 +1,11 @@
 package codes.ingram.rcli.demos.catalog
 
+import codes.ingram.rcli.demos.pack.AnimationsDemos
 import codes.ingram.rcli.demos.pack.BitmapsDemos
 import codes.ingram.rcli.demos.pack.CanvasDemos
+import codes.ingram.rcli.demos.pack.InteractivityDemos
 import codes.ingram.rcli.demos.pack.LayoutsDemos
+import codes.ingram.rcli.demos.pack.ShowcaseDemos
 import codes.ingram.rcli.demos.pack.TextDemos
 import codes.ingram.rcli.demos.pack.ThemesDemos
 
@@ -65,6 +68,9 @@ class DemoCatalog(val root: DemoNode.Category) {
           ThemesDemos.category(),
           CanvasDemos.category(),
           BitmapsDemos.category(),
+          AnimationsDemos.category(),
+          InteractivityDemos.category(),
+          ShowcaseDemos.category(),
         )
       DemoCatalog(DemoNode.Category(ROOT_ID, "rcli Demos", "RemoteCompose terminal demos.", kids))
     }
