@@ -19,7 +19,7 @@ internal constructor(
   /** Creates a parser with bracketed paste cap [maxPasteBytes] (`> 0`). */
   constructor(
     maxPasteBytes: Int = DEFAULT_MAX_PASTE_BYTES,
-  ) : this(maxPasteBytes, onCsi = null, onSs3 = null)
+  ) : this(maxPasteBytes, VtSequenceDecoder::decodeCsi, VtSequenceDecoder::decodeSs3)
 
   init {
     require(maxPasteBytes > 0) { "maxPasteBytes must be > 0, was $maxPasteBytes" }
