@@ -5,9 +5,12 @@ import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import org.jetbrains.skia.Font
 import org.jetbrains.skia.Path
 import org.jetbrains.skia.PathMeasure
@@ -29,20 +32,38 @@ fun SkikoCanvasBackend.translate(dx: Float, dy: Float) {
   concatMatrix(Matrix2D.IDENTITY.translate(dx, dy))
 }
 
-/** Post-concatenates a scale about `([pivotX], [pivotY])`; ignores non-finite values. */
+/**
+ * Post-concatenates a scale about `([pivotX], [pivotY])`; ignores non-finite or overflowing values.
+ */
 fun SkikoCanvasBackend.scale(sx: Float, sy: Float, pivotX: Float = 0f, pivotY: Float = 0f) {
   checkNotClosed()
   if (!allFinite(sx, sy, pivotX, pivotY)) return
-  concatMatrix(Matrix2D.IDENTITY.scale(sx, sy, pivotX, pivotY))
+  val tx = (pivotX.toDouble() * (1.0 - sx.toDouble())).toFloat()
+  val ty = (pivotY.toDouble() * (1.0 - sy.toDouble())).toFloat()
+  if (!allFinite(tx, ty)) return
+  concatMatrix(Matrix2D(sx, 0f, tx, 0f, sy, ty))
 }
 
 /**
- * Post-concatenates a clockwise rotation about `([pivotX], [pivotY])`; ignores non-finite values.
+ * Post-concatenates a clockwise rotation about `([pivotX], [pivotY])`; ignores non-finite or
+ * overflowing values.
  */
 fun SkikoCanvasBackend.rotate(degrees: Float, pivotX: Float = 0f, pivotY: Float = 0f) {
   checkNotClosed()
   if (!allFinite(degrees, pivotX, pivotY)) return
-  concatMatrix(Matrix2D.IDENTITY.rotate(degrees, pivotX, pivotY))
+  val radians = degrees.toDouble() * (PI / 180.0)
+  val cosVal = cos(radians)
+  val sinVal = sin(radians)
+  val px = pivotX.toDouble()
+  val py = pivotY.toDouble()
+  val m00 = cosVal.toFloat()
+  val m01 = (-sinVal).toFloat()
+  val m10 = sinVal.toFloat()
+  val m11 = cosVal.toFloat()
+  val tx = (px - px * cosVal + py * sinVal).toFloat()
+  val ty = (py - px * sinVal - py * cosVal).toFloat()
+  if (!allFinite(m00, m01, tx, m10, m11, ty)) return
+  concatMatrix(Matrix2D(m00, m01, tx, m10, m11, ty))
 }
 
 /** Post-concatenates a shear by `([kx], [ky])`; ignores non-finite values. */

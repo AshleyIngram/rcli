@@ -551,30 +551,42 @@ internal fun mapLocalBoundsToDevice(
   val t = localBounds.top
   val r = localBounds.right
   val b = localBounds.bottom
-  if (!allFinite(l, t, r, b)) return null
   val m = matrix.mat
+  if (!allFinite(l, t, r, b, m[0], m[1], m[2], m[3], m[4], m[5])) return null
+  val m0 = m[0].toDouble()
+  val m1 = m[1].toDouble()
+  val m2 = m[2].toDouble()
+  val m3 = m[3].toDouble()
+  val m4 = m[4].toDouble()
+  val m5 = m[5].toDouble()
+  val ld = l.toDouble()
+  val td = t.toDouble()
+  val rd = r.toDouble()
+  val bd = b.toDouble()
   val xs =
-    floatArrayOf(
-      m[0] * l + m[1] * t + m[2],
-      m[0] * r + m[1] * t + m[2],
-      m[0] * l + m[1] * b + m[2],
-      m[0] * r + m[1] * b + m[2],
+    doubleArrayOf(
+      m0 * ld + m1 * td + m2,
+      m0 * rd + m1 * td + m2,
+      m0 * ld + m1 * bd + m2,
+      m0 * rd + m1 * bd + m2,
     )
   val ys =
-    floatArrayOf(
-      m[3] * l + m[4] * t + m[5],
-      m[3] * r + m[4] * t + m[5],
-      m[3] * l + m[4] * b + m[5],
-      m[3] * r + m[4] * b + m[5],
+    doubleArrayOf(
+      m3 * ld + m4 * td + m5,
+      m3 * rd + m4 * td + m5,
+      m3 * ld + m4 * bd + m5,
+      m3 * rd + m4 * bd + m5,
     )
   if (xs.any { !it.isFinite() } || ys.any { !it.isFinite() }) return null
   val padX =
     if (extraDevicePadX.isFinite() && extraDevicePadX > 0f) extraDevicePadX.toDouble() else 0.0
   val padY =
     if (extraDevicePadY.isFinite() && extraDevicePadY > 0f) extraDevicePadY.toDouble() else 0.0
-  val minX = floor(xs.min().toDouble() - 1.0 - padX).toInt().coerceIn(0, surfaceWidth)
-  val minY = floor(ys.min().toDouble() - 1.0 - padY).toInt().coerceIn(0, surfaceHeight)
-  val maxX = ceil(xs.max().toDouble() + 1.0 + padX).toInt().coerceIn(0, surfaceWidth)
-  val maxY = ceil(ys.max().toDouble() + 1.0 + padY).toInt().coerceIn(0, surfaceHeight)
+  val maxW = surfaceWidth.toDouble()
+  val maxH = surfaceHeight.toDouble()
+  val minX = floor((xs.min() - 1.0 - padX).coerceIn(0.0, maxW)).toInt()
+  val minY = floor((ys.min() - 1.0 - padY).coerceIn(0.0, maxH)).toInt()
+  val maxX = ceil((xs.max() + 1.0 + padX).coerceIn(0.0, maxW)).toInt()
+  val maxY = ceil((ys.max() + 1.0 + padY).coerceIn(0.0, maxH)).toInt()
   return if (minX < maxX && minY < maxY) PixelRect(minX, minY, maxX, maxY) else null
 }

@@ -217,6 +217,11 @@ class SkikoCanvasBackendDirtyAndEdgeTest {
         GradientSpec.TwoPointRadial(colors, null, 1e36f, 0f, 0f, 1e36f, 0f, 2e-3f, 0),
         // unit-space radius underflow
         GradientSpec.TwoPointRadial(colors, null, 0f, 0f, 1e-2f, 1e37f, 0f, 2e-2f, 0),
+        // distD in (SK_ScalarNearlyZero, 1e-3] with extreme radius/coords
+        GradientSpec.TwoPointRadial(colors, null, 0f, 0f, 1e37f, 5e-4f, 0f, 0f, 0),
+        GradientSpec.TwoPointRadial(colors, null, 0f, 1e36f, 0f, 5e-4f, 1e36f, 1f, 0),
+        GradientSpec.TwoPointRadial(colors, null, 1e37f, 0f, 1e37f, 1e37f, 2.45e-4f, 0f, 0),
+        GradientSpec.TwoPointRadial(colors, null, 0f, 0f, 1e37f, 1e-3f, 0f, 0f, 0),
         // linear center / dist overflows float32
         GradientSpec.Linear(colors, null, 1e36f, 0f, 1e36f, 2e-3f, 0),
         // radial center / radius overflows float32
@@ -228,6 +233,14 @@ class SkikoCanvasBackendDirtyAndEdgeTest {
         backend.drawRect(0f, 0f, 16f, 16f, PaintState(gradient = spec))
         assertThat(alphaAt(backend.readRgbaRegion(), 16, 8, 8)).isEqualTo(255)
       }
+      // Negative control: normal finite conical gradient with small distD renders distinct colors.
+      backend.clear(0)
+      val normalSmallDist =
+        GradientSpec.TwoPointRadial(colors, null, 8f, 8f, 0f, 8.0005f, 8f, 8f, 0)
+      backend.drawRect(0f, 0f, 16f, 16f, PaintState(gradient = normalSmallDist))
+      val px = backend.readRgbaRegion()
+      assertThat(px[(8 * 16 + 8) * 4].toInt() and 0xFF).isGreaterThan(200)
+      assertThat(px[(0 * 16 + 0) * 4 + 2].toInt() and 0xFF).isGreaterThan(200)
     }
   }
 
@@ -397,6 +410,130 @@ class SkikoCanvasBackendDirtyAndEdgeTest {
       assertAllNonTransparentInsideDirtyBounds(backend)
     }
   }
+
+  @Test
+  fun transforms_extremePivotOverflowInScaleAndRotate_ignoresWithoutThrowing() {
+    val red = PaintState(color = 0xFFFF0000.toInt(), antiAlias = false)
+    SkikoCanvasBackend(64, 64).use { backend ->
+      // Overflowing pivot translations must be ignored cleanly rather than throwing.
+      backend.scale(sx = 1e20f, sy = 1f, pivotX = 1e20f, pivotY = 0f)
+      backend.scale(sx = 1f, sy = 1e20f, pivotX = 0f, pivotY = 1e20f)
+      backend.scale(sx = -Float.MAX_VALUE, sy = 1f, pivotX = 2f, pivotY = 0f)
+      backend.rotate(degrees = 180f, pivotX = 0f, pivotY = 3e38f)
+      backend.rotate(degrees = 90f, pivotX = 3e38f, pivotY = 3e38f)
+
+      // Matrix stays identity after ignored transforms.
+      backend.drawRect(4f, 4f, 12f, 12f, red)
+      val idPx = backend.readRgbaRegion()
+      assertThat(alphaAt(idPx, 64, 8, 8)).isEqualTo(255)
+      assertThat(alphaAt(idPx, 64, 24, 24)).isEqualTo(0)
+
+      // Extreme finite scale projecting past Float.MAX_VALUE saturates dirtyBounds in Double.
+      backend.clear(0)
+      backend.save()
+      backend.scale(1e30f, 1e30f)
+      backend.drawRect(-1e20f, -1e20f, 1e20f, 1e20f, red)
+      backend.restore()
+      assertThat(backend.dirtyBounds).isEqualTo(PixelRect(0, 0, 64, 64))
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Negative control: normal finite pivot scale maps [10..20] around pivot (10,10) to [10..30].
+      backend.clear(0)
+      backend.save()
+      backend.scale(2f, 2f, pivotX = 10f, pivotY = 10f)
+      backend.drawRect(10f, 10f, 20f, 20f, red)
+      backend.restore()
+      val scaledPx = backend.readRgbaRegion()
+      assertThat(alphaAt(scaledPx, 64, 25, 25)).isEqualTo(255)
+      assertThat(alphaAt(scaledPx, 64, 5, 5)).isEqualTo(0)
+
+      // Negative control: normal 90-degree CW pivot rotation around (32,32) moves [32..48]x[16..32]
+      // into [32..48]x[32..48].
+      backend.clear(0)
+      backend.save()
+      backend.rotate(90f, pivotX = 32f, pivotY = 32f)
+      backend.drawRect(32f, 16f, 48f, 32f, red)
+      backend.restore()
+      val rotPx = backend.readRgbaRegion()
+      assertThat(alphaAt(rotPx, 64, 40, 40)).isEqualTo(255)
+      assertThat(alphaAt(rotPx, 64, 40, 24)).isEqualTo(0)
+    }
+  }
+
+  @Test
+  fun pathEffects_nestedAmplifyingComposeAndLargePathDashStamp_completesPromptly() {
+    val baseStroke =
+      PaintState(
+        color = 0xFFFFFFFF.toInt(),
+        style = PaintBundle.STYLE_STROKE,
+        strokeWidth = 2f,
+        antiAlias = false,
+      )
+    SkikoCanvasBackend(64, 64).use { backend ->
+      backend.paths.put(1, squarePathData(-4f, -4f, 4f, 4f))
+      backend.paths.put(2, manySegmentPathData(5_000))
+
+      val pd = PaintPathEffects.pathDash(1, 0.25f, 0f, 0)
+      val disc = PaintPathEffects.discrete(0.25f, 8f)
+      var deepDiscrete = disc
+      repeat(7) { deepDiscrete = PaintPathEffects.compose(disc, deepDiscrete) }
+      var oversizedSum = PaintPathEffects.dash(0f, 4f, 4f)
+      repeat(4) { oversizedSum = PaintPathEffects.sum(oversizedSum, oversizedSum) }
+
+      val rejectedPayloads =
+        listOf(
+          // 3-leaf PathDash compose
+          PaintPathEffects.compose(pd, PaintPathEffects.compose(pd, pd)).toList(),
+          // 4-leaf Discrete compose
+          PaintPathEffects.compose(
+              disc,
+              PaintPathEffects.compose(disc, PaintPathEffects.compose(disc, disc)),
+            )
+            .toList(),
+          // depth-8 Discrete compose
+          deepDiscrete.toList(),
+          // 5,000-segment PathDash stamp
+          PaintPathEffects.pathDash(2, 0.25f, 0f, 0).toList(),
+          // depth-4 balanced 31-node SUM tree exceeding MAX_PATH_EFFECT_NODES (16)
+          oversizedSum.toList(),
+        )
+
+      for (payload in rejectedPayloads) {
+        assertThat(pathEffectPad(payload, backend.paths::get)).isEqualTo(0f)
+        backend.clear(0)
+        backend.drawLine(0f, 32f, 64f, 32f, baseStroke.copy(pathEffect = payload))
+        assertThat(alphaAt(backend.readRgbaRegion(), 64, 32, 32)).isEqualTo(255)
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+
+      // Negative control 1: valid Compose(Discrete, Dash) still renders distinct pixels vs solid.
+      backend.clear(0)
+      backend.drawLine(0f, 32f, 64f, 32f, baseStroke)
+      val solidPx = backend.readRgbaRegion()
+
+      val validCompose =
+        PaintPathEffects.compose(
+            PaintPathEffects.discrete(4f, 2f),
+            PaintPathEffects.dash(0f, 8f, 8f),
+          )
+          .toList()
+      assertThat(pathEffectPad(validCompose, backend.paths::get)).isGreaterThan(0f)
+      backend.clear(0)
+      backend.drawLine(0f, 32f, 64f, 32f, baseStroke.copy(pathEffect = validCompose))
+      assertThat(backend.readRgbaRegion()).isNotEqualTo(solidPx)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Negative control 2: valid small-stamp PathDash renders stamps with gaps.
+      val validPathDash = PaintPathEffects.pathDash(1, 16f, 0f, 0).toList()
+      assertThat(pathEffectPad(validPathDash, backend.paths::get)).isGreaterThan(0f)
+      backend.clear(0)
+      backend.drawLine(8f, 32f, 56f, 32f, baseStroke.copy(pathEffect = validPathDash))
+      val stampedPx = backend.readRgbaRegion()
+      assertThat(stampedPx.any { it != 0.toByte() }).isTrue()
+      assertThat(alphaAt(stampedPx, 64, 16, 32)).isEqualTo(0)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
 }
 
 private fun assertAllNonTransparentInsideDirtyBounds(backend: SkikoCanvasBackend) {
@@ -445,3 +582,20 @@ private fun squarePathData(l: Float, t: Float, r: Float, b: Float): FloatArray =
     b,
     PathData.CLOSE_NAN,
   )
+
+private fun manySegmentPathData(segments: Int): FloatArray {
+  val out = FloatArray(3 + segments * 5)
+  out[0] = PathData.MOVE_NAN
+  out[1] = 0f
+  out[2] = 0f
+  var idx = 3
+  for (i in 1..segments) {
+    out[idx] = PathData.LINE_NAN
+    out[idx + 1] = 0f
+    out[idx + 2] = 0f
+    out[idx + 3] = (i % 8).toFloat() - 4f
+    out[idx + 4] = if (i % 2 == 0) 2f else -2f
+    idx += 5
+  }
+  return out
+}

@@ -46,6 +46,7 @@ internal const val MAX_BLUR_SIGMA: Float = 256f
 private const val FULL_WHITE_ARGB: Int = 0xFFFFFFFF.toInt()
 private const val RGB_MASK: Int = 0x00FFFFFF
 private const val CONICAL_FOCAL_SCALE_BOUND: Float = 8_192f
+private const val SK_CONCENTRIC_EPS: Double = 1e-5
 
 internal fun Matrix2D.toMatrix33(): Matrix33 = Matrix33(m00, m01, m02, m10, m11, m12, 0f, 0f, 1f)
 
@@ -331,10 +332,9 @@ private fun isValidConicalGeometry(spec: GradientSpec.TwoPointRadial): Boolean {
       maxR > MIN_EFFECT_SCALAR &&
       !(distD <= MIN_EFFECT_SCALAR && drAbsD <= MIN_EFFECT_SCALAR)
   if (!baseValid) return false
-  if (distD <= MIN_EFFECT_SCALAR) {
-    val invMaxR = 1f / maxR
-    return allFinite(invMaxR, startMag * invMaxR, endMag * invMaxR)
-  }
+  val invMaxR = 1f / maxR
+  val concentricValid = allFinite(invMaxR, startMag * invMaxR, endMag * invMaxR)
+  if (distD <= SK_CONCENTRIC_EPS) return concentricValid
   val invDist = 1f / distF
   val maxCoordUnit = max(startMag, endMag) * invDist
   val maxRUnit = maxR * invDist
@@ -347,7 +347,12 @@ private fun isValidConicalGeometry(spec: GradientSpec.TwoPointRadial): Boolean {
         maxRUnit * CONICAL_FOCAL_SCALE_BOUND,
       )
   val ratioValid = dr == 0f || allFinite(spec.startRadius / dr, spec.endRadius / dr)
-  return unitValid && ratioValid
+  val nonConcentricValid = unitValid && ratioValid
+  return if (distD <= MIN_EFFECT_SCALAR) {
+    concentricValid && nonConcentricValid
+  } else {
+    nonConcentricValid
+  }
 }
 
 internal fun withResolvedFont(
