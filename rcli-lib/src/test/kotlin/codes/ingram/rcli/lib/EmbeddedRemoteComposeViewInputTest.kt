@@ -290,4 +290,297 @@ class EmbeddedRemoteComposeViewInputTest {
       view.close()
     }
   }
+
+  @Test
+  fun dispatchPointer_exactTopEdgePixelWithNonIntegerCellHeight_clicksCleanly() {
+    val actions = mutableListOf<HostActionEvent>()
+    val fullScreen =
+      TerminalMetrics.fromTerminalSize(
+        columns = 80,
+        rows = 24,
+        pixelWidth = 1000,
+        pixelHeight = 500,
+      )
+    val viewport =
+      EmbeddedViewport(
+        metrics =
+          TerminalMetrics(
+            columns = 20,
+            rows = 8,
+            cellPixelWidth = fullScreen.cellPixelWidth,
+            cellPixelHeight = fullScreen.cellPixelHeight,
+          ),
+        originCol = 8,
+        originRow = 12,
+      )
+    val pointerAt: (PointerKind, Float) -> TerminalInputEvent.Pointer = { kind, pixelY ->
+      TerminalInputEvent.Pointer(kind, col = 8, row = 12, pixelX = 100f, pixelY = pixelY)
+    }
+    val view =
+      RcliPlayer.standard()
+        .openEmbeddedView(viewport = viewport, onHostAction = { actions.add(it) })
+    try {
+      view.loadDocument(encodeInteractiveActionsDocument())
+      view.renderFrame()
+
+      val expectedActions =
+        listOf(
+          HostActionEvent.IdAction(101, ""),
+          HostActionEvent.IdAction(102, "metaPayload"),
+          HostActionEvent.NamedAction("submitAction", 77),
+        )
+
+      // Exact top-left pixel (8 * 12.5 = 100f, 12 * 500 / 24 = 250f) must translate to (0f, 0f).
+      view.dispatchPointer(pointerAt(PointerKind.DOWN, 250f))
+      assertThat(view.dispatchPointer(pointerAt(PointerKind.UP, 250f))).isTrue()
+      assertThat(actions).containsExactlyElementsIn(expectedActions).inOrder()
+
+      // Press 1px inside, release on exact top edge (250f): must click rather than cancel.
+      actions.clear()
+      view.dispatchPointer(pointerAt(PointerKind.DOWN, 251f))
+      assertThat(view.dispatchPointer(pointerAt(PointerKind.UP, 250f))).isTrue()
+      assertThat(actions).containsExactlyElementsIn(expectedActions).inOrder()
+
+      // Negative control: pixel strictly above top edge (249.9f) is still rejected.
+      actions.clear()
+      assertThat(view.dispatchPointer(pointerAt(PointerKind.DOWN, 249.9f))).isFalse()
+      assertThat(actions).isEmpty()
+    } finally {
+      view.close()
+    }
+  }
+
+  @Test
+  fun dispatchPointer_nonFiniteCellCenterAndScrollDelta_keepsPointerStateSynchronized() {
+    val actions = mutableListOf<HostActionEvent>()
+    val wideCellViewport =
+      EmbeddedViewport(
+        metrics =
+          TerminalMetrics(columns = 1, rows = 1, cellPixelWidth = 1e35f, cellPixelHeight = 16f),
+      )
+    val wideView =
+      RcliPlayer.standard()
+        .openEmbeddedView(viewport = wideCellViewport, onHostAction = { actions.add(it) })
+    try {
+      wideView.loadDocument(encodeTouchLifecycleDocument(boxWidth = 1e35f, boxHeight = 16f))
+      wideView.renderFrame()
+
+      // Non-finite cell-center UP must dispatch finite CANCEL(0, 0) so player resets cleanly.
+      wideView.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 0, row = 0))
+      wideView.dispatchPointer(
+        TerminalInputEvent.Pointer(PointerKind.UP, col = Int.MAX_VALUE, row = 0),
+      )
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(502, ""))
+        .inOrder()
+
+      // Non-finite cell-center CANCEL must also reset player cleanly (no stranded gesture).
+      actions.clear()
+      wideView.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 0, row = 0))
+      wideView.dispatchPointer(
+        TerminalInputEvent.Pointer(PointerKind.CANCEL, col = Int.MAX_VALUE, row = 0),
+      )
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(502, ""))
+        .inOrder()
+      assertThat(
+          wideView.dispatchPointer(
+            TerminalInputEvent.Pointer(PointerKind.CANCEL, col = 0, row = 0),
+          ),
+        )
+        .isFalse()
+    } finally {
+      wideView.close()
+    }
+
+    // Non-finite SCROLL delta: PointerGestureTracker rejects it without resetting, so the view
+    // must keep pointerActive == true and allow a follow-up CANCEL to reset both cleanly.
+    val tallCellViewport =
+      EmbeddedViewport(
+        metrics =
+          TerminalMetrics(columns = 1, rows = 1, cellPixelWidth = 8f, cellPixelHeight = 1e30f),
+      )
+    actions.clear()
+    val tallView =
+      RcliPlayer.standard()
+        .openEmbeddedView(viewport = tallCellViewport, onHostAction = { actions.add(it) })
+    try {
+      tallView.loadDocument(encodeTouchLifecycleDocument(boxWidth = 8f, boxHeight = 1e30f))
+      tallView.renderFrame()
+
+      tallView.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 0, row = 0))
+      assertThat(
+          tallView.dispatchPointer(
+            TerminalInputEvent.Pointer(
+              PointerKind.SCROLL,
+              col = 0,
+              row = 0,
+              scrollDeltaY = Int.MAX_VALUE,
+            ),
+          ),
+        )
+        .isFalse()
+      assertThat(actions).containsExactly(HostActionEvent.IdAction(501, ""))
+
+      // Subsequent CANCEL succeeds and fires TouchCancel (502), proving capture stayed in sync.
+      assertThat(
+          tallView.dispatchPointer(
+            TerminalInputEvent.Pointer(PointerKind.CANCEL, col = 0, row = 0),
+          ),
+        )
+        .isTrue()
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(502, ""))
+        .inOrder()
+    } finally {
+      tallView.close()
+    }
+  }
+
+  @Test
+  fun dispatchPointer_nonFiniteTranslatedPixelWhileActive_cancelsMatchingButtonAndIgnoresOther() {
+    val actions = mutableListOf<HostActionEvent>()
+    val viewport =
+      EmbeddedViewport(
+        metrics =
+          TerminalMetrics(columns = 2, rows = 2, cellPixelWidth = 1e35f, cellPixelHeight = 16f),
+        originCol = 1,
+        originRow = 0,
+      )
+    val view =
+      RcliPlayer.standard()
+        .openEmbeddedView(viewport = viewport, onHostAction = { actions.add(it) })
+    try {
+      view.loadDocument(encodeTouchLifecycleDocument(boxWidth = 2e35f, boxHeight = 32f))
+      view.renderFrame()
+
+      // Global pixelX = 1.5e35f with originPxX = 1e35f translates to localPxX = 0.5e35f (in
+      // bounds).
+      val inBoundsDown =
+        TerminalInputEvent.Pointer(
+          PointerKind.DOWN,
+          col = 1,
+          row = 0,
+          button = MouseButton.LEFT,
+          pixelX = 1.5e35f,
+          pixelY = 8f,
+        )
+      // Global pixelX = -Float.MAX_VALUE minus originPxX = 1e35f overflows to -Infinity -> null.
+      val nonFinitePixelUpRight =
+        TerminalInputEvent.Pointer(
+          PointerKind.UP,
+          col = 0,
+          row = 0,
+          button = MouseButton.RIGHT,
+          pixelX = -Float.MAX_VALUE,
+          pixelY = 8f,
+        )
+
+      view.dispatchPointer(inBoundsDown)
+      assertThat(actions).containsExactly(HostActionEvent.IdAction(501, ""))
+
+      // Negative control: non-finite UP for non-active RIGHT button preserves active LEFT drag.
+      assertThat(view.dispatchPointer(nonFinitePixelUpRight)).isFalse()
+      assertThat(actions).containsExactly(HostActionEvent.IdAction(501, ""))
+
+      // Matching LEFT UP with non-finite pixel cancels without click (502, not 503).
+      assertThat(view.dispatchPointer(nonFinitePixelUpRight.copy(button = MouseButton.LEFT)))
+        .isTrue()
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(502, ""))
+        .inOrder()
+
+      // Recovery: subsequent normal tap clicks cleanly, then non-finite CANCEL cancels an active
+      // drag.
+      actions.clear()
+      view.dispatchPointer(inBoundsDown)
+      assertThat(view.dispatchPointer(inBoundsDown.copy(kind = PointerKind.UP))).isTrue()
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(503, ""))
+        .inOrder()
+
+      actions.clear()
+      view.dispatchPointer(inBoundsDown)
+      assertThat(
+          view.dispatchPointer(
+            nonFinitePixelUpRight.copy(kind = PointerKind.CANCEL, button = MouseButton.NONE),
+          ),
+        )
+        .isTrue()
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(502, ""))
+        .inOrder()
+    } finally {
+      view.close()
+    }
+  }
+
+  @Test
+  fun dispatchPointer_inBoundsScrollAndCancel_cancelsActiveGestureWithNegativeControls() {
+    val actions = mutableListOf<HostActionEvent>()
+    val view =
+      RcliPlayer.standard()
+        .openEmbeddedView(
+          viewport = EmbeddedViewport.of(columns = 20, rows = 8),
+          onHostAction = { actions.add(it) },
+        )
+    try {
+      view.loadDocument(encodeTouchLifecycleDocument())
+      view.renderFrame()
+
+      // Negative control: CANCEL with no active gesture returns false and emits zero actions.
+      assertThat(
+          view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.CANCEL, col = 1, row = 1)),
+        )
+        .isFalse()
+      assertThat(actions).isEmpty()
+
+      // Negative control: in-bounds SCROLL with scrollDeltaY == 0 preserves active drag so UP
+      // clicks.
+      view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1))
+      assertThat(
+          view.dispatchPointer(
+            TerminalInputEvent.Pointer(PointerKind.SCROLL, col = 1, row = 1, scrollDeltaY = 0),
+          ),
+        )
+        .isFalse()
+      assertThat(view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 1, row = 1)))
+        .isTrue()
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(503, ""))
+        .inOrder()
+
+      // In-bounds SCROLL with non-zero delta cancels active drag (502) and runs a synthetic scroll
+      // touchDown (501) without clicking (503); subsequent UP returns false.
+      actions.clear()
+      view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1))
+      view.dispatchPointer(
+        TerminalInputEvent.Pointer(PointerKind.SCROLL, col = 1, row = 1, scrollDeltaY = 1),
+      )
+      assertThat(actions)
+        .containsExactly(
+          HostActionEvent.IdAction(501, ""),
+          HostActionEvent.IdAction(502, ""),
+          HostActionEvent.IdAction(501, ""),
+        )
+        .inOrder()
+      assertThat(view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 1, row = 1)))
+        .isFalse()
+
+      // In-bounds CANCEL on active drag cancels cleanly and prevents subsequent UP from clicking.
+      actions.clear()
+      view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1))
+      assertThat(
+          view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.CANCEL, col = 1, row = 1)),
+        )
+        .isTrue()
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(502, ""))
+        .inOrder()
+      assertThat(view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 1, row = 1)))
+        .isFalse()
+    } finally {
+      view.close()
+    }
+  }
 }

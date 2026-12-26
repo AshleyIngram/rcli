@@ -120,7 +120,7 @@ internal constructor(
   public var theme: TerminalTheme = config.initialTheme
     private set
 
-  /** Compatibility report for the currently loaded document, or `null` before [loadDocument]. */
+  /** Compatibility report for the currently loaded document, or `null` if none or closed. */
   public var compatibilityReport: ProfileCompatibilityReport? = null
     private set
 
@@ -140,6 +140,7 @@ internal constructor(
   public val hostActions: SharedFlow<HostActionEvent> = _hostActions.asSharedFlow()
 
   private var closed: Boolean = false
+  private var documentGeneration: Long = 0L
   private var emitter: TerminalFrameEmitter
   private var lastEmittedFrame: TerminalFrame? = null
   private var pointerActive: Boolean = false
@@ -184,10 +185,13 @@ internal constructor(
   public fun loadDocument(bytes: ByteArray): ProfileCompatibilityReport {
     ensureOpen()
     val report = player.load(bytes.copyOf())
-    compatibilityReport = report
-    lastRenderResult = null
-    pointerActive = false
-    activeButton = null
+    if (!closed) {
+      compatibilityReport = report
+      lastRenderResult = null
+      pointerActive = false
+      activeButton = null
+      documentGeneration += 1L
+    }
     return report
   }
 
@@ -205,25 +209,36 @@ internal constructor(
     ensureOpen()
     if (viewport == this.viewport) return
     val newEmitter = config.emitterFactory.create(viewport)
+    val previousEmitter: TerminalFrameEmitter
+    val wasPointerActive: Boolean
+    val hadDocument: Boolean
     var committed = false
     try {
       player.setViewport(viewport.metrics)
-      val previousEmitter = emitter
-      val wasPointerActive = pointerActive
+      previousEmitter = emitter
+      wasPointerActive = pointerActive
+      hadDocument = hasDocument
       this.viewport = viewport
       emitter = newEmitter
       lastEmittedFrame = null
       pointerActive = false
       activeButton = null
       committed = true
-      if (wasPointerActive && hasDocument) {
-        player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.CANCEL, col = 0, row = 0))
-      }
-      (previousEmitter as? AutoCloseable)?.close()
     } finally {
       if (!committed) {
         (newEmitter as? AutoCloseable)?.close()
       }
+    }
+    val cancelGesture = {
+      if (wasPointerActive && hadDocument) {
+        player.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.CANCEL, col = 0, row = 0))
+      }
+    }
+    val closeablePrevious = previousEmitter as? AutoCloseable
+    if (closeablePrevious != null) {
+      closeablePrevious.use { cancelGesture() }
+    } else {
+      cancelGesture()
     }
   }
 
@@ -315,17 +330,7 @@ internal constructor(
           player.dispatchPointer(translated.event)
         }
       }
-      PointerKind.SCROLL -> {
-        if (!translated.inBounds) {
-          false
-        } else {
-          if (event.scrollDeltaY != 0) {
-            pointerActive = false
-            activeButton = null
-          }
-          player.dispatchPointer(translated.event)
-        }
-      }
+      PointerKind.SCROLL -> dispatchPointerScroll(translated)
       PointerKind.MOVE -> if (!pointerActive) false else player.dispatchPointer(translated.event)
       PointerKind.UP -> dispatchPointerUp(event, translated)
       PointerKind.CANCEL -> {
@@ -351,7 +356,12 @@ internal constructor(
    */
   public fun renderFrame(): RenderResult {
     ensureOpen()
-    return player.renderFrame().also { lastRenderResult = it }
+    val generation = documentGeneration
+    val result = player.renderFrame()
+    if (!closed && documentGeneration == generation) {
+      lastRenderResult = result
+    }
+    return result
   }
 
   /**
@@ -359,9 +369,14 @@ internal constructor(
    * no baseline is active) and advances the baseline only after emission succeeds.
    *
    * @throws IllegalStateException if this view is closed.
+   * @throws IllegalArgumentException if [frame] dimensions do not match [viewport].
    */
   public fun emitDiff(frame: TerminalFrame): String {
     ensureOpen()
+    require(frame.grid.columns == viewport.columns && frame.grid.rows == viewport.rows) {
+      "Frame dimensions (${frame.grid.columns}x${frame.grid.rows}) must match viewport " +
+        "(${viewport.columns}x${viewport.rows})"
+    }
     val wire = emitter.emitDiff(lastEmittedFrame, frame)
     lastEmittedFrame = frame
     return wire
@@ -372,9 +387,14 @@ internal constructor(
    * succeeds.
    *
    * @throws IllegalStateException if this view is closed.
+   * @throws IllegalArgumentException if [frame] dimensions do not match [viewport].
    */
   public fun emitFull(frame: TerminalFrame): String {
     ensureOpen()
+    require(frame.grid.columns == viewport.columns && frame.grid.rows == viewport.rows) {
+      "Frame dimensions (${frame.grid.columns}x${frame.grid.rows}) must match viewport " +
+        "(${viewport.columns}x${viewport.rows})"
+    }
     val wire = emitter.emitFull(frame)
     lastEmittedFrame = frame
     return wire
@@ -431,6 +451,7 @@ internal constructor(
   public override fun close() {
     if (closed) return
     closed = true
+    compatibilityReport = null
     lastEmittedFrame = null
     lastRenderResult = null
     pointerActive = false
@@ -440,6 +461,23 @@ internal constructor(
 
   private fun ensureOpen() {
     check(!closed) { "EmbeddedRemoteComposeView is closed" }
+  }
+
+  private fun dispatchPointerScroll(translated: TranslatedPointer): Boolean {
+    if (!translated.inBounds) return false
+    val scrollEvent = translated.event
+    if (scrollEvent.scrollDeltaY != 0) {
+      val baseY = scrollEvent.pixelY ?: viewport.metrics.cellCenterY(scrollEvent.row)
+      val deltaY =
+        -(scrollEvent.scrollDeltaY.toDouble() * viewport.metrics.cellPixelHeight.toDouble())
+          .toFloat()
+      val endY = baseY + deltaY
+      if (deltaY.isFinite() && endY.isFinite()) {
+        pointerActive = false
+        activeButton = null
+      }
+    }
+    return player.dispatchPointer(scrollEvent)
   }
 
   private fun dispatchPointerUp(
@@ -501,31 +539,40 @@ private fun translatePointer(
   val localCol = localColLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
   val localRow = localRowLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
 
-  val rawPixelX = event.pixelX
-  val rawPixelY = event.pixelY
   val metrics = viewport.metrics
-  if (rawPixelX != null && rawPixelY != null) {
-    val localPxX =
-      (rawPixelX.toDouble() - originCol.toDouble() * metrics.cellPixelWidth.toDouble()).toFloat()
-    val localPxY =
-      (rawPixelY.toDouble() - originRow.toDouble() * metrics.cellPixelHeight.toDouble()).toFloat()
-    if (!localPxX.isFinite() || !localPxY.isFinite()) return null
-    val inPixelBounds =
-      localPxX >= 0f &&
-        localPxX < metrics.viewportPixelWidth &&
-        localPxY >= 0f &&
-        localPxY < metrics.viewportPixelHeight
-    return TranslatedPointer(
-      event = event.copy(col = localCol, row = localRow, pixelX = localPxX, pixelY = localPxY),
-      inBounds = inPixelBounds,
-    )
+  if (event.pixelX != null && event.pixelY != null) {
+    return translatePixelPointer(event, metrics, originCol, originRow, localCol, localRow)
   }
-
+  val hasFiniteCenter =
+    metrics.cellCenterX(localCol).isFinite() && metrics.cellCenterY(localRow).isFinite()
+  if (!hasFiniteCenter) return null
   val inCellBounds =
     localColLong in 0L until viewport.columns.toLong() &&
       localRowLong in 0L until viewport.rows.toLong()
   return TranslatedPointer(
     event = event.copy(col = localCol, row = localRow),
     inBounds = inCellBounds,
+  )
+}
+
+private fun translatePixelPointer(
+  event: TerminalInputEvent.Pointer,
+  metrics: TerminalMetrics,
+  originCol: Int,
+  originRow: Int,
+  localCol: Int,
+  localRow: Int,
+): TranslatedPointer? {
+  val originPxX = metrics.colToPx(originCol)
+  val originPxY = metrics.rowToPx(originRow)
+  if (!originPxX.isFinite() || !originPxY.isFinite()) return null
+  val localPxX = (requireNotNull(event.pixelX).toDouble() - originPxX.toDouble()).toFloat()
+  val localPxY = (requireNotNull(event.pixelY).toDouble() - originPxY.toDouble()).toFloat()
+  if (!localPxX.isFinite() || !localPxY.isFinite()) return null
+  val inX = localPxX >= 0f && localPxX < metrics.viewportPixelWidth
+  val inY = localPxY >= 0f && localPxY < metrics.viewportPixelHeight
+  return TranslatedPointer(
+    event = event.copy(col = localCol, row = localRow, pixelX = localPxX, pixelY = localPxY),
+    inBounds = inX && inY,
   )
 }

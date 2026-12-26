@@ -1,12 +1,15 @@
 package codes.ingram.rcli.lib
 
 import androidx.compose.remote.core.Operations
+import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.RcProfiles
 import androidx.compose.remote.core.RemoteClock
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.WireBuffer
+import androidx.compose.remote.core.operations.BitmapData
 import androidx.compose.remote.core.operations.ClickArea
 import androidx.compose.remote.core.operations.ColorTheme
+import androidx.compose.remote.core.operations.ConditionalOperations
 import androidx.compose.remote.core.operations.DrawText
 import androidx.compose.remote.core.operations.FloatConstant
 import androidx.compose.remote.core.operations.FloatExpression
@@ -23,6 +26,8 @@ import androidx.compose.remote.core.operations.layout.ContainerEnd
 import androidx.compose.remote.core.operations.layout.LayoutComponentContent
 import androidx.compose.remote.core.operations.layout.PropertyBundleModifierOperation
 import androidx.compose.remote.core.operations.layout.RootLayoutComponent
+import androidx.compose.remote.core.operations.layout.TouchCancelModifierOperation
+import androidx.compose.remote.core.operations.layout.TouchDownModifierOperation
 import androidx.compose.remote.core.operations.layout.managers.BoxLayout
 import androidx.compose.remote.core.operations.layout.managers.ColumnLayout
 import androidx.compose.remote.core.operations.layout.modifiers.HeightModifierOperation
@@ -32,11 +37,15 @@ import androidx.compose.remote.core.operations.layout.modifiers.HostNamedActionO
 import androidx.compose.remote.core.operations.layout.modifiers.WidthModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import androidx.compose.remote.core.types.IntegerConstant
+import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
 import codes.ingram.rcli.core.profile.AnsiLevel
+import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.surface.CellGridSnapshot
 import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalFrameEmitter
+import codes.ingram.rcli.core.surface.TerminalMetrics
+import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import java.time.Instant
 import java.time.ZoneOffset
 
@@ -177,6 +186,52 @@ internal fun encodeContinuousAnimationDocument(): ByteArray = encodeDocument { w
   FloatExpression.apply(wb, 50, floatArrayOf(RemoteContext.FLOAT_CONTINUOUS_SEC), null)
 }
 
+internal fun encodeBitmapDocument(): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 80, height = 40)
+  BitmapData.apply(
+    wb,
+    57,
+    BitmapData.TYPE_RAW8888,
+    1.toShort(),
+    BitmapData.ENCODING_INLINE,
+    1.toShort(),
+    byteArrayOf(0xFF.toByte(), 0x10, 0x20, 0x30),
+  )
+}
+
+internal fun encodeTouchLifecycleDocument(
+  boxWidth: Float = 64f,
+  boxHeight: Float = 32f,
+): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 160, height = 80)
+  RootLayoutComponent.apply(wb, 1)
+  BoxLayout.apply(wb, 2, -1, 0, 0)
+  WidthModifierOperation.apply(wb, 0, boxWidth)
+  HeightModifierOperation.apply(wb, 0, boxHeight)
+  TouchDownModifierOperation.apply(wb)
+  HostActionOperation.apply(wb, 501)
+  ContainerEnd.apply(wb)
+  TouchCancelModifierOperation.apply(wb)
+  HostActionOperation.apply(wb, 502)
+  ContainerEnd.apply(wb)
+  ClickModifierOperation.apply(wb)
+  HostActionOperation.apply(wb, 503)
+  ContainerEnd.apply(wb)
+  ContainerEnd.apply(wb)
+  ContainerEnd.apply(wb)
+}
+
+internal fun encodeHapticDocument(duringPaint: Boolean): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 128, height = 32)
+  if (duringPaint) {
+    ConditionalOperations.apply(wb, ConditionalOperations.TYPE_EQ, 1f, 1f)
+    HapticFeedback.apply(wb, 5)
+    ContainerEnd.apply(wb)
+  } else {
+    HapticFeedback.apply(wb, 3)
+  }
+}
+
 internal fun encodeCompressedDocument(rawBytes: ByteArray): ByteArray =
   Header.compressDocument(rawBytes, rawBytes.size)
 
@@ -258,6 +313,7 @@ internal class RecordingFrameEmitter(
     private set
 
   var failNextEmit: Boolean = false
+  var failOnClose: Boolean = false
 
   override fun emitFull(frame: TerminalFrame): String {
     if (failNextEmit) {
@@ -282,5 +338,26 @@ internal class RecordingFrameEmitter(
 
   override fun close() {
     closeCount++
+    if (failOnClose) {
+      error("Simulated close failure")
+    }
+  }
+}
+
+internal class FailingPaintContextProfile(
+  private val delegate: TerminalProfile = StandardTerminalProfile(),
+) : TerminalProfile by delegate {
+  var failNextCreatePaintContext: Boolean = false
+
+  override fun createPaintContext(
+    context: RemoteContext,
+    metrics: TerminalMetrics,
+    surface: TerminalSurfaceWriter,
+  ): PaintContext {
+    if (failNextCreatePaintContext) {
+      failNextCreatePaintContext = false
+      error("Simulated createPaintContext failure")
+    }
+    return delegate.createPaintContext(context, metrics, surface)
   }
 }

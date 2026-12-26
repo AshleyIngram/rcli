@@ -53,7 +53,13 @@ public class RcliPlayer(
     val copy = bytes.copyOf()
     // Run the hardened, bounds-checked decoder and context initializer before building the
     // inspection view so malformed or hostile streams fail fast with IllegalArgumentException.
-    TerminalDocumentPlayer(profile = profile, clock = clock, bitmapLoader = bitmapLoader).load(copy)
+    // Use a no-op BitmapLoader so static inspection never triggers image decoding or I/O.
+    TerminalDocumentPlayer(
+        profile = profile,
+        clock = clock,
+        bitmapLoader = NO_OP_BITMAP_LOADER,
+      )
+      .load(copy)
     val buffer = RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(copy))
     val document = CoreDocument(clock).apply { initFromBuffer(buffer) }
     return DocumentInspector.inspect(document, profile)
@@ -155,10 +161,10 @@ public class RcliPlayer(
         variables = variables,
       )
     val emitter = emitterFactory.create(viewport)
-    return try {
+    return if (emitter is AutoCloseable) {
+      emitter.use { emitter.emitFull(result.frame) }
+    } else {
       emitter.emitFull(result.frame)
-    } finally {
-      (emitter as? AutoCloseable)?.close()
     }
   }
 
@@ -166,6 +172,8 @@ public class RcliPlayer(
     emitterFactory.create(viewport)
 
   public companion object {
+    private val NO_OP_BITMAP_LOADER: BitmapLoader = BitmapLoader { _, _, _, _, _ -> null }
+
     /**
      * Creates an [RcliPlayer] backed by [StandardTerminalProfile] and [StandardFrameEmitter],
      * aligning emitter capabilities with the profile's declared [AnsiLevel] and underline support.

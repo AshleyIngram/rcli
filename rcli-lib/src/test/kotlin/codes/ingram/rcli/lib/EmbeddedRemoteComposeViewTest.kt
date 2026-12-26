@@ -6,7 +6,10 @@ import codes.ingram.rcli.core.events.KeyCode
 import codes.ingram.rcli.core.events.PointerKind
 import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.profile.TerminalTheme
+import codes.ingram.rcli.core.surface.CellGrid
+import codes.ingram.rcli.core.surface.MutableTerminalSurface
 import codes.ingram.rcli.core.surface.TerminalColor
+import codes.ingram.rcli.core.surface.TerminalFrame
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CoroutineStart
@@ -153,7 +156,7 @@ class EmbeddedRemoteComposeViewTest {
   }
 
   @Test
-  fun renderFullWire_andInvalidateDiffBaseline_forcesFullEmitAndUpdatesBaseline() {
+  fun renderFullWireAndInvalidateBaseline_afterInitialRender_forcesFullEmitAndResets() {
     val emitters = mutableListOf<RecordingFrameEmitter>()
     val player =
       RcliPlayer.custom(
@@ -431,6 +434,223 @@ class EmbeddedRemoteComposeViewTest {
       assertThat(callbackActions).isEmpty()
     } finally {
       job.cancel()
+    }
+  }
+
+  @Test
+  fun setViewport_activePointerDragAndThrowingCancel_cancelsGestureAndClosesOldEmitter() {
+    val emitters = mutableListOf<RecordingFrameEmitter>()
+    val actions = mutableListOf<HostActionEvent>()
+    var throwOnCancelAction = false
+    val player =
+      RcliPlayer.custom(
+        profile = StandardTerminalProfile(),
+        emitterFactory =
+          FrameEmitterFactory { viewport ->
+            RecordingFrameEmitter(viewport).also { emitters.add(it) }
+          },
+      )
+    val view =
+      player.openEmbeddedView(
+        viewport = EmbeddedViewport.of(columns = 20, rows = 5),
+        onHostAction = { event ->
+          actions.add(event)
+          if (throwOnCancelAction && event == HostActionEvent.IdAction(502, "")) {
+            error("TouchCancel callback failure")
+          }
+        },
+      )
+    try {
+      view.loadDocument(encodeTouchLifecycleDocument())
+      view.renderFrame()
+
+      // Normal active drag: setViewport cancels the gesture so subsequent UP does not click.
+      view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1))
+      assertThat(actions).containsExactly(HostActionEvent.IdAction(501, ""))
+
+      view.setViewport(EmbeddedViewport.of(columns = 24, rows = 6))
+      assertThat(actions)
+        .containsExactly(HostActionEvent.IdAction(501, ""), HostActionEvent.IdAction(502, ""))
+        .inOrder()
+      assertThat(emitters).hasSize(2)
+      assertThat(emitters[0].closeCount).isEqualTo(1)
+      assertThat(emitters[1].closeCount).isEqualTo(0)
+      assertThat(
+          view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, col = 1, row = 1)),
+        )
+        .isFalse()
+      assertThat(actions).doesNotContain(HostActionEvent.IdAction(503, ""))
+
+      // Throwing TouchCancel callback: previousEmitter must STILL be closed unconditionally.
+      actions.clear()
+      view.renderFrame()
+      view.dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, col = 1, row = 1))
+      throwOnCancelAction = true
+      val failure =
+        assertFailsWith<IllegalStateException> {
+          view.setViewport(EmbeddedViewport.of(columns = 18, rows = 4))
+        }
+      assertThat(failure.message).isEqualTo("TouchCancel callback failure")
+      assertThat(emitters).hasSize(3)
+      assertThat(emitters[1].closeCount).isEqualTo(1)
+      assertThat(emitters[2].closeCount).isEqualTo(0)
+      assertThat(view.viewport).isEqualTo(EmbeddedViewport.of(columns = 18, rows = 4))
+    } finally {
+      view.close()
+    }
+  }
+
+  @Test
+  fun setViewport_throwingProfilePaintContext_closesNewEmitterAndPreservesState() {
+    val emitters = mutableListOf<RecordingFrameEmitter>()
+    val profile = FailingPaintContextProfile()
+    val player =
+      RcliPlayer.custom(
+        profile = profile,
+        emitterFactory =
+          FrameEmitterFactory { viewport ->
+            RecordingFrameEmitter(viewport).also { emitters.add(it) }
+          },
+      )
+    val initialViewport = EmbeddedViewport.of(columns = 16, rows = 2, originCol = 2, originRow = 1)
+    val view = player.openEmbeddedView(initialViewport)
+    try {
+      view.loadDocument(encodeGreetingDocument("Stable"))
+      view.renderWire()
+      assertThat(view.renderWire()).isEmpty()
+
+      profile.failNextCreatePaintContext = true
+      assertFailsWith<IllegalStateException> {
+        view.setViewport(EmbeddedViewport.of(columns = 24, rows = 4, originCol = 0, originRow = 0))
+      }
+
+      // Uncommitted newEmitter must be closed; old viewport, emitter, and baseline remain intact.
+      assertThat(emitters).hasSize(2)
+      assertThat(emitters[0].closeCount).isEqualTo(0)
+      assertThat(emitters[1].closeCount).isEqualTo(1)
+      assertThat(view.viewport).isEqualTo(initialViewport)
+      assertThat(view.renderWire()).isEmpty()
+    } finally {
+      view.close()
+    }
+  }
+
+  @Test
+  fun emitDiffAndEmitFull_mismatchedFrameDimensions_throwsIllegalArgumentAndPreservesBaseline() {
+    val emitters = mutableListOf<RecordingFrameEmitter>()
+    val player =
+      RcliPlayer.custom(
+        profile = StandardTerminalProfile(),
+        emitterFactory =
+          FrameEmitterFactory { viewport ->
+            RecordingFrameEmitter(viewport).also { emitters.add(it) }
+          },
+      )
+    val view =
+      player.openEmbeddedView(
+        viewport = EmbeddedViewport.of(columns = 10, rows = 2, originCol = 2, inlineMode = true),
+      )
+    try {
+      view.loadDocument(encodeGreetingDocument("Fit"))
+      view.renderWire()
+      assertThat(emitters.single().emitDiffCount).isEqualTo(1)
+
+      val oversizeFrame = MutableTerminalSurface(columns = 20, rows = 5).buildFrame()
+      val emptyFrame = TerminalFrame(CellGrid(columns = 0, rows = 0).snapshot())
+      assertFailsWith<IllegalArgumentException> { view.emitDiff(oversizeFrame) }
+      assertFailsWith<IllegalArgumentException> { view.emitFull(oversizeFrame) }
+      assertFailsWith<IllegalArgumentException> { view.emitDiff(emptyFrame) }
+      assertFailsWith<IllegalArgumentException> { view.emitFull(emptyFrame) }
+
+      // Failed dimension checks must not invoke emitter or poison the active diff baseline.
+      assertThat(emitters.single().emitDiffCount).isEqualTo(1)
+      assertThat(emitters.single().emitFullCount).isEqualTo(0)
+      assertThat(view.renderWire()).isEmpty()
+
+      // Stale pre-resize frame must also be rejected after resize().
+      val stalePreResizeFrame = view.renderFrame().frame
+      view.resize(columns = 12, rows = 3)
+      assertFailsWith<IllegalArgumentException> { view.emitDiff(stalePreResizeFrame) }
+      assertFailsWith<IllegalArgumentException> { view.emitFull(stalePreResizeFrame) }
+    } finally {
+      view.close()
+    }
+  }
+
+  @Test
+  fun close_reentrantDuringRenderFrameAndLoadDocument_keepsClosedStateClean() {
+    val emitters = mutableListOf<RecordingFrameEmitter>()
+    val player =
+      RcliPlayer.custom(
+        profile = StandardTerminalProfile(),
+        emitterFactory =
+          FrameEmitterFactory { viewport ->
+            RecordingFrameEmitter(viewport).also { emitters.add(it) }
+          },
+      )
+
+    // Case 1: re-entrant close() triggered by onHaptic during renderFrame().
+    var viewDuringRender: EmbeddedRemoteComposeView? = null
+    var closeOnPaint = false
+    val renderCloseView =
+      player.openEmbeddedView(
+        viewport = EmbeddedViewport.of(columns = 16, rows = 2),
+        onHaptic = {
+          if (closeOnPaint) {
+            viewDuringRender?.close()
+          }
+        },
+      )
+    viewDuringRender = renderCloseView
+    renderCloseView.loadDocument(encodeHapticDocument(duringPaint = true))
+    assertThat(renderCloseView.isClosed).isFalse()
+    closeOnPaint = true
+    renderCloseView.renderFrame()
+    assertThat(renderCloseView.isClosed).isTrue()
+    assertThat(renderCloseView.lastRenderResult).isNull()
+    assertThat(renderCloseView.hasDocument).isFalse()
+    assertThat(renderCloseView.compatibilityReport).isNull()
+    assertThat(emitters[0].closeCount).isEqualTo(1)
+
+    // Case 2: re-entrant close() triggered by onHaptic during loadDocument().
+    var viewDuringLoad: EmbeddedRemoteComposeView? = null
+    val loadCloseView =
+      player.openEmbeddedView(
+        viewport = EmbeddedViewport.of(columns = 16, rows = 2),
+        onHaptic = { viewDuringLoad?.close() },
+      )
+    viewDuringLoad = loadCloseView
+    loadCloseView.loadDocument(encodeHapticDocument(duringPaint = false))
+    assertThat(loadCloseView.isClosed).isTrue()
+    assertThat(loadCloseView.hasDocument).isFalse()
+    assertThat(loadCloseView.compatibilityReport).isNull()
+    assertThat(loadCloseView.lastRenderResult).isNull()
+    assertThat(emitters[1].closeCount).isEqualTo(1)
+
+    // Case 3: re-entrant loadDocument() during renderFrame() must not cache stale RenderResult.
+    var viewDuringSwap: EmbeddedRemoteComposeView? = null
+    var swapOnPaint = false
+    val swapView =
+      player.openEmbeddedView(
+        viewport = EmbeddedViewport.of(columns = 16, rows = 2),
+        onHaptic = {
+          if (swapOnPaint) {
+            swapOnPaint = false
+            viewDuringSwap?.loadDocument(encodeGreetingDocument("Swapped"))
+          }
+        },
+      )
+    viewDuringSwap = swapView
+    try {
+      swapView.loadDocument(encodeHapticDocument(duringPaint = true))
+      swapOnPaint = true
+      swapView.renderFrame()
+      assertThat(swapOnPaint).isFalse()
+      assertThat(swapView.isClosed).isFalse()
+      assertThat(swapView.hasDocument).isTrue()
+      assertThat(swapView.lastRenderResult).isNull()
+    } finally {
+      swapView.close()
     }
   }
 }

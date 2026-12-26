@@ -4,6 +4,8 @@ import androidx.compose.remote.core.Operations
 import androidx.compose.remote.core.operations.NamedVariable
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
+import codes.ingram.rcli.core.context.BitmapLoader
+import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalColor
@@ -131,6 +133,27 @@ class RcliPlayerTest {
   }
 
   @Test
+  fun inspect_documentWithBitmapData_doesNotInvokeCustomBitmapLoader() {
+    var decodeCalls = 0
+    val loader = BitmapLoader { _, _, _, _, _ ->
+      decodeCalls++
+      DecodedBitmap(width = 1, height = 1, argbPixels = intArrayOf(0xFF102030.toInt()))
+    }
+    val player = RcliPlayer.standard(bitmapLoader = loader)
+    val bitmapBytes = encodeBitmapDocument()
+
+    // Negative control: static inspection must never invoke the caller's BitmapLoader.
+    val inspection = player.inspect(bitmapBytes)
+    assertThat(inspection.compatibilityReport.diagnostics.map { it.opcode })
+      .contains(Operations.DATA_BITMAP)
+    assertThat(decodeCalls).isEqualTo(0)
+
+    // Positive control: rendering a snapshot invokes the caller's BitmapLoader.
+    player.renderSnapshot(bitmapBytes, TerminalMetrics(columns = 16, rows = 4))
+    assertThat(decodeCalls).isEqualTo(1)
+  }
+
+  @Test
   fun renderSnapshot_themeVariablesAndClock_appliesOverridesAndSchedulesWakeDelay() {
     val clock = FakeTestClock(initialMillis = 5_000L)
     val player = RcliPlayer.standard(clock = clock)
@@ -198,7 +221,8 @@ class RcliPlayerTest {
     assertThat(ABSOLUTE_CUP_REGEX.containsMatchIn(inlineWire)).isFalse()
     assertThat(createdEmitters.last().closeCount).isEqualTo(1)
 
-    // Negative control: failing emitFull must still close the temporary AutoCloseable emitter.
+    // Negative control: failing emitFull must still close the temporary AutoCloseable emitter,
+    // preserving the primary emitFull exception with any close() failure attached as suppressed.
     val failingPlayer =
       RcliPlayer.custom(
         profile = StandardTerminalProfile(),
@@ -206,14 +230,18 @@ class RcliPlayerTest {
           FrameEmitterFactory { viewport ->
             RecordingFrameEmitter(viewport).apply {
               failNextEmit = true
+              failOnClose = true
               createdEmitters.add(this)
             }
           },
       )
     val absViewport = EmbeddedViewport.of(columns = 16, rows = 2, originCol = 2, originRow = 1)
-    assertFailsWith<IllegalStateException> {
-      failingPlayer.renderToWire(encodeGreetingDocument("Boom"), absViewport)
-    }
+    val failure =
+      assertFailsWith<IllegalStateException> {
+        failingPlayer.renderToWire(encodeGreetingDocument("Boom"), absViewport)
+      }
+    assertThat(failure.message).contains("emitFull")
+    assertThat(failure.suppressed.map { it.message }).containsExactly("Simulated close failure")
     assertThat(createdEmitters.last().closeCount).isEqualTo(1)
   }
 }
