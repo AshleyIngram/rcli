@@ -113,11 +113,17 @@ internal class SignalRegistry {
   fun clear() = listeners.clear()
 }
 
-internal fun runAll(actions: List<() -> Unit>, stop: () -> Boolean = { false }, index: Int = 0) {
-  if (index >= actions.size || stop()) return
-  try {
-    actions[index]()
-  } finally {
-    runAll(actions, stop, index + 1)
+// Every caught Throwable is either rethrown as primary or attached via addSuppressed.
+@Suppress("TooGenericExceptionCaught")
+internal fun runAll(actions: List<() -> Unit>, stop: () -> Boolean = { false }) {
+  var firstError: Throwable? = null
+  for (action in actions) {
+    if (stop()) break
+    try {
+      action()
+    } catch (t: Throwable) {
+      if (firstError == null) firstError = t else firstError.addSuppressed(t)
+    }
   }
+  if (firstError != null) throw firstError
 }

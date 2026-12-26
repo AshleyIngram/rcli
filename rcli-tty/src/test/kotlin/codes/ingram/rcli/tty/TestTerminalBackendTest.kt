@@ -374,6 +374,42 @@ class TestTerminalBackendTest {
   }
 
   @Test
+  fun sendSignal_multipleListenersThrow_rethrowsFirstWithSecondSuppressed() {
+    TestTerminalBackend().use { backend ->
+      val order = mutableListOf<Int>()
+      backend.onSignal(TerminalSignal.WINCH) {
+        order.add(1)
+        error("first-boom")
+      }
+      backend.onSignal(TerminalSignal.WINCH) {
+        order.add(2)
+        throw IllegalArgumentException("second-boom")
+      }
+      backend.onSignal(TerminalSignal.WINCH) { order.add(3) }
+
+      val thrown =
+        assertFailsWith<IllegalStateException> { backend.sendSignal(TerminalSignal.WINCH) }
+      assertThat(thrown.message).isEqualTo("first-boom")
+      assertThat(thrown.suppressedExceptions).hasSize(1)
+      assertThat(thrown.suppressedExceptions.single())
+        .isInstanceOf(IllegalArgumentException::class.java)
+      assertThat(thrown.suppressedExceptions.single().message).isEqualTo("second-boom")
+      assertThat(order).containsExactly(1, 2, 3).inOrder()
+    }
+  }
+
+  @Test
+  fun runAll_largeActionList_executesIterativelyWithoutStackOverflow() {
+    val executed = AtomicInteger(0)
+    runAll(List(10_000) { { executed.incrementAndGet() } })
+    assertThat(executed.get()).isEqualTo(10_000)
+
+    var stoppedAt = 0
+    runAll(List(100) { { stoppedAt++ } }, stop = { stoppedAt >= 5 })
+    assertThat(stoppedAt).isEqualTo(5)
+  }
+
+  @Test
   fun getEnv_configuredAndMissingKeys_returnsDefensiveCopyOrNull() {
     val source = mutableMapOf("COLORTERM" to "truecolor", "TERM" to "xterm-kitty")
     TestTerminalBackend(env = source).use { backend ->

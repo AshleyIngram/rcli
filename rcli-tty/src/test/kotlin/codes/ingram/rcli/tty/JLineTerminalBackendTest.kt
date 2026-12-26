@@ -10,6 +10,7 @@ import java.io.PipedOutputStream
 import java.io.UncheckedIOException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -293,6 +294,85 @@ class JLineTerminalBackendTest {
   }
 
   @Test
+  fun onSignal_multipleListenersThrow_rethrowsFirstWithSecondSuppressed() {
+    val terminal = createDumbTerminal()
+    JLineTerminalBackend(terminal, shutdownHookRegistry = null).use { backend ->
+      val order = mutableListOf<Int>()
+      backend.onSignal(TerminalSignal.WINCH) {
+        order.add(1)
+        error("first-boom")
+      }
+      backend.onSignal(TerminalSignal.WINCH) {
+        order.add(2)
+        throw IllegalArgumentException("second-boom")
+      }
+      backend.onSignal(TerminalSignal.WINCH) { order.add(3) }
+
+      val thrown = assertFailsWith<IllegalStateException> { terminal.raise(Terminal.Signal.WINCH) }
+      assertThat(thrown.message).isEqualTo("first-boom")
+      assertThat(thrown.suppressedExceptions).hasSize(1)
+      assertThat(thrown.suppressedExceptions.single())
+        .isInstanceOf(IllegalArgumentException::class.java)
+      assertThat(thrown.suppressedExceptions.single().message).isEqualTo("second-boom")
+      assertThat(order).containsExactly(1, 2, 3).inOrder()
+    }
+  }
+
+  @Test
+  fun onSignal_concurrentUnregisterAndClose_restoresPreviousHandlerExactlyOnce() {
+    repeat(200) {
+      val terminal = ObservingDumbTerminal()
+      val priorCalls = AtomicInteger(0)
+      val previousHandler = Terminal.SignalHandler { priorCalls.incrementAndGet() }
+      terminal.handle(Terminal.Signal.WINCH, previousHandler)
+
+      val restoreCount = AtomicInteger(0)
+      terminal.onHandle = { signal, handler ->
+        if (signal == Terminal.Signal.WINCH && handler === previousHandler) {
+          restoreCount.incrementAndGet()
+        }
+      }
+
+      val backend = JLineTerminalBackend(terminal, shutdownHookRegistry = null)
+      val backendCalls = AtomicInteger(0)
+      val registration = backend.onSignal(TerminalSignal.WINCH) { backendCalls.incrementAndGet() }
+      val barrier = CyclicBarrier(2)
+      val threadError = AtomicReference<Throwable?>()
+
+      val unsubscriber = Thread {
+        try {
+          barrier.await(2, TimeUnit.SECONDS)
+          registration.close()
+        } catch (t: Throwable) {
+          threadError.compareAndSet(null, t)
+        }
+      }
+      val closer = Thread {
+        try {
+          barrier.await(2, TimeUnit.SECONDS)
+          backend.close()
+        } catch (t: Throwable) {
+          threadError.compareAndSet(null, t)
+        }
+      }
+
+      unsubscriber.start()
+      closer.start()
+      unsubscriber.join(2_000L)
+      closer.join(2_000L)
+
+      assertThat(unsubscriber.isAlive).isFalse()
+      assertThat(closer.isAlive).isFalse()
+      assertThat(threadError.get()).isNull()
+      assertThat(restoreCount.get()).isEqualTo(1)
+
+      terminal.raise(Terminal.Signal.WINCH)
+      assertThat(priorCalls.get()).isEqualTo(1)
+      assertThat(backendCalls.get()).isEqualTo(0)
+    }
+  }
+
+  @Test
   fun getEnv_injectedLookup_returnsValueOrNull() {
     val terminal = createDumbTerminal()
     val env = mapOf("TERM" to "xterm-256color", "COLORTERM" to "truecolor")
@@ -470,6 +550,46 @@ class JLineTerminalBackendTest {
     nullBackend.close()
     assertThat(nullHandlerTerminal.events.count { it == "doClose" }).isEqualTo(1)
     assertThat(nullHandlerTerminal.trackedInput.shutdownCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun close_shutdownHookThrowsUncheckedAndNormalCloseThrowsMultiple_handlesErrorsConsistently() {
+    val hookFailures =
+      listOf(
+        UncheckedIOException(IOException("unchecked close")),
+        IOError(IOException("io error close")),
+        IllegalStateException("already closed"),
+      )
+    for (failure in hookFailures) {
+      val terminal = ObservingDumbTerminal(seedCanonicalFlags = true)
+      val registry = RecordingShutdownHookRegistry()
+      val backend = JLineTerminalBackend(terminal, shutdownHookRegistry = registry)
+      backend.enterRawMode()
+      terminal.closeFailure = { failure }
+
+      registry.registered.single().run()
+
+      assertThat(backend.isClosed).isTrue()
+      assertThat(backend.isRawMode).isFalse()
+      assertThat(terminal.trackedInput.shutdownCount.get()).isEqualTo(1)
+      assertThat(registry.unregistered).isEmpty()
+    }
+
+    val terminal = ObservingDumbTerminal(seedCanonicalFlags = true)
+    val registry = RecordingShutdownHookRegistry()
+    val backend = JLineTerminalBackend(terminal, shutdownHookRegistry = registry)
+    backend.enterRawMode()
+    terminal.closeFailure = { IOException("close failed") }
+    terminal.shutdownFailure = { IllegalStateException("shutdown failed") }
+
+    val thrown = assertFailsWith<IOException> { backend.close() }
+    assertThat(thrown.message).isEqualTo("close failed")
+    assertThat(thrown.suppressedExceptions).hasSize(1)
+    assertThat(thrown.suppressedExceptions.single()).isInstanceOf(IllegalStateException::class.java)
+    assertThat(thrown.suppressedExceptions.single().message).isEqualTo("shutdown failed")
+    assertThat(backend.isClosed).isTrue()
+    assertThat(backend.isRawMode).isFalse()
+    assertThat(registry.unregistered).containsExactly(registry.registered.single())
   }
 
   @Test

@@ -2,10 +2,10 @@ package codes.ingram.rcli.tty
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import org.jline.terminal.Attributes
 import org.jline.terminal.Terminal
@@ -26,17 +26,22 @@ internal class ObservingDumbTerminal(
   output: OutputStream = ByteArrayOutputStream(),
   seedCanonicalFlags: Boolean = false,
 ) : DumbTerminal("rcli-observing", Terminal.TYPE_DUMB, input, output, StandardCharsets.UTF_8) {
-  val events = mutableListOf<String>()
+  val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
   var setAttributesFailure: (() -> Throwable?)? = null
   var handleFailure: ((Terminal.Signal, Terminal.SignalHandler) -> Throwable?)? = null
+  var onHandle: ((Terminal.Signal, Terminal.SignalHandler) -> Unit)? = null
   var returnNullPreviousHandler: Boolean = false
-  var closeFailure: (() -> IOException?)? = null
+  var closeFailure: (() -> Throwable?)? = null
+  var shutdownFailure: (() -> Throwable?)? = null
   var readOverride: ((Long) -> Int?)? = null
 
   val trackedInput: TrackingNonBlockingInputStream by lazy {
-    TrackingNonBlockingInputStream(super.input() as NonBlockingInputStream, events) { timeout ->
-      readOverride?.invoke(timeout)
-    }
+    TrackingNonBlockingInputStream(
+      delegate = super.input() as NonBlockingInputStream,
+      events = events,
+      readOverride = { timeout -> readOverride?.invoke(timeout) },
+      shutdownFailure = { shutdownFailure?.invoke() },
+    )
   }
 
   init {
@@ -58,6 +63,7 @@ internal class ObservingDumbTerminal(
     signal: Terminal.Signal,
     handler: Terminal.SignalHandler,
   ): Terminal.SignalHandler? {
+    onHandle?.invoke(signal, handler)
     handleFailure?.invoke(signal, handler)?.let { throw it }
     val previous = super.handle(signal, handler)
     return if (returnNullPreviousHandler) null else previous
@@ -74,6 +80,7 @@ internal class TrackingNonBlockingInputStream(
   private val delegate: NonBlockingInputStream,
   private val events: MutableList<String>,
   private val readOverride: (Long) -> Int?,
+  private val shutdownFailure: () -> Throwable?,
 ) : NonBlockingInputStream() {
   val shutdownCount = AtomicInteger(0)
 
@@ -84,6 +91,7 @@ internal class TrackingNonBlockingInputStream(
     shutdownCount.incrementAndGet()
     events.add("inputShutdown")
     delegate.shutdown()
+    shutdownFailure()?.let { throw it }
   }
 
   override fun close() = delegate.close()

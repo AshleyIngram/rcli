@@ -144,9 +144,9 @@ internal constructor(
       }
     return AutoCloseable {
       synchronized(stateLock) {
+        if (closed.get()) return@AutoCloseable
         if (signals.remove(signal, token)) {
-          val previous = previousHandlers.remove(signal)
-          if (previous != null && !closed.get()) restoreSignalHandler(signal, previous)
+          previousHandlers.remove(signal)?.let { restoreSignalHandler(signal, it) }
         }
       }
     }
@@ -163,13 +163,7 @@ internal constructor(
       listOf(
         ::restoreTerminalStateSafely,
         { ignoreCleanupIoErrors { synchronized(writeLock) { outputStream.flush() } } },
-        {
-          try {
-            terminal.close()
-          } catch (e: IOException) {
-            if (!fromShutdownHook) throw e
-          }
-        },
+        { if (fromShutdownHook) ignoreCleanupIoErrors { terminal.close() } else terminal.close() },
         nonBlockingInput::shutdown,
         {
           if (!fromShutdownHook && hook != null) {
