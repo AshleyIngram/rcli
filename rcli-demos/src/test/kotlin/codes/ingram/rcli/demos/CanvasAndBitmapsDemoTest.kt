@@ -15,8 +15,15 @@ import codes.ingram.rcli.demos.pack.CanvasDemos
 import codes.ingram.rcli.demos.pack.EMERALD
 import codes.ingram.rcli.demos.pack.ROSE
 import codes.ingram.rcli.demos.pack.VIOLET
+import codes.ingram.rcli.demos.pack.encodeArgbPng
 import com.google.common.truth.Truth.assertThat
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import javax.imageio.ImageIO
+import javax.imageio.stream.MemoryCacheImageInputStream
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 
 class CanvasAndBitmapsDemoTest {
   @Test
@@ -167,6 +174,52 @@ class CanvasAndBitmapsDemoTest {
     assertThat(narrow.frame.grid.halfBlockCells()).isNotEmpty()
     assertThat(narrow.frame.grid[0, 0].bg).isEqualTo(rgb(BG_CANVAS))
     assertThat(narrow.frame.grid[0, 0].grapheme.isBlank()).isTrue()
+  }
+
+  @Test
+  fun encodeArgbPng_diskCacheEnabled_writesValidPngWithoutTempFiles() {
+    val previousUseCache = ImageIO.getUseCache()
+    val previousCacheDir = ImageIO.getCacheDirectory()
+    val cacheDir = Files.createTempDirectory("rcli-imageio-cache-")
+    try {
+      ImageIO.setUseCache(true)
+      ImageIO.setCacheDirectory(cacheDir.toFile())
+      // Delete the directory after registering it so any disk-backed ImageIO stream fails
+      // portably (even when running as root where read-only permissions can be bypassed).
+      Files.delete(cacheDir)
+
+      // Negative control: default ImageIO disk cache fails when the cache directory is unusable
+      assertThrows<IllegalArgumentException> {
+        ImageIO.createImageOutputStream(ByteArrayOutputStream())
+      }
+
+      val png = encodeArgbPng(4, 4) { x, y -> if ((x + y) % 2 == 0) CYAN else ROSE }
+
+      assertThat(png.take(8))
+        .containsExactly(
+          0x89.toByte(),
+          0x50.toByte(),
+          0x4E.toByte(),
+          0x47.toByte(),
+          0x0D.toByte(),
+          0x0A.toByte(),
+          0x1A.toByte(),
+          0x0A.toByte(),
+        )
+        .inOrder()
+      assertThat(Files.exists(cacheDir)).isFalse()
+
+      val decoded =
+        checkNotNull(ImageIO.read(MemoryCacheImageInputStream(ByteArrayInputStream(png))))
+      assertThat(decoded.width).isEqualTo(4)
+      assertThat(decoded.height).isEqualTo(4)
+      assertThat(decoded.getRGB(0, 0)).isEqualTo(CYAN)
+      assertThat(decoded.getRGB(1, 0)).isEqualTo(ROSE)
+    } finally {
+      ImageIO.setCacheDirectory(previousCacheDir)
+      ImageIO.setUseCache(previousUseCache)
+      Files.deleteIfExists(cacheDir)
+    }
   }
 
   private fun cardCanvasCells(

@@ -18,12 +18,13 @@ internal object BitmapsDemos {
   const val SPECTRUM_BMP_ID = 2204
   const val EMBLEM_BMP_ID = 2205
 
-  private val SPECTRUM_PNG =
+  private val SPECTRUM_PNG: ByteArray by lazy {
     encodeArgbPng(BITMAP_SIZE, BITMAP_SIZE) { x, y ->
       (0xFF shl 24) or ((x * 8) shl 16) or ((y * 8) shl 8) or ((62 - x - y) * 4)
     }
+  }
 
-  private val EMBLEM_PNG =
+  private val EMBLEM_PNG: ByteArray by lazy {
     encodeArgbPng(BITMAP_SIZE, BITMAP_SIZE) { x, y ->
       val manhattanDistance = abs(x * 2 - 31) + abs(y * 2 - 31)
       when {
@@ -33,6 +34,7 @@ internal object BitmapsDemos {
         else -> if (y < 16) ROSE else VIOLET
       }
     }
+  }
 
   fun category(): Category {
     val gradientsEntry =

@@ -18,6 +18,7 @@ import codes.ingram.rcli.demos.catalog.DemoNode.DemoEntry
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import javax.imageio.ImageIO
+import javax.imageio.stream.MemoryCacheImageOutputStream
 
 internal const val FONT_PX = 16f
 internal const val BG_CANVAS = 0xFF0F172A.toInt()
@@ -98,7 +99,9 @@ internal fun encodeArgbPng(width: Int, height: Int, pixelAt: (Int, Int) -> Int):
     }
   }
   val output = ByteArrayOutputStream()
-  check(ImageIO.write(image, "png", output)) { "PNG writer unavailable" }
+  MemoryCacheImageOutputStream(output).use { stream ->
+    check(ImageIO.write(image, "png", stream)) { "PNG writer unavailable" }
+  }
   return output.toByteArray()
 }
 
