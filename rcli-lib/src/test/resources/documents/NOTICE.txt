@@ -1,0 +1,25 @@
+Upstream RemoteCompose Conformance Corpus Notice
+==================================================
+
+The binary `.rc` fixture files in this directory are copied verbatim from the
+Android Open Source Project (`androidx/androidx`) for RemoteCompose player
+conformance verification in `rcli`.
+
+Upstream Repository: https://github.com/androidx/androidx
+Upstream Path:       compose/remote/integration-tests/player-view-demos/src/main/res/raw
+Pinned Commit SHA:   13e7013850f615435d01ea600f88d8096bb22da6
+Inventory & Hashes:  See MANIFEST.json in the corpus of :rcli-conformance.
+
+Copyright (C) The Android Open Source Project
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use these files except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
