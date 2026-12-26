@@ -171,6 +171,25 @@ public class RcliPlayer(
   internal fun createEmitter(viewport: EmbeddedViewport): TerminalFrameEmitter =
     emitterFactory.create(viewport)
 
+  internal fun openObservedEmbeddedView(
+    viewport: EmbeddedViewport,
+    profileOverride: TerminalProfile,
+    onHostAction: (HostActionEvent) -> Unit = {},
+  ): EmbeddedRemoteComposeView =
+    EmbeddedRemoteComposeView(
+      config =
+        EmbeddedViewConfig(
+          profile = profileOverride,
+          emitterFactory = emitterFactory,
+          clock = clock,
+          bitmapLoader = bitmapLoader,
+          initialTheme = TerminalTheme.UNKNOWN,
+          onHostAction = onHostAction,
+          onHaptic = {},
+        ),
+      initialViewport = viewport,
+    )
+
   public companion object {
     private val NO_OP_BITMAP_LOADER: BitmapLoader = BitmapLoader { _, _, _, _, _ -> null }
 
