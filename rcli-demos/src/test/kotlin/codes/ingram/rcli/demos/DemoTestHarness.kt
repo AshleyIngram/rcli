@@ -20,6 +20,11 @@ internal class DemoTestClock(private var currentMillis: Long = DEFAULT_EPOCH_MIL
 
   override fun millis(): Long = currentMillis
 
+  fun advanceByMillis(deltaMs: Long) {
+    require(deltaMs >= 0L) { "deltaMs must be non-negative: $deltaMs" }
+    currentMillis += deltaMs
+  }
+
   override fun nanoTime(): Long = currentMillis * 1_000_000L
 
   override fun getZoneId(): String = zone.id
@@ -129,6 +134,28 @@ internal fun CellGridSnapshot.allCells(): Sequence<Triple<Int, Int, Cell>> = seq
   for (row in 0 until rows) {
     for (col in 0 until columns) {
       yield(Triple(col, row, this@allCells[col, row]))
+    }
+  }
+}
+
+internal fun CellGridSnapshot.halfBlockCells(): List<Triple<Int, Int, Cell>> =
+  allCells()
+    .filter { (_, _, cell) -> cell.grapheme == "\u2580" || cell.grapheme == "\u2584" }
+    .toList()
+
+internal fun CellGridSnapshot.cellsInRect(
+  leftCol: Int,
+  topRow: Int,
+  rightCol: Int,
+  bottomRow: Int,
+): List<Triple<Int, Int, Cell>> {
+  val startCol = leftCol.coerceIn(0, columns)
+  val endCol = rightCol.coerceIn(0, columns)
+  val startRow = topRow.coerceIn(0, rows)
+  val endRow = bottomRow.coerceIn(0, rows)
+  return buildList {
+    for (row in startRow until endRow) {
+      for (col in startCol until endCol) add(Triple(col, row, this@cellsInRect[col, row]))
     }
   }
 }
