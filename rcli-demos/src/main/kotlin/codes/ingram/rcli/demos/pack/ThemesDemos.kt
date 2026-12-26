@@ -2,7 +2,7 @@ package codes.ingram.rcli.demos.pack
 
 import androidx.compose.remote.core.operations.ColorAttribute
 import androidx.compose.remote.core.operations.layout.managers.CoreText
-import androidx.compose.remote.core.operations.layout.managers.RowLayout
+import androidx.compose.remote.core.operations.layout.managers.FlowLayout
 import androidx.compose.remote.core.operations.layout.modifiers.ShapeType
 import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression
 import androidx.compose.remote.creation.RemoteComposeContext
@@ -39,8 +39,8 @@ internal object ThemesDemos {
         addTextStyle(0xFFFFFFFF.toInt(), fontSize = FONT_PX, fontWeight = 700f, textAlign = align)
       root {
         column(mod().fillMaxSize().backgroundId(canvas).padding(8, 16, 8, 16)) {
-          row(mod().fillMaxWidth(), RowLayout.SPACE_BETWEEN, RowLayout.CENTER) {
-            tText("Adaptive Theme", fg, bold = true)
+          flow(mod().fillMaxWidth(), FlowLayout.SPACE_BETWEEN, FlowLayout.TOP) {
+            box(mod().padding(0, 0, 8, 0)) { tText("Adaptive Theme", fg, bold = true) }
             cBox(mod().width(184).backgroundId(accent).padding(8, 0, 8, 0)) {
               text(modeId, modifier = mod().width(168).height(16), textStyleId = style)
             }

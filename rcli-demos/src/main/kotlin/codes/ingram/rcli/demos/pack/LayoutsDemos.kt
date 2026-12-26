@@ -104,7 +104,7 @@ internal object LayoutsDemos {
         gap()
         scrollPanes()
         gap()
-        demoText("Wheel scroll pans vertical list & horizontal strip", FG_MUTED)
+        demoText("Wheel pans vertical list • drag pans horizontal strip", FG_MUTED)
       }
     }
 }

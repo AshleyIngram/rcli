@@ -62,4 +62,37 @@ class ThemesDemoTest {
 
     assertThat(lightBeforeLoad).isEqualTo(lightAfterSwap)
   }
+
+  @Test
+  fun adaptiveThemeDemo_narrowViewportHotSwap_updatesBadgeImmediatelyAndRoundTrips() {
+    val bytes = DemoCatalog.default.findDemoById("themes-adaptive-light-dark")!!.buildDocument()
+    val viewports = listOf(36 to 20, 37 to 20, 38 to 20, 39 to 20, 80 to 24, 160 to 50)
+
+    for ((cols, rows) in viewports) {
+      val rendered =
+        renderDemo(bytes, TerminalMetrics(columns = cols, rows = rows), TerminalTheme.DARK)
+      val d1 = rendered.frame.grid
+      val d1Text = d1.allText()
+      assertThat(d1Text).contains("Adaptive Theme")
+      assertThat(d1Text).contains("Active Theme: DARK")
+      assertThat(d1Text).doesNotContain("Active Theme: LIGHT")
+
+      // First frame after switching to LIGHT must immediately render unclipped LIGHT badge
+      rendered.player.setTheme(TerminalTheme.LIGHT)
+      val l1 = rendered.player.renderFrame().frame.grid
+      val l1Text = l1.allText()
+      assertThat(l1Text).contains("Active Theme: LIGHT")
+      assertThat(l1Text).doesNotContain("Active Theme: DARK")
+      assertThat(l1[0, 0].bg).isEqualTo(TerminalColor.Rgb(ThemesDemos.LIGHT_CANVAS_BG))
+
+      // Second frame must remain identical (no delayed wrap or clipping)
+      val l2 = rendered.player.renderFrame().frame.grid
+      assertThat(l2).isEqualTo(l1)
+
+      // Toggling back to DARK must reproduce exact initial DARK grid on the very first frame
+      rendered.player.setTheme(TerminalTheme.DARK)
+      val d2 = rendered.player.renderFrame().frame.grid
+      assertThat(d2).isEqualTo(d1)
+    }
+  }
 }

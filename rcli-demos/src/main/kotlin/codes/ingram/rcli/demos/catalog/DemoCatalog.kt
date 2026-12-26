@@ -17,10 +17,12 @@ class DemoCatalog(val root: DemoNode.Category) {
     fun walk(node: DemoNode, parent: DemoNode.Category?) {
       nodesById[node.id] = node
       if (parent != null) parentsById[node.id] = parent
-      if (node is DemoNode.DemoEntry) demos.add(node)
-      else if (node is DemoNode.Category) {
-        cats.add(node)
-        node.children.forEach { walk(it, node) }
+      when (node) {
+        is DemoNode.DemoEntry -> demos.add(node)
+        is DemoNode.Category -> {
+          cats.add(node)
+          node.children.forEach { walk(it, node) }
+        }
       }
     }
     walk(root, null)
