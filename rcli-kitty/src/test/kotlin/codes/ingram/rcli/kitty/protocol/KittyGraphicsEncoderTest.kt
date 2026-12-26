@@ -205,6 +205,11 @@ class KittyGraphicsEncoderTest {
       .isEqualTo("\u001b_Ga=d,d=I,i=3\u001b\\")
     assertThat(verboseEncoder.encodeDeleteAll(freeData = false))
       .isEqualTo("\u001b_Ga=d,d=a\u001b\\")
+
+    assertThrows<IllegalArgumentException> { quietEncoder.encodeDeleteImage(0) }
+    assertThrows<IllegalArgumentException> { quietEncoder.encodeDeleteImage(-1) }
+    assertThrows<IllegalArgumentException> { quietEncoder.encodeDeletePlacement(0, 1) }
+    assertThrows<IllegalArgumentException> { quietEncoder.encodeDeletePlacement(1, 0) }
   }
 
   @Test
@@ -380,13 +385,66 @@ class KittyGraphicsEncoderTest {
     assertThat(fullReuse).doesNotContain("a=T")
 
     val resetWire = encoder.reset()
-    assertThat(resetWire).isEqualTo("\u001b_Ga=d,d=A,q=2\u001b\\")
+    val resetControls = parseApcChunks(resetWire).map { it.control }
+    assertThat(resetControls)
+      .containsExactly("a=d,d=I,i=2,q=2", "a=d,d=I,i=1,q=2", "a=d,d=A,q=2")
+      .inOrder()
     assertThat(encoder.cachedImageCount).isEqualTo(0)
     assertThat(encoder.cachedByteSize).isEqualTo(0L)
     assertThat(encoder.activePlacementCount).isEqualTo(0)
 
+    val emptyResetWire = encoder.reset()
+    assertThat(emptyResetWire).isEqualTo("\u001b_Ga=d,d=A,q=2\u001b\\")
+
     val afterReset = encoder.encodeFullLayers(listOf(layer), clearExisting = false)
     assertThat(afterReset).contains("a=T,")
+  }
+
+  @Test
+  fun reset_unplacedCachedAndVirtualImages_emitsUppercaseDeleteImageAndDeleteAll() {
+    // 2x2 RGBA = 16 bytes (cached); 4x4 RGBA = 64 bytes (oversize ephemeral > 32 bytes).
+    val encoder = KittyGraphicsEncoder(maxCacheEntries = 8, maxCacheBytes = 32L, compress = false)
+    val unplacedCached =
+      createLayer(id = 1, zIndex = 0, hash = 101L, pixelWidth = 2, pixelHeight = 2)
+    val cachedVirtual =
+      createLayer(id = 2, zIndex = 0, hash = 102L, pixelWidth = 2, pixelHeight = 2)
+    val oversizeVirtual =
+      createLayer(id = 3, zIndex = 0, hash = 103L, pixelWidth = 4, pixelHeight = 4)
+    val oversizeDirect =
+      createLayer(id = 4, zIndex = 0, hash = 104L, pixelWidth = 4, pixelHeight = 4)
+
+    // 1. Transmit & place direct cached image (id=1), then remove its placement so it has 0 refs.
+    encoder.encodeLayerDiff(listOf(unplacedCached))
+    encoder.encodeLayerDiff(emptyList())
+    // 2. Transmit cached U=1 virtual placement (id=2).
+    val vpCached = encoder.encodeVirtualPlacement(cachedVirtual)
+    assertThat(vpCached.imageId).isEqualTo(2)
+    // 3. Transmit oversize ephemeral U=1 virtual placement (id=3).
+    val vpOversize = encoder.encodeVirtualPlacement(oversizeVirtual)
+    assertThat(vpOversize.imageId).isEqualTo(3)
+    // 4. Transmit active oversize ephemeral direct placement (id=4).
+    encoder.encodeLayerDiff(listOf(oversizeDirect))
+
+    assertThat(encoder.cachedImageCount).isEqualTo(2)
+    assertThat(encoder.cachedByteSize).isEqualTo(32L)
+    assertThat(encoder.activePlacementCount).isEqualTo(1)
+
+    val resetControls = parseApcChunks(encoder.reset()).map { it.control }
+    assertThat(resetControls)
+      .containsExactly(
+        "a=d,d=I,i=1,q=2",
+        "a=d,d=I,i=2,q=2",
+        "a=d,d=I,i=4,q=2",
+        "a=d,d=I,i=3,q=2",
+        "a=d,d=A,q=2",
+      )
+      .inOrder()
+    assertThat(encoder.cachedImageCount).isEqualTo(0)
+    assertThat(encoder.cachedByteSize).isEqualTo(0L)
+    assertThat(encoder.activePlacementCount).isEqualTo(0)
+
+    // Negative control: a second reset emits only d=A (no stale ephemeral or cached d=I).
+    assertThat(encoder.reset()).isEqualTo("\u001b_Ga=d,d=A,q=2\u001b\\")
   }
 
   @Test
@@ -405,6 +463,87 @@ class KittyGraphicsEncoderTest {
     assertThat(hit.imageId).isEqualTo(1)
     assertThat(hit.placementId).isEqualTo(2)
     assertThat(hit.apcSequence).isEqualTo("\u001b_Ga=p,U=1,i=1,p=2,c=6,r=3,q=2\u001b\\")
+  }
+
+  @Test
+  fun encodeVirtualPlacement_placementIdWrapsAt24BitCeiling_staysValidForUnicodePlaceholders() {
+    val encoder = KittyGraphicsEncoder(compress = false, quietLevel = 2)
+    val directLayer = createLayer(id = 1, zIndex = 0, hash = 801L)
+    val virtualLayer = createLayer(id = 2, zIndex = 0, hash = 802L, bounds = CellRect(0, 0, 4, 2))
+
+    // Pin placementId=1 in activePlacements so wraparound must skip it.
+    encoder.encodeLayerDiff(listOf(directLayer))
+    encoder.setNextIdsForTesting(nextPlacementId = KittyUnicodePlaceholders.MAX_24_BIT_ID)
+
+    val atCeiling = encoder.encodeVirtualPlacement(virtualLayer)
+    assertThat(atCeiling.placementId).isEqualTo(KittyUnicodePlaceholders.MAX_24_BIT_ID)
+    val rowAtCeiling =
+      KittyUnicodePlaceholders.encodeRow(
+        row = 0,
+        cols = virtualLayer.bounds.width,
+        imageId = atCeiling.imageId,
+        placementId = atCeiling.placementId,
+      )
+    assertThat(rowAtCeiling).contains("\u001b[58;2;255;255;255m")
+
+    // Wrapping past 0x00FFFFFF must stay in 1..0x00FFFFFF and skip active placementId=1.
+    val wrapped = encoder.encodeVirtualPlacement(virtualLayer)
+    assertThat(wrapped.placementId).isEqualTo(2)
+    assertThat(wrapped.placementId).isIn(1..KittyUnicodePlaceholders.MAX_24_BIT_ID)
+    val rowWrapped =
+      KittyUnicodePlaceholders.encodeRow(
+        row = 0,
+        cols = virtualLayer.bounds.width,
+        imageId = wrapped.imageId,
+        placementId = wrapped.placementId,
+      )
+    assertThat(rowWrapped).contains("\u001b[58;2;0;0;2m")
+
+    // Negative control: once directLayer (placementId=1) is removed, wraparound reuses 1 cleanly.
+    encoder.encodeLayerDiff(emptyList())
+    encoder.setNextIdsForTesting(nextPlacementId = KittyUnicodePlaceholders.MAX_24_BIT_ID)
+    assertThat(encoder.encodeVirtualPlacement(virtualLayer).placementId)
+      .isEqualTo(KittyUnicodePlaceholders.MAX_24_BIT_ID)
+    assertThat(encoder.encodeVirtualPlacement(virtualLayer).placementId).isEqualTo(1)
+  }
+
+  @Test
+  fun encodeLayerDiff_imageIdWrapsPastIntMax_skipsLiveCachedAndEphemeralIds() {
+    // 2x2 RGBA = 16B (fits 3x in 48B budget); 4x4 RGBA = 64B (oversize ephemeral > 48B).
+    val encoder = KittyGraphicsEncoder(maxCacheEntries = 8, maxCacheBytes = 48L, compress = false)
+    val cachedLayer = createLayer(id = 1, zIndex = 0, hash = 901L, pixelWidth = 2, pixelHeight = 2)
+    val oversizeVirtual =
+      createLayer(id = 2, zIndex = 0, hash = 902L, pixelWidth = 4, pixelHeight = 4)
+    val oversizeDirect =
+      createLayer(id = 3, zIndex = 0, hash = 903L, pixelWidth = 4, pixelHeight = 4)
+    val layerAtMax = createLayer(id = 4, zIndex = 0, hash = 904L, pixelWidth = 2, pixelHeight = 2)
+    val layerAfterWrap =
+      createLayer(id = 5, zIndex = 0, hash = 905L, pixelWidth = 2, pixelHeight = 2)
+
+    // id=1 live in cache; id=2 live in ephemeralVirtualImageIds; id=3 live in activePlacements.
+    encoder.encodeLayerDiff(listOf(cachedLayer))
+    assertThat(encoder.encodeVirtualPlacement(oversizeVirtual).imageId).isEqualTo(2)
+    val withEphemeralDirect = encoder.encodeLayerDiff(listOf(cachedLayer, oversizeDirect))
+    assertThat(withEphemeralDirect).contains("a=T,f=32,s=4,v=4,i=3,")
+
+    encoder.setNextIdsForTesting(nextImageId = Int.MAX_VALUE)
+
+    val frameAtMax = encoder.encodeLayerDiff(listOf(cachedLayer, oversizeDirect, layerAtMax))
+    assertThat(frameAtMax).contains("a=T,f=32,s=2,v=2,i=${Int.MAX_VALUE},")
+
+    val frameAfterWrap =
+      encoder.encodeLayerDiff(listOf(cachedLayer, oversizeDirect, layerAtMax, layerAfterWrap))
+    assertThat(frameAfterWrap).contains("a=T,f=32,s=2,v=2,i=4,")
+    assertThat(frameAfterWrap).doesNotContain("i=1,")
+    assertThat(frameAfterWrap).doesNotContain("i=2,")
+    assertThat(frameAfterWrap).doesNotContain("i=3,")
+
+    // Verify original cachedLayer (imageId=1) was never overwritten and still hits cache.
+    encoder.encodeLayerDiff(listOf(oversizeDirect, layerAtMax, layerAfterWrap))
+    val reuseCached =
+      encoder.encodeLayerDiff(listOf(cachedLayer, oversizeDirect, layerAtMax, layerAfterWrap))
+    assertThat(reuseCached).contains("a=p,i=1,")
+    assertThat(reuseCached).doesNotContain("a=T")
   }
 
   private data class ApcChunk(val control: String, val payload: String)

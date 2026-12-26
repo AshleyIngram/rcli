@@ -10,7 +10,8 @@ import java.util.zip.Deflater
  * Result of [KittyGraphicsEncoder.encodeVirtualPlacement] for `U=1` Unicode placeholder rendering.
  *
  * @property imageId Positive Kitty image ID allocated or reused from the LRU cache.
- * @property placementId Positive Kitty placement ID bound to the `U=1` virtual placement.
+ * @property placementId Positive 24-bit Kitty placement ID (`1..0x00FFFFFF`) bound to the `U=1`
+ *   virtual placement.
  * @property apcSequence Wire APC G sequence creating (and, on cache miss, transmitting) the virtual
  *   placement.
  */
@@ -48,6 +49,7 @@ class KittyGraphicsEncoder(
 
   private val cache = LinkedHashMap<CacheKey, CacheEntry>(16, 0.75f, true)
   private val activePlacements = LinkedHashMap<Int, ActivePlacement>()
+  private val ephemeralVirtualImageIds = LinkedHashSet<Int>()
   private var totalCachedBytes: Long = 0L
   private var nextImageId: Int = 1
   private var nextPlacementId: Int = 1
@@ -73,9 +75,11 @@ class KittyGraphicsEncoder(
   /**
    * Emits a full graphics frame for [layers] (sorted ascending by `zIndex`).
    *
-   * When [clearExisting] is `true`, emits `a=d,d=a` to clear visible placements while retaining
-   * cached terminal image data for reuse; any previously active uncached ephemeral images are freed
-   * via `a=d,d=I`.
+   * When [clearExisting] is `true`, emits `a=d,d=a` to clear visible non-virtual placements while
+   * retaining cached terminal image data for reuse; any previously active uncached ephemeral images
+   * are freed via `a=d,d=I`. When [clearExisting] is `false`, callers are expected to have already
+   * cleared the screen (previously tracked direct placements are dropped without emitting `d=a`,
+   * while active uncached ephemeral images are still freed via `a=d,d=I`).
    */
   fun encodeFullLayers(
     layers: List<GraphicsLayer>,
@@ -178,6 +182,8 @@ class KittyGraphicsEncoder(
         totalCachedBytes += byteSize
         val pinned = activePinnedIds().apply { add(imageId) }
         evictUnpinnedEntries(sb, pinned)
+      } else {
+        ephemeralVirtualImageIds.add(imageId)
       }
     }
     return VirtualPlacement(
@@ -188,14 +194,31 @@ class KittyGraphicsEncoder(
   }
 
   /**
-   * Clears all tracked placements and LRU cache entries, returning `a=d,d=A` to free all terminal
-   * image storage.
+   * Clears all tracked placements, ephemeral virtual image IDs, and LRU cache entries, returning
+   * `a=d,d=I,i=<id>` for every tracked image (freeing unreferenced cached images and `U=1` virtual
+   * placements) followed by `a=d,d=A` to clear any remaining visible non-virtual placements.
    */
   fun reset(): String {
-    activePlacements.clear()
+    val trackedImageIds = LinkedHashSet<Int>()
+    for (entry in cache.values) {
+      trackedImageIds.add(entry.imageId)
+    }
+    for (placement in activePlacements.values) {
+      trackedImageIds.add(placement.imageId)
+    }
+    trackedImageIds.addAll(ephemeralVirtualImageIds)
+
+    val sb = StringBuilder()
+    for (imageId in trackedImageIds) {
+      sb.append(encodeDeleteImage(imageId, freeData = true))
+    }
+    sb.append(encodeDeleteAll(freeData = true))
+
     cache.clear()
     totalCachedBytes = 0L
-    return encodeDeleteAll(freeData = true)
+    activePlacements.clear()
+    ephemeralVirtualImageIds.clear()
+    return sb.toString()
   }
 
   /** Encodes a standalone `a=t` image transmission for raw RGBA8888 [rgbaPixels]. */
@@ -266,8 +289,10 @@ class KittyGraphicsEncoder(
   }
 
   /**
-   * Encodes deletion of all visible placements (`d=a` keeps cached image data; `d=A` frees all
-   * stored terminal image data when [freeData] is `true`).
+   * Encodes deletion of all visible non-virtual placements (`d=a` keeps cached image data; `d=A`
+   * frees stored image data for those matched placements when [freeData] is `true`, without freeing
+   * unreferenced 0-ref cached images or `U=1` virtual placements — use [encodeDeleteImage] with
+   * `d=I,i=<id>` to free those).
    */
   fun encodeDeleteAll(freeData: Boolean = false): String {
     val selector = if (freeData) 'A' else 'a'
@@ -384,16 +409,49 @@ class KittyGraphicsEncoder(
 
   private fun quietSuffix(): String = if (quietLevel > 0) ",q=$quietLevel" else ""
 
-  private fun allocateImageId(): Int {
-    val id = nextImageId
-    nextImageId = if (id == Int.MAX_VALUE) 1 else id + 1
-    return id
+  internal fun setNextIdsForTesting(
+    nextImageId: Int = this.nextImageId,
+    nextPlacementId: Int = this.nextPlacementId,
+  ) {
+    require(nextImageId >= 1) { "nextImageId must be >= 1, was $nextImageId" }
+    require(nextPlacementId in 1..KittyUnicodePlaceholders.MAX_24_BIT_ID) {
+      "nextPlacementId must be in 1..${KittyUnicodePlaceholders.MAX_24_BIT_ID}, " +
+        "was $nextPlacementId"
+    }
+    this.nextImageId = nextImageId
+    this.nextPlacementId = nextPlacementId
   }
 
+  private fun allocateImageId(): Int {
+    val liveCount =
+      cache.size.toLong() + activePlacements.size.toLong() + ephemeralVirtualImageIds.size.toLong()
+    val maxAttempts = minOf(liveCount + 1L, Int.MAX_VALUE.toLong()).toInt()
+    repeat(maxAttempts) {
+      val candidate = nextImageId
+      nextImageId = if (candidate == Int.MAX_VALUE) 1 else candidate + 1
+      if (!isImageIdInUse(candidate)) {
+        return candidate
+      }
+    }
+    error("No available Kitty image IDs")
+  }
+
+  private fun isImageIdInUse(imageId: Int): Boolean =
+    imageId in ephemeralVirtualImageIds ||
+      cache.values.any { it.imageId == imageId } ||
+      activePlacements.values.any { it.imageId == imageId }
+
   private fun allocatePlacementId(): Int {
-    val id = nextPlacementId
-    nextPlacementId = if (id == Int.MAX_VALUE) 1 else id + 1
-    return id
+    val maxId = KittyUnicodePlaceholders.MAX_24_BIT_ID
+    val maxAttempts = minOf(activePlacements.size + 1, maxId)
+    repeat(maxAttempts) {
+      val candidate = nextPlacementId
+      nextPlacementId = if (candidate >= maxId) 1 else candidate + 1
+      if (activePlacements.values.none { it.placementId == candidate }) {
+        return candidate
+      }
+    }
+    error("No available 24-bit Kitty placement IDs (activePlacements=${activePlacements.size})")
   }
 
   companion object {
