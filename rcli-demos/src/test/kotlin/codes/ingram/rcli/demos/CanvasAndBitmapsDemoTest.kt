@@ -1,0 +1,189 @@
+package codes.ingram.rcli.demos
+
+import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
+import codes.ingram.rcli.core.surface.Cell
+import codes.ingram.rcli.core.surface.CellGridSnapshot
+import codes.ingram.rcli.core.surface.TerminalColor
+import codes.ingram.rcli.core.surface.TerminalMetrics
+import codes.ingram.rcli.demos.catalog.DemoCatalog
+import codes.ingram.rcli.demos.pack.AMBER
+import codes.ingram.rcli.demos.pack.BG_CANVAS
+import codes.ingram.rcli.demos.pack.BG_CARD
+import codes.ingram.rcli.demos.pack.BitmapsDemos
+import codes.ingram.rcli.demos.pack.CYAN
+import codes.ingram.rcli.demos.pack.CanvasDemos
+import codes.ingram.rcli.demos.pack.EMERALD
+import codes.ingram.rcli.demos.pack.ROSE
+import codes.ingram.rcli.demos.pack.VIOLET
+import com.google.common.truth.Truth.assertThat
+import org.junit.jupiter.api.Test
+
+class CanvasAndBitmapsDemoTest {
+  @Test
+  fun pieAndRingsDemo_standardAndNarrowViewports_rendersFourSliceColorsAndConcentricArcs() {
+    val bytes = DemoCatalog.default.findDemoById("canvas-pie-and-rings")!!.buildDocument()
+    val rendered = renderDemo(bytes)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isFalse()
+
+    val grid = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val pieCells = cardCanvasCells(grid, "Resource Pie", nodes.getValue(CanvasDemos.PIE_CANVAS_ID))
+    val ringCells =
+      cardCanvasCells(grid, "Progress Rings", nodes.getValue(CanvasDemos.RINGS_CANVAS_ID))
+    val pieBraille = pieCells.filter { (_, _, c) -> isBraille(c) }
+    val ringBraille = ringCells.filter { (_, _, c) -> isBraille(c) }
+
+    assertThat(pieBraille).isNotEmpty()
+    assertThat(pieBraille.map { it.third.fg })
+      .containsAtLeast(rgb(CYAN), rgb(EMERALD), rgb(AMBER), rgb(ROSE))
+    assertThat(ringBraille).isNotEmpty()
+    assertThat(ringBraille.map { it.third.fg }).containsAtLeast(rgb(CYAN), rgb(EMERALD), rgb(AMBER))
+
+    val narrowMetrics = TerminalMetrics(columns = 40, rows = 14)
+    val narrow = renderDemo(bytes, metrics = narrowMetrics)
+    val narrowNodes = parseLayoutNodes(narrow.layoutTree).associateBy { it.id }
+    val narrowPie =
+      cardCanvasCells(
+        narrow.frame.grid,
+        "Resource Pie",
+        narrowNodes.getValue(CanvasDemos.PIE_CANVAS_ID),
+      )
+    val narrowRing =
+      cardCanvasCells(
+        narrow.frame.grid,
+        "Progress Rings",
+        narrowNodes.getValue(CanvasDemos.RINGS_CANVAS_ID),
+      )
+    assertThat(narrowPie.any { (_, _, c) -> isBraille(c) }).isTrue()
+    assertThat(narrowRing.any { (_, _, c) -> isBraille(c) }).isTrue()
+    // Clipping negative control: outer margin cell stays canvas background with no Braille bleed
+    val corner = narrow.frame.grid[0, 0]
+    assertThat(corner.bg).isEqualTo(rgb(BG_CANVAS))
+    assertThat(corner.grapheme.isBlank()).isTrue()
+  }
+
+  @Test
+  fun sparklineAndBezierDemo_clockAdvance_updatesWaveAndRendersBezierPaths() {
+    val bytes = DemoCatalog.default.findDemoById("canvas-sparkline-and-bezier")!!.buildDocument()
+    val clock = DemoTestClock()
+    val rendered = renderDemo(bytes, clock = clock)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isTrue()
+
+    val grid0 = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val sparkNode = nodes.getValue(CanvasDemos.SPARK_CANVAS_ID)
+    val bezierNode = nodes.getValue(CanvasDemos.BEZIER_CANVAS_ID)
+    val spark0 = cardCanvasCells(grid0, "Live Sparkline", sparkNode)
+    val bezier0 = cardCanvasCells(grid0, "Quad & Cubic Bezier", bezierNode)
+    assertThat(spark0.filter { (_, _, c) -> isBraille(c) }.map { it.third.fg })
+      .containsAtLeast(rgb(CYAN), rgb(AMBER))
+    assertThat(bezier0.filter { (_, _, c) -> isBraille(c) }.map { it.third.fg })
+      .containsAtLeast(rgb(EMERALD), rgb(VIOLET), rgb(ROSE))
+
+    // Negative control: zero time delta produces identical frame
+    val sameTime = rendered.player.renderFrame().frame.grid
+    assertThat(sameTime.diffFrom(grid0)).isEmpty()
+
+    // Positive time advance mutates live sparkline while static bezier canvas remains identical
+    clock.advanceByMillis(750L)
+    val advanced = rendered.player.renderFrame().frame.grid
+    assertThat(cardCanvasCells(advanced, "Live Sparkline", sparkNode)).isNotEqualTo(spark0)
+    assertThat(cardCanvasCells(advanced, "Quad & Cubic Bezier", bezierNode)).isEqualTo(bezier0)
+  }
+
+  @Test
+  fun gradientsAndColorDemo_standardProfile_rendersMultiStopRampAndThreeShaderPanels() {
+    val bytes = DemoCatalog.default.findDemoById("bitmaps-gradients-and-color")!!.buildDocument()
+    val rendered = renderDemo(bytes)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isFalse()
+
+    val grid = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val rampLabelPos = checkNotNull(grid.findTextPosition("Interpolated Color Ramp"))
+    val rampColors =
+      (1 until grid.columns - 1).map { col -> grid[col, rampLabelPos.second + 1].bg }.toSet()
+    assertThat(rampColors.size).isAtLeast(6)
+    assertThat(rampColors).containsAtLeast(rgb(CYAN), rgb(ROSE))
+
+    val linearColors =
+      shaderColors(cardCanvasCells(grid, "Linear", nodes.getValue(BitmapsDemos.LINEAR_GRAD_ID)))
+    val radialColors =
+      shaderColors(cardCanvasCells(grid, "Radial", nodes.getValue(BitmapsDemos.RADIAL_GRAD_ID)))
+    val sweepColors =
+      shaderColors(cardCanvasCells(grid, "Sweep", nodes.getValue(BitmapsDemos.SWEEP_GRAD_ID)))
+    assertThat(linearColors).contains(rgb(CYAN))
+    assertThat(radialColors).contains(rgb(AMBER))
+    assertThat(sweepColors).contains(rgb(EMERALD))
+
+    // Negative control: sticky canvas gradient does not corrupt CoreText card titles or outer
+    // margin
+    val linearTitle = checkNotNull(grid.findTextPosition("Linear"))
+    val radialTitle = checkNotNull(grid.findTextPosition("Radial"))
+    val sweepTitle = checkNotNull(grid.findTextPosition("Sweep"))
+    assertThat(grid[linearTitle.first, linearTitle.second].fg).isEqualTo(rgb(CYAN))
+    assertThat(grid[radialTitle.first, radialTitle.second].fg).isEqualTo(rgb(AMBER))
+    assertThat(grid[sweepTitle.first, sweepTitle.second].fg).isEqualTo(rgb(EMERALD))
+    assertThat(grid[0, 0].bg).isEqualTo(rgb(BG_CANVAS))
+  }
+
+  @Test
+  fun halfBlockBitmapsDemo_embeddedPngs_rendersHalfBlockGlyphsWithDistinctFgBgAndAlpha() {
+    val bytes = DemoCatalog.default.findDemoById("bitmaps-half-block-rgb")!!.buildDocument()
+    val rendered = renderDemo(bytes)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isFalse()
+
+    val grid = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val specCells =
+      cardCanvasCells(grid, "RGB Spectrum", nodes.getValue(BitmapsDemos.SPECTRUM_BMP_ID))
+    val specHalf = specCells.filter { (_, _, c) -> c.grapheme == "\u2580" }
+    assertThat(specHalf).isNotEmpty()
+    assertThat(specHalf.any { (_, _, c) -> c.fg != c.bg }).isTrue()
+    val distinctPalette = specHalf.flatMap { (_, _, c) -> listOf(c.fg, c.bg) }.toSet()
+    assertThat(distinctPalette.size).isAtLeast(8)
+
+    val embCells = cardCanvasCells(grid, "ARGB Emblem", nodes.getValue(BitmapsDemos.EMBLEM_BMP_ID))
+    val embHalf = embCells.filter { (_, _, c) -> c.grapheme == "\u2580" || c.grapheme == "\u2584" }
+    assertThat(embHalf).isNotEmpty()
+    val embColors = embCells.flatMap { (_, _, c) -> listOf(c.fg, c.bg) }.toSet()
+    assertThat(embColors).containsAtLeast(rgb(AMBER), rgb(CYAN), rgb(EMERALD))
+    // Alpha compositing negative control: transparent corners preserve BG_CARD
+    assertThat(embCells.first().third.bg).isEqualTo(rgb(BG_CARD))
+
+    // Truecolor SGR positive check
+    val ansi = StandardFrameEmitter().emitFull(rendered.frame)
+    assertThat(ansi).contains("\u001B[38;2;")
+    assertThat(ansi).contains("\u001B[48;2;")
+
+    // Narrow viewport still renders half-blocks with zero bleed into (0, 0)
+    val narrowMetrics = TerminalMetrics(columns = 40, rows = 14)
+    val narrow = renderDemo(bytes, metrics = narrowMetrics)
+    assertThat(narrow.frame.grid.halfBlockCells()).isNotEmpty()
+    assertThat(narrow.frame.grid[0, 0].bg).isEqualTo(rgb(BG_CANVAS))
+    assertThat(narrow.frame.grid[0, 0].grapheme.isBlank()).isTrue()
+  }
+
+  private fun cardCanvasCells(
+    grid: CellGridSnapshot,
+    title: String,
+    canvasNode: ParsedLayoutNode,
+  ): List<Triple<Int, Int, Cell>> {
+    val (titleCol, titleRow) =
+      checkNotNull(grid.findTextPosition(title)) { "Title missing: $title" }
+    val widthCols = (canvasNode.w / 8f).toInt().coerceAtLeast(1)
+    val heightRows = (canvasNode.h / 16f).toInt().coerceAtLeast(1)
+    return grid.cellsInRect(titleCol, titleRow + 1, titleCol + widthCols, titleRow + 1 + heightRows)
+  }
+
+  private fun isBraille(cell: Cell): Boolean =
+    cell.grapheme.length == 1 && cell.grapheme[0] in '\u2801'..'\u28FF'
+
+  private fun shaderColors(cells: List<Triple<Int, Int, Cell>>): Set<TerminalColor> =
+    cells.flatMap { (_, _, c) -> listOf(c.fg, c.bg) }.toSet()
+
+  private fun rgb(argb: Int): TerminalColor.Rgb = TerminalColor.Rgb(argb)
+}

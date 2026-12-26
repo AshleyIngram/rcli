@@ -3,15 +3,30 @@ package codes.ingram.rcli.demos.pack
 import androidx.compose.remote.core.CoreDocument
 import androidx.compose.remote.core.RcPlatformServices
 import androidx.compose.remote.core.RcProfiles
+import androidx.compose.remote.core.RemoteContext as Rc
+import androidx.compose.remote.core.focus.FocusManager
 import androidx.compose.remote.core.operations.Header
+import androidx.compose.remote.core.operations.Utils
+import androidx.compose.remote.core.operations.layout.PropertyKeys
 import androidx.compose.remote.core.operations.layout.managers.BoxLayout
+import androidx.compose.remote.core.operations.layout.modifiers.HostNamedActionOperation.INT_TYPE
 import androidx.compose.remote.core.operations.layout.modifiers.ShapeType
+import androidx.compose.remote.core.operations.paint.PaintBundle
+import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression as Op
 import androidx.compose.remote.creation.RemoteComposeContext
 import androidx.compose.remote.creation.RemoteComposeWriter
 import androidx.compose.remote.creation.RemoteComposeWriter.HTag
+import androidx.compose.remote.creation.RemoteComposeWriter.L_XOR
+import androidx.compose.remote.creation.actions.Action
+import androidx.compose.remote.creation.actions.HostAction
+import androidx.compose.remote.creation.actions.ValueIntegerExpressionChange
 import androidx.compose.remote.creation.modifiers.RecordingModifier
+import androidx.compose.remote.creation.modifiers.RectShape
 import androidx.compose.remote.creation.profile.Profile
 import codes.ingram.rcli.demos.catalog.DemoNode.DemoEntry
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import javax.imageio.ImageIO
 
 internal const val FONT_PX = 16f
 internal const val BG_CANVAS = 0xFF0F172A.toInt()
@@ -76,3 +91,109 @@ internal fun RemoteComposeContext.demoText(s: String, c: Int, bold: Boolean = fa
 
 internal fun RemoteComposeContext.demoThemedColor(light: Int, dark: Int): Short =
   writer.addThemedColor("rcli_theme", 0.toShort(), 0.toShort(), light, dark)
+
+internal fun RecordingModifier.focusable(bundleId: Int): RecordingModifier {
+  val k = intArrayOf(PropertyKeys.FOCUSED, PropertyKeys.CAN_FOCUS)
+  val v = intArrayOf(FocusManager.FOCUSED_FALSE, FocusManager.CAN_FOCUS_TRUE)
+  return propertyBundle(bundleId, -1, k, v)
+}
+
+internal fun encodeArgbPng(width: Int, height: Int, pixelAt: (Int, Int) -> Int): ByteArray {
+  val img = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+  for (y in 0 until height) for (x in 0 until width) img.setRGB(x, y, pixelAt(x, y))
+  val out = ByteArrayOutputStream()
+  check(ImageIO.write(img, "png", out)) { "PNG writer unavailable" }
+  return out.toByteArray()
+}
+
+internal fun RemoteComposeContext.paint(c: Int, fill: Boolean = false) {
+  val st = if (fill) PaintBundle.STYLE_FILL else PaintBundle.STYLE_STROKE
+  writer.rcPaint.setStyle(st).setColor(c).commit()
+}
+
+internal fun RemoteComposeContext.clipCanvas(id: Int = -1, full: Boolean = false, draw: DrawFn) {
+  val m = if (full) mod(id).fillMaxSize() else mod(id).fillMaxWidth().verticalWeight(1f)
+  canvas(m.clip(RectShape(0f, 0f, 0f, 0f))) {
+    draw(addComponentWidthValue(), addComponentHeightValue())
+  }
+}
+
+internal fun RemoteComposeContext.dynText(id: Int, w: Int, c: Int, bold: Boolean = true) {
+  val st = addTextStyle(c, fontSize = FONT_PX, fontWeight = if (bold) 700f else 400f)
+  text(id, mod().width(w).height(16), textStyleId = st)
+}
+
+internal fun RemoteComposeContext.mul(a: Float, b: Float) = floatExpression(a, b, Op.MUL)
+
+internal fun RemoteComposeContext.cxCyR(w: Float, h: Float, s: Float = 0.44f) =
+  Triple(mul(w, 0.5f), mul(h, 0.5f), floatExpression(w, h, Op.MIN, s, Op.MUL))
+
+internal fun RemoteComposeContext.drawWave(
+  w: Float,
+  h: Float,
+  n: Float,
+  c: Int,
+  op: Float = Op.SIN,
+) {
+  val mid = mul(h, 0.5f)
+  val amp = mul(h, 0.35f)
+  val i = addFloatConstant(0f)
+  paint(c)
+  loop(Utils.idFromNan(i), 0f, 1f, n) {
+    val x0 = floatExpression(w, i, n, Op.DIV, Op.MUL)
+    val x1 = floatExpression(w, i, 1f, Op.ADD, n, Op.DIV, Op.MUL)
+    val p0 = floatExpression(Rc.FLOAT_CONTINUOUS_SEC, 2f, Op.MUL, i, 0.4f, Op.MUL, Op.ADD)
+    val y0 = floatExpression(mid, p0, op, amp, Op.MUL, Op.ADD)
+    val y1 = floatExpression(mid, floatExpression(p0, 0.4f, Op.ADD), op, amp, Op.MUL, Op.ADD)
+    drawLine(x0, y0, x1, y1)
+  }
+}
+
+internal fun RemoteComposeContext.cardCanvas(
+  t: String,
+  c: Int,
+  id: Int = -1,
+  foot: String? = null,
+  draw: DrawFn,
+) =
+  column(mod().horizontalWeight(1f).fillMaxHeight().card(c)) {
+    demoText(t, c, bold = true)
+    clipCanvas(id, draw = draw)
+    if (foot != null) demoText(foot, FG_MUTED)
+  }
+
+internal fun RemoteComposeContext.actionBtn(
+  id: Int,
+  l: String,
+  c: Int,
+  a1: Action,
+  a2: Action? = null,
+) {
+  val b = mod(id).horizontalWeight(1f).fillMaxHeight().card(c).focusable(id)
+  cBox(if (a2 != null) b.onClick(a1, a2) else b.onClick(a1)) { demoText(l, c, bold = true) }
+}
+
+internal fun RemoteComposeContext.toggleInt(act: String): Triple<Float, Action, Action> {
+  val l = addInteger(0)
+  val id = Utils.idFromLong(l).toInt()
+  val a1 = ValueIntegerExpressionChange(l, integerExpression(l, 1L, L_XOR))
+  return Triple(Utils.asNan(id), a1, HostAction(act, INT_TYPE, id))
+}
+
+internal fun RemoteComposeContext.arc(
+  g: CenterRadius,
+  r: Float,
+  s: Float,
+  sw: Float,
+  sec: Boolean = false,
+) {
+  val l = floatExpression(g.first, r, Op.SUB)
+  val t = floatExpression(g.second, r, Op.SUB)
+  val ri = floatExpression(g.first, r, Op.ADD)
+  val b = floatExpression(g.second, r, Op.ADD)
+  if (sec) drawSector(l, t, ri, b, s, sw) else drawArc(l, t, ri, b, s, sw)
+}
+
+internal typealias DrawFn = RemoteComposeContext.(Float, Float) -> Unit
+
+internal typealias CenterRadius = Triple<Float, Float, Float>

@@ -1,6 +1,8 @@
 package codes.ingram.rcli.demos
 
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
+import codes.ingram.rcli.core.surface.CellGridSnapshot
+import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.demos.catalog.DemoCatalog
 import codes.ingram.rcli.demos.catalog.DemoNode
 import com.google.common.truth.Truth.assertThat
@@ -13,15 +15,35 @@ class DemoCatalogTest {
     val catalog = DemoCatalog.default
     assertThat(catalog.root.id).isEqualTo(DemoCatalog.ROOT_ID)
     assertThat(catalog.root.children.map { it.id })
-      .containsExactly("layouts", "text", "themes")
+      .containsExactly(
+        "layouts",
+        "text",
+        "themes",
+        "canvas",
+        "bitmaps",
+        "animations",
+        "interactivity",
+        "showcase",
+      )
       .inOrder()
 
     val allDemos = catalog.allDemos()
     val allCategories = catalog.allCategories()
-    assertThat(allDemos.map { it.id }).hasSize(7)
+    assertThat(allDemos.map { it.id }).hasSize(18)
     assertThat(catalog.root.totalDemoCount).isEqualTo(allDemos.size)
     assertThat(allCategories.map { it.id })
-      .containsExactly("root", "layouts", "layouts-adaptive", "text", "themes")
+      .containsExactly(
+        "root",
+        "layouts",
+        "layouts-adaptive",
+        "text",
+        "themes",
+        "canvas",
+        "bitmaps",
+        "animations",
+        "interactivity",
+        "showcase",
+      )
       .inOrder()
 
     for (demo in allDemos) {
@@ -39,12 +61,17 @@ class DemoCatalogTest {
     assertThat(deepPath?.map { it.id })
       .containsExactly("root", "layouts", "layouts-adaptive", "layouts-responsive-collapsible")
       .inOrder()
+    val pack2Path = catalog.breadcrumbPathTo("interactivity-focus-grid")
+    assertThat(pack2Path?.map { it.id })
+      .containsExactly("root", "interactivity", "interactivity-focus-grid")
+      .inOrder()
 
     // Negative controls
     assertThat(catalog.findNodeById("")).isNull()
     assertThat(catalog.findNodeById("   ")).isNull()
     assertThat(catalog.findNodeById("nonexistent-demo")).isNull()
     assertThat(catalog.findDemoById("layouts")).isNull()
+    assertThat(catalog.findDemoById("canvas")).isNull()
     assertThat(catalog.breadcrumbPathTo("nonexistent-demo")).isNull()
   }
 
@@ -107,8 +134,15 @@ class DemoCatalogTest {
   }
 
   @Test
-  fun buildDocument_allPack1Demos_rendersDeterministicallyWithZeroUnsupportedOpcodes() {
+  fun buildDocument_allCatalogDemos_rendersDeterministicallyWithZeroUnsupportedOpcodes() {
     val emitter = StandardFrameEmitter()
+    val viewports =
+      listOf(
+        TerminalMetrics(columns = 1, rows = 1),
+        TerminalMetrics(columns = 36, rows = 12),
+        TerminalMetrics(columns = 40, rows = 14),
+        TerminalMetrics(columns = 80, rows = 24),
+      )
     for (demo in DemoCatalog.default.allDemos()) {
       val firstBytes = demo.buildDocument()
       val secondBytes = demo.buildDocument()
@@ -124,9 +158,22 @@ class DemoCatalogTest {
       val hasVisibleInk =
         renderedA.frame.grid.allCells().any { (_, _, cell) -> cell.grapheme.isNotBlank() }
       assertThat(hasVisibleInk).isTrue()
+      assertThat(emitter.emitFull(renderedA.frame)).isNotEmpty()
 
-      val ansi = emitter.emitFull(renderedA.frame)
-      assertThat(ansi).isNotEmpty()
+      for (vp in viewports) {
+        assertValidContinuations(renderDemo(firstBytes, metrics = vp).frame.grid)
+      }
+    }
+  }
+
+  private fun assertValidContinuations(grid: CellGridSnapshot) {
+    for (row in 0 until grid.rows) {
+      for (col in 0 until grid.columns) {
+        if (grid[col, row].isContinuation) {
+          assertThat(col).isGreaterThan(0)
+          assertThat(grid[col - 1, row].displayWidth).isEqualTo(2)
+        }
+      }
     }
   }
 }
