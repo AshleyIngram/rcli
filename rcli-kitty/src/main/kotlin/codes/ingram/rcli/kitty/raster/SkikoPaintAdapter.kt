@@ -45,6 +45,7 @@ import org.jetbrains.skia.Typeface
 internal const val MAX_BLUR_SIGMA: Float = 256f
 private const val FULL_WHITE_ARGB: Int = 0xFFFFFFFF.toInt()
 private const val RGB_MASK: Int = 0x00FFFFFF
+private const val CONICAL_FOCAL_SCALE_BOUND: Float = 8_192f
 
 internal fun Matrix2D.toMatrix33(): Matrix33 = Matrix33(m00, m01, m02, m10, m11, m12, 0f, 0f, 1f)
 
@@ -265,10 +266,14 @@ private fun buildLinearShader(
 ): Shader {
   val dx = spec.endX - spec.startX
   val dy = spec.endY - spec.startY
+  val distF = hypot(dx, dy)
+  val invDist = if (distF > 0f) 1f / distF else Float.NaN
+  val startMag = abs(spec.startX) + abs(spec.startY)
+  val endMag = abs(spec.endX) + abs(spec.endY)
   val valid =
-    allFinite(spec.startX, spec.startY, spec.endX, spec.endY, dx, dy) &&
-      hypot(dx, dy).isFinite() &&
-      hypot(dx.toDouble(), dy.toDouble()) > MIN_EFFECT_SCALAR
+    allFinite(spec.startX, spec.startY, spec.endX, spec.endY, dx, dy, distF, invDist) &&
+      hypot(dx.toDouble(), dy.toDouble()) > MIN_EFFECT_SCALAR &&
+      allFinite(startMag, startMag * 2f, startMag * invDist, endMag, endMag * invDist)
   if (!valid) return Shader.makeColor(spec.colors.last())
   val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
   return Shader.makeLinearGradient(spec.startX, spec.startY, spec.endX, spec.endY, grad)
@@ -279,7 +284,11 @@ private fun buildRadialShader(
   color4fs: Array<Color4f>,
   positions: FloatArray?,
 ): Shader {
-  val valid = allFinite(spec.centerX, spec.centerY, spec.radius) && spec.radius > MIN_EFFECT_SCALAR
+  val invR = if (spec.radius > 0f) 1f / spec.radius else Float.NaN
+  val valid =
+    allFinite(spec.centerX, spec.centerY, spec.radius, invR) &&
+      spec.radius > MIN_EFFECT_SCALAR &&
+      allFinite(spec.centerX * invR, spec.centerY * invR)
   if (!valid) return Shader.makeColor(spec.colors.last())
   val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
   return Shader.makeRadialGradient(spec.centerX, spec.centerY, spec.radius, grad)
@@ -290,21 +299,7 @@ private fun buildConicalShader(
   color4fs: Array<Color4f>,
   positions: FloatArray?,
 ): Shader {
-  val dx = spec.endX - spec.startX
-  val dy = spec.endY - spec.startY
-  val dr = spec.endRadius - spec.startRadius
-  val rSum = spec.startRadius + spec.endRadius
-  val distF = hypot(dx, dy)
-  val distD = hypot(dx.toDouble(), dy.toDouble())
-  val drAbsD = abs(spec.endRadius.toDouble() - spec.startRadius.toDouble())
-  val valid =
-    allFinite(spec.startX, spec.startY, spec.startRadius, spec.endX, spec.endY, spec.endRadius) &&
-      spec.startRadius >= 0f &&
-      spec.endRadius >= 0f &&
-      allFinite(dx, dy, dr, rSum, distF) &&
-      max(spec.startRadius, spec.endRadius) > MIN_EFFECT_SCALAR &&
-      !(distD <= MIN_EFFECT_SCALAR && drAbsD <= MIN_EFFECT_SCALAR)
-  if (!valid) return Shader.makeColor(spec.colors.last())
+  if (!isValidConicalGeometry(spec)) return Shader.makeColor(spec.colors.last())
   val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
   return Shader.makeTwoPointConicalGradient(
     spec.startX,
@@ -315,6 +310,44 @@ private fun buildConicalShader(
     spec.endRadius,
     grad,
   )
+}
+
+private fun isValidConicalGeometry(spec: GradientSpec.TwoPointRadial): Boolean {
+  val dx = spec.endX - spec.startX
+  val dy = spec.endY - spec.startY
+  val dr = spec.endRadius - spec.startRadius
+  val rSum = spec.startRadius + spec.endRadius
+  val distF = hypot(dx, dy)
+  val distD = hypot(dx.toDouble(), dy.toDouble())
+  val drAbsD = abs(spec.endRadius.toDouble() - spec.startRadius.toDouble())
+  val maxR = max(spec.startRadius, spec.endRadius)
+  val startMag = abs(spec.startX) + abs(spec.startY)
+  val endMag = abs(spec.endX) + abs(spec.endY)
+  val baseValid =
+    allFinite(spec.startX, spec.startY, spec.startRadius, spec.endX, spec.endY, spec.endRadius) &&
+      spec.startRadius >= 0f &&
+      spec.endRadius >= 0f &&
+      allFinite(dx, dy, dr, rSum, distF, startMag, startMag * 2f, endMag, endMag * 2f) &&
+      maxR > MIN_EFFECT_SCALAR &&
+      !(distD <= MIN_EFFECT_SCALAR && drAbsD <= MIN_EFFECT_SCALAR)
+  if (!baseValid) return false
+  if (distD <= MIN_EFFECT_SCALAR) {
+    val invMaxR = 1f / maxR
+    return allFinite(invMaxR, startMag * invMaxR, endMag * invMaxR)
+  }
+  val invDist = 1f / distF
+  val maxCoordUnit = max(startMag, endMag) * invDist
+  val maxRUnit = maxR * invDist
+  val drUnit = abs(dr) * invDist
+  val unitValid =
+    allFinite(invDist, maxCoordUnit, maxRUnit, drUnit) &&
+      allFinite(
+        invDist * CONICAL_FOCAL_SCALE_BOUND,
+        maxCoordUnit * CONICAL_FOCAL_SCALE_BOUND,
+        maxRUnit * CONICAL_FOCAL_SCALE_BOUND,
+      )
+  val ratioValid = dr == 0f || allFinite(spec.startRadius / dr, spec.endRadius / dr)
+  return unitValid && ratioValid
 }
 
 internal fun withResolvedFont(

@@ -163,7 +163,7 @@ fun SkikoCanvasBackend.drawLine(
   withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
     activeCanvas.drawLine(x1, y1, x2, y2, skPaint)
   }
-  val pad = max(1f, drawPad(paint))
+  val pad = max(1f, drawPad(paint, forceStroke = true))
   markDirtyLocalRect(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2), pad)
 }
 
@@ -396,7 +396,7 @@ private fun collectPathGlyphs(
 }
 
 private fun SkikoCanvasBackend.drawSkiaPath(path: Path, paint: PaintState) {
-  val isInverseFill = path.fillMode.isInverse && paint.style != PaintBundle.STYLE_STROKE
+  val isInverseFill = path.fillMode.isInverse
   if (!isInverseFill && path.isEmpty) return
   withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
     activeCanvas.drawPath(path, skPaint)
@@ -483,9 +483,9 @@ private fun SkikoCanvasBackend.markDirtyMeshVertices(verts: FloatArray) {
   markDirtyLocalRect(minX, minY, maxX, maxY)
 }
 
-private fun SkikoCanvasBackend.drawPad(paint: PaintState): Float {
+private fun SkikoCanvasBackend.drawPad(paint: PaintState, forceStroke: Boolean = false): Float {
   val stroke =
-    if (paint.style == PaintBundle.STYLE_FILL) {
+    if (!forceStroke && paint.style == PaintBundle.STYLE_FILL) {
       0.0
     } else {
       val strokeW = if (paint.strokeWidth.isFinite()) max(1f, paint.strokeWidth) else 1f

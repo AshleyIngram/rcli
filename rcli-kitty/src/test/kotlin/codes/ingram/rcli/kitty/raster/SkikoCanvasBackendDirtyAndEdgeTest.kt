@@ -4,6 +4,8 @@ import androidx.compose.remote.core.operations.PathData
 import androidx.compose.remote.core.operations.layout.modifiers.GraphicsLayerModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import androidx.compose.remote.core.operations.paint.PaintPathEffects
+import codes.ingram.rcli.core.paint.GradientSpec
+import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
 import codes.ingram.rcli.core.paint.TypefaceSpec
 import com.google.common.truth.Truth.assertThat
@@ -97,6 +99,181 @@ class SkikoCanvasBackendDirtyAndEdgeTest {
       large.drawRect(380f, 380f, 420f, 420f, hugeStroke)
       assertThat(alphaAt(large.readRgbaRegion(), 800, 90, 400)).isEqualTo(255)
       assertAllNonTransparentInsideDirtyBounds(large)
+    }
+  }
+
+  @Test
+  fun dirtyBounds_drawLineDefaultStyleFillAndStrokeWidth_enclosesAllStrokedPixels() {
+    SkikoCanvasBackend(200, 200).use { backend ->
+      // Default PaintState has style = STYLE_FILL, yet Skia drawLine always strokes.
+      val defaultFillThickLine =
+        PaintState(
+          color = 0xFFFF0000.toInt(),
+          strokeWidth = 40f,
+          strokeCap = 2, // SQUARE cap.
+          antiAlias = false,
+        )
+      backend.drawLine(60f, 100f, 140f, 100f, defaultFillThickLine)
+      val pixels = backend.readRgbaRegion()
+      assertThat(alphaAt(pixels, 200, 42, 82)).isEqualTo(255)
+      assertThat(alphaAt(pixels, 200, 158, 118)).isEqualTo(255)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Diagonal 45-degree SQUARE cap line under default STYLE_FILL with small miter.
+      backend.clear(0)
+      backend.drawLine(60f, 60f, 140f, 140f, defaultFillThickLine.copy(strokeMiter = 1f))
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Hairline (strokeWidth = 0f) under downscale still encloses all rendered pixels.
+      backend.clear(0)
+      backend.save()
+      backend.scale(0.25f, 0.25f)
+      backend.drawLine(80f, 200f, 640f, 200f, PaintState(color = 0xFF00FF00.toInt()))
+      backend.restore()
+      assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun dirtyBounds_strokedInverseFillPaths_marksFullSurfaceWithTightNegativeControl() {
+    val stroke =
+      PaintState(
+        color = 0xFF0000FF.toInt(),
+        style = PaintBundle.STYLE_STROKE,
+        strokeWidth = 2f,
+        antiAlias = false,
+      )
+    SkikoCanvasBackend(100, 100).use { backend ->
+      // Direct stroked INVERSE_EVEN_ODD (2) and INVERSE_WINDING (3).
+      for (winding in listOf(2, 3)) {
+        backend.clear(0)
+        backend.paths.put(1, squarePathData(40f, 40f, 60f, 60f), winding = winding)
+        backend.drawPath(1, stroke)
+        assertThat(backend.dirtyBounds).isEqualTo(PixelRect(0, 0, 100, 100))
+        assertThat(alphaAt(backend.readRgbaRegion(), 100, 2, 2)).isEqualTo(255)
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+
+      // Trimmed stroked inverse-fill path.
+      backend.clear(0)
+      backend.paths.put(2, squarePathData(30f, 30f, 70f, 70f), winding = 2)
+      backend.drawPath(2, stroke, start = 0.1f, end = 0.7f)
+      assertThat(backend.dirtyBounds).isEqualTo(PixelRect(0, 0, 100, 100))
+      assertThat(alphaAt(backend.readRgbaRegion(), 100, 2, 2)).isEqualTo(255)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Stroked drawTweenPath with inverse winding.
+      backend.clear(0)
+      backend.paths.put(3, squarePathData(25f, 25f, 55f, 55f), winding = 3)
+      backend.paths.put(4, squarePathData(45f, 45f, 75f, 75f), winding = 3)
+      backend.drawTweenPath(3, 4, tween = 0.5f, paint = stroke)
+      assertThat(backend.dirtyBounds).isEqualTo(PixelRect(0, 0, 100, 100))
+      assertThat(alphaAt(backend.readRgbaRegion(), 100, 2, 2)).isEqualTo(255)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Negative control: non-inverse winding keeps tight dirtyBounds strictly inside surface.
+      backend.clear(0)
+      backend.paths.put(5, squarePathData(40f, 40f, 60f, 60f), winding = 0)
+      backend.drawPath(5, stroke)
+      val tight = backend.dirtyBounds
+      assertThat(tight).isNotNull()
+      assertThat(tight!!.left).isGreaterThan(0)
+      assertThat(tight.right).isLessThan(100)
+      assertThat(alphaAt(backend.readRgbaRegion(), 100, 2, 2)).isEqualTo(0)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun dirtyBounds_nestedExtremeScaleBlurredSaveLayers_saturatesWithoutInfinityCollapse() {
+    SkikoCanvasBackend(64, 64).use { backend ->
+      backend.save()
+      backend.scale(1e37f, 1e37f)
+      backend.saveLayer(bounds = null, blurRadiusX = 8f, blurRadiusY = 8f)
+      backend.saveLayer(bounds = null, blurRadiusX = 8f, blurRadiusY = 8f)
+      backend.setMatrix(Matrix2D.IDENTITY)
+      backend.drawRect(24f, 24f, 40f, 40f, PaintState(color = 0xFFFF0000.toInt()))
+      backend.restoreToCount(1)
+      assertThat(backend.dirtyBounds).isEqualTo(PixelRect(0, 0, 64, 64))
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun gradients_extremeConicalLinearAndRadialRatios_fallsBackWithoutNullptr() {
+    val red = 0xFFFF0000.toInt()
+    val blue = 0xFF0000FF.toInt()
+    val colors = listOf(red, blue)
+    val extremeSpecs =
+      listOf(
+        // radius / dist overflows float32
+        GradientSpec.TwoPointRadial(colors, null, 0f, 0f, 1e38f, 0.1f, 0f, 0f, 0),
+        // center / dist overflows float32
+        GradientSpec.TwoPointRadial(colors, null, 1e36f, 0f, 0f, 1e36f, 2e-3f, 2e-3f, 0),
+        // focal scale * (center / dist) overflows float32
+        GradientSpec.TwoPointRadial(colors, null, 1e34f, 0f, 1f, 1e34f, 2e-3f, 1e-3f, 0),
+        // concentric center / maxRadius overflows float32
+        GradientSpec.TwoPointRadial(colors, null, 1e36f, 0f, 0f, 1e36f, 0f, 2e-3f, 0),
+        // unit-space radius underflow
+        GradientSpec.TwoPointRadial(colors, null, 0f, 0f, 1e-2f, 1e37f, 0f, 2e-2f, 0),
+        // linear center / dist overflows float32
+        GradientSpec.Linear(colors, null, 1e36f, 0f, 1e36f, 2e-3f, 0),
+        // radial center / radius overflows float32
+        GradientSpec.Radial(colors, null, 1e36f, 0f, 2e-3f, 0),
+      )
+    SkikoCanvasBackend(16, 16).use { backend ->
+      for (spec in extremeSpecs) {
+        backend.clear(0)
+        backend.drawRect(0f, 0f, 16f, 16f, PaintState(gradient = spec))
+        assertThat(alphaAt(backend.readRgbaRegion(), 16, 8, 8)).isEqualTo(255)
+      }
+    }
+  }
+
+  @Test
+  fun pathEffects_extremeDiscreteDeviationComposedWithDash_completesPromptlyWithoutHang() {
+    val composed =
+      PaintPathEffects.compose(
+          PaintPathEffects.discrete(1.001e-3f, Float.MAX_VALUE),
+          PaintPathEffects.dash(0f, 6e-4f, 6e-4f),
+        )
+        .toList()
+    val paint =
+      PaintState(
+        color = 0xFFFFFFFF.toInt(),
+        style = PaintBundle.STYLE_STROKE,
+        strokeWidth = 2f,
+        pathEffect = composed,
+      )
+    SkikoCanvasBackend(32, 32).use { backend ->
+      backend.drawLine(0f, 16f, 32f, 16f, paint)
+      assertThat(backend.dirtyBounds).isNotNull()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Boundary-threshold composed Discrete + Dash with Float.MAX_VALUE deviation stays fast.
+      val boundaryComposed =
+        PaintPathEffects.compose(
+            PaintPathEffects.discrete(0.25f, Float.MAX_VALUE),
+            PaintPathEffects.dash(0f, 0.15f, 0.15f),
+          )
+          .toList()
+      backend.clear(0)
+      backend.drawLine(0f, 16f, 32f, 16f, paint.copy(pathEffect = boundaryComposed))
+      assertThat(backend.dirtyBounds).isNotNull()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Large segLen with Float.MAX_VALUE deviation is capped at MAX_DISCRETE_DEVIATION.
+      backend.clear(0)
+      backend.drawLine(
+        0f,
+        16f,
+        32f,
+        16f,
+        paint.copy(pathEffect = PaintPathEffects.discrete(200f, Float.MAX_VALUE).toList()),
+      )
+      assertThat(backend.dirtyBounds).isEqualTo(PixelRect(0, 0, 32, 32))
+      assertAllNonTransparentInsideDirtyBounds(backend)
     }
   }
 

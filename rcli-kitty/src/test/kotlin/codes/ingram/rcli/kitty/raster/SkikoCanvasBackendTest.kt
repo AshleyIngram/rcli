@@ -321,18 +321,31 @@ class SkikoCanvasBackendTest {
       backend.restore()
       backend.restoreToCount(0)
       backend.restoreToCount(-10)
+      backend.restoreToCount(Int.MIN_VALUE)
       backend.restoreToCount(99)
+      backend.restoreToCount(Int.MAX_VALUE)
       assertThat(backend.saveCount).isEqualTo(1)
 
+      // Negative control: normal restoreToCount(mark) still restores prior state, whereas
+      // restoreToCount(Int.MAX_VALUE) at depth 2 must remain a no-op without popping sentinel.
       val mark = backend.save()
+      assertThat(backend.saveCount).isEqualTo(2)
+      backend.restoreToCount(Int.MAX_VALUE)
+      assertThat(backend.saveCount).isEqualTo(2)
       backend.translate(8f, 0f)
       backend.save()
       backend.clipRect(0f, 0f, 2f, 2f)
       backend.restoreToCount(mark)
       assertThat(backend.saveCount).isEqualTo(1)
 
-      backend.drawRect(0f, 0f, 4f, 4f, fillPaint(0xFFFF0000.toInt()))
-      assertThat(rgbaAt(backend.readRgbaRegion(), 16, 2, 2)).isEqualTo(listOf(255, 0, 0, 255))
+      // Sentinel root save must still be intact after Int.MAX_VALUE: root clip + clear(0) clears
+      // entire surface and allows unclipped subsequent drawing.
+      backend.drawRect(0f, 0f, 16f, 16f, fillPaint(0xFFFF0000.toInt()))
+      backend.clipRect(0f, 0f, 2f, 2f)
+      backend.clear(0)
+      assertThat(backend.readRgbaRegion().all { it == 0.toByte() }).isTrue()
+      backend.drawRect(8f, 8f, 14f, 14f, fillPaint(0xFF00FF00.toInt()))
+      assertThat(rgbaAt(backend.readRgbaRegion(), 16, 10, 10)).isEqualTo(listOf(0, 255, 0, 255))
     }
   }
 

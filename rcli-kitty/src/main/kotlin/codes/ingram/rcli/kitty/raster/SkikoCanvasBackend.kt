@@ -232,10 +232,11 @@ private constructor(
     }
   }
 
-  /** Restores the active canvas to [count], clamped to at least `1`. */
+  /** Restores the active canvas to [count], clamped to `[1, saveCount]`. */
   fun restoreToCount(count: Int) {
     checkNotClosed()
-    activeCanvas.restoreToCount(count.coerceAtLeast(1) + rootSaveOffset)
+    val maxCount = (activeCanvas.saveCount - rootSaveOffset).coerceAtLeast(1)
+    activeCanvas.restoreToCount(count.coerceIn(1, maxCount) + rootSaveOffset)
     if (graphicsLayerStack.isEmpty()) {
       popBlurPadsAbove(rootSurface.canvas.saveCount)
     }
@@ -353,8 +354,9 @@ private constructor(
         val m = rootSurface.canvas.localToDeviceAsMatrix33.mat
         val rawX = abs(m[0]) * localPadX + abs(m[1]) * localPadY
         val rawY = abs(m[3]) * localPadX + abs(m[4]) * localPadY
-        val devPadX = if (rawX.isFinite()) rawX else width.toFloat()
-        val devPadY = if (rawY.isFinite()) rawY else height.toFloat()
+        val maxPad = MAX_DIRTY_PAD.toFloat()
+        val devPadX = if (rawX.isFinite()) rawX.coerceAtMost(maxPad) else maxPad
+        val devPadY = if (rawY.isFinite()) rawY.coerceAtMost(maxPad) else maxPad
         rootBlurPadStack.addLast(BlurPadEntry(rootSurface.canvas.saveCount, devPadX, devPadY))
       }
       priorSave - rootSaveOffset
@@ -393,9 +395,17 @@ private constructor(
       if (frame.isValid) {
         val isRoot = graphicsLayerStack.isEmpty()
         val blurPadX =
-          if (isRoot) rootBlurPadStack.sumOf { it.devPadX.toDouble() }.toFloat() else 0f
+          if (isRoot) {
+            rootBlurPadStack.sumOf { it.devPadX.toDouble() }.coerceAtMost(MAX_DIRTY_PAD).toFloat()
+          } else {
+            0f
+          }
         val blurPadY =
-          if (isRoot) rootBlurPadStack.sumOf { it.devPadY.toDouble() }.toFloat() else 0f
+          if (isRoot) {
+            rootBlurPadStack.sumOf { it.devPadY.toDouble() }.coerceAtMost(MAX_DIRTY_PAD).toFloat()
+          } else {
+            0f
+          }
         val dirty = compositeGraphicsLayer(activeCanvas, frame, width, height, blurPadX, blurPadY)
         if (isRoot) {
           mergeDirtyDeviceRect(dirty)
@@ -466,11 +476,11 @@ private constructor(
   ) {
     if (graphicsLayerStack.isNotEmpty()) return
     val pad = if (localPad.isFinite() && localPad > 0f) localPad else 0f
-    var blurPadX = 0f
-    var blurPadY = 0f
+    var blurPadX = 0.0
+    var blurPadY = 0.0
     for (entry in rootBlurPadStack) {
-      blurPadX += entry.devPadX
-      blurPadY += entry.devPadY
+      blurPadX += entry.devPadX.toDouble()
+      blurPadY += entry.devPadY.toDouble()
     }
     val rect =
       mapLocalBoundsToDevice(
@@ -478,8 +488,8 @@ private constructor(
         Rect.makeLTRB(left - pad, top - pad, right + pad, bottom + pad),
         width,
         height,
-        blurPadX,
-        blurPadY,
+        blurPadX.coerceAtMost(MAX_DIRTY_PAD).toFloat(),
+        blurPadY.coerceAtMost(MAX_DIRTY_PAD).toFloat(),
       )
     mergeDirtyDeviceRect(rect)
   }

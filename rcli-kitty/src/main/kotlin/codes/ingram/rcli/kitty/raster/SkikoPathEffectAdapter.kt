@@ -4,6 +4,7 @@ import androidx.compose.remote.core.operations.paint.PaintPathEffects
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import org.jetbrains.skia.Path
 import org.jetbrains.skia.PathEffect
 
@@ -12,6 +13,9 @@ internal const val MAX_DIRTY_PAD: Double = 1e9
 
 private const val MAX_DASH_INTERVALS: Int = 1_000
 private const val MAX_PATH_EFFECT_DEPTH: Int = 8
+private const val MIN_EFFECT_STEP: Float = 0.25f
+private const val MAX_DISCRETE_DEVIATION: Float = 4_096f
+private const val MAX_DISCRETE_ASPECT_RATIO: Float = 32f
 
 private val PATH_DASH_STYLES: Array<PathEffect.Style> =
   arrayOf(PathEffect.Style.TRANSLATE, PathEffect.Style.ROTATE, PathEffect.Style.MORPH)
@@ -64,17 +68,21 @@ private fun isValidDash(intervals: FloatArray, phase: Float): Boolean {
     floatSum += v
     if (!floatSum.isFinite()) return false
   }
-  return floatSum > MIN_EFFECT_SCALAR
+  return floatSum >= MIN_EFFECT_STEP
 }
 
 private fun parseDiscreteEffect(data: List<Float>, offset: Int): ParsedPathEffect? {
   if (offset + 3 > data.size) return null
   val segLen = data[offset + 1]
   val dev = data[offset + 2]
-  val valid = allFinite(segLen, dev) && segLen > MIN_EFFECT_SCALAR && dev >= 0f
-  val effect = if (valid) PathEffect.makeDiscrete(segLen, dev, 0) else null
+  val valid = allFinite(segLen, dev) && segLen >= MIN_EFFECT_STEP && dev >= 0f
+  val effect =
+    if (valid) PathEffect.makeDiscrete(segLen, effectiveDiscreteDeviation(segLen, dev), 0) else null
   return ParsedPathEffect(effect, offset + 3)
 }
+
+private fun effectiveDiscreteDeviation(segLen: Float, dev: Float): Float =
+  dev.coerceAtMost(min(MAX_DISCRETE_DEVIATION, segLen * MAX_DISCRETE_ASPECT_RATIO))
 
 private fun parsePathDashEffect(
   data: List<Float>,
@@ -88,7 +96,7 @@ private fun parsePathDashEffect(
   val styleCode = java.lang.Float.floatToRawIntBits(data[offset + 4])
   val shape = pathResolver(shapeId)
   val valid =
-    shape != null && !shape.isEmpty && allFinite(advance, phase) && advance > MIN_EFFECT_SCALAR
+    shape != null && !shape.isEmpty && allFinite(advance, phase) && advance >= MIN_EFFECT_STEP
   val effect =
     if (valid) {
       val style = PATH_DASH_STYLES.getOrElse(styleCode) { PathEffect.Style.TRANSLATE }
@@ -155,8 +163,8 @@ private fun measureDiscretePad(data: List<Float>, offset: Int): MeasuredEffectPa
   val segLen = data[offset + 1]
   val dev = data[offset + 2]
   val pad =
-    if (allFinite(segLen, dev) && segLen > MIN_EFFECT_SCALAR && dev > 0f) {
-      dev.toDouble().coerceAtMost(MAX_DIRTY_PAD).toFloat()
+    if (allFinite(segLen, dev) && segLen >= MIN_EFFECT_STEP && dev > 0f) {
+      effectiveDiscreteDeviation(segLen, dev)
     } else {
       0f
     }
@@ -185,7 +193,7 @@ private fun measurePathDashPad(
   val advance = data[offset + 2]
   val phase = data[offset + 3]
   val shape = pathResolver(shapeId)
-  val validAdvance = allFinite(advance, phase) && advance > MIN_EFFECT_SCALAR
+  val validAdvance = allFinite(advance, phase) && advance >= MIN_EFFECT_STEP
   val pad =
     if (shape != null && !shape.isEmpty && validAdvance) {
       val b = shape.bounds
