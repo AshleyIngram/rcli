@@ -152,13 +152,15 @@ internal constructor(
   private var pointerActive: Boolean = false
   private var activeButton: MouseButton? = null
   private val loadVariableTracker: LoadVariableTracker = LoadVariableTracker()
+  private val playerViewportTracker: PlayerViewportTracker =
+    PlayerViewportTracker(initialViewport.metrics)
   private val player: TerminalDocumentPlayer
 
   init {
     emitter = config.emitterFactory.create(initialViewport)
     player =
       TerminalDocumentPlayer(
-        profile = config.profile,
+        profile = LoadTrackingTerminalProfile(config.profile, loadVariableTracker),
         clock = config.clock,
         bitmapLoader =
           BitmapLoader { encoding, type, width, height, data ->
@@ -201,7 +203,7 @@ internal constructor(
    */
   public fun loadDocument(bytes: ByteArray): ProfileCompatibilityReport {
     ensureOpen()
-    val viewportBeforeLoad = viewport
+    val loadMetrics = playerViewportTracker.fieldMetrics
     val frame = loadVariableTracker.pushFrame(themeGenerationBeforeLoad = themeGeneration)
     val report =
       try {
@@ -210,6 +212,7 @@ internal constructor(
         loadVariableTracker.popFrame()
       }
     if (!closed) {
+      playerViewportTracker.recordLoadCommitted(loadMetrics)
       compatibilityReport = report
       lastRenderResult = null
       pointerActive = false
@@ -219,33 +222,13 @@ internal constructor(
         player.setTheme(theme)
       }
       loadVariableTracker.reconcileOnto(player, frame)
-      var playerMutated = false
-      var reconciled = false
-      AutoCloseable {
-        if (playerMutated && !reconciled && !closed) {
-          player.setViewport(viewport.metrics)
-        }
-      }
-        .use {
-          var syncedMetrics = viewportBeforeLoad.metrics
-          var syncedDocGen = documentGeneration
-          var retries = 0
-          while (
-            !closed && (viewport.metrics != syncedMetrics || documentGeneration != syncedDocGen)
-          ) {
-            retries += 1
-            check(retries <= MAX_REENTRANT_RETRIES) {
-              "Viewport reconciliation did not stabilize after $MAX_REENTRANT_RETRIES retries"
-            }
-            val targetMetrics = viewport.metrics
-            val genBefore = documentGeneration
-            player.setViewport(targetMetrics)
-            playerMutated = true
-            syncedMetrics = targetMetrics
-            syncedDocGen = genBefore
-          }
-          reconciled = true
-        }
+      playerViewportTracker.reconcile(
+        player = player,
+        maxRetries = MAX_REENTRANT_RETRIES,
+        isClosed = { closed },
+        currentMetrics = { viewport.metrics },
+        documentGeneration = { documentGeneration },
+      )
     }
     return report
   }
@@ -263,7 +246,16 @@ internal constructor(
    */
   public fun setViewport(viewport: EmbeddedViewport) {
     ensureOpen()
-    if (viewport == this.viewport) return
+    if (viewport == this.viewport) {
+      playerViewportTracker.reconcile(
+        player = player,
+        maxRetries = MAX_REENTRANT_RETRIES,
+        isClosed = { closed },
+        currentMetrics = { this.viewport.metrics },
+        documentGeneration = { documentGeneration },
+      )
+      return
+    }
     val newEmitter = config.emitterFactory.create(viewport)
     var previousEmitter: TerminalFrameEmitter? = null
     var wasPointerActive = false
@@ -422,6 +414,15 @@ internal constructor(
    */
   public fun renderFrame(): RenderResult {
     ensureOpen()
+    check(hasDocument) { "Cannot renderFrame before loadDocument()" }
+    playerViewportTracker.reconcile(
+      player = player,
+      maxRetries = MAX_REENTRANT_RETRIES,
+      isClosed = { closed },
+      currentMetrics = { viewport.metrics },
+      documentGeneration = { documentGeneration },
+    )
+    ensureOpen()
     val generation = documentGeneration
     val startViewportGeneration = viewportGeneration
     val result = player.renderFrame()
@@ -560,24 +561,31 @@ internal constructor(
     var committed = false
     AutoCloseable {
       val needsRollback = playerMutated && !committed && !closed
-      if (needsRollback && (!stabilized || this.viewport.metrics != targetViewport.metrics)) {
-        player.setViewport(this.viewport.metrics)
+      if (
+        needsRollback && (!stabilized || !playerViewportTracker.isSyncedWith(this.viewport.metrics))
+      ) {
+        playerViewportTracker.applyPlayerViewport(player, this.viewport.metrics) {
+          documentGeneration
+        }
       }
     }
       .use {
         ensureOpen()
-        if (targetViewport == this.viewport) return
-        if (targetViewport.metrics == this.viewport.metrics) {
+        val synced = playerViewportTracker.isSyncedWith(this.viewport.metrics)
+        if (targetViewport == this.viewport && synced) return
+        if (targetViewport.metrics == this.viewport.metrics && synced) {
           stabilized = true
         }
         var retries = 0
         while (!stabilized) {
           ensureOpen()
-          val generationBefore = documentGeneration
-          player.setViewport(targetViewport.metrics)
+          val aligned =
+            playerViewportTracker.applyPlayerViewport(player, targetViewport.metrics) {
+              documentGeneration
+            }
           playerMutated = true
           ensureOpen()
-          if (documentGeneration == generationBefore) {
+          if (aligned) {
             stabilized = true
           } else {
             retries += 1

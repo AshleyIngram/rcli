@@ -1,12 +1,32 @@
 package codes.ingram.rcli.lib
 
+import androidx.compose.remote.core.PaintContext
+import androidx.compose.remote.core.RemoteContext
 import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
+import codes.ingram.rcli.core.profile.TerminalProfile
+import codes.ingram.rcli.core.surface.TerminalMetrics
+import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import kotlin.math.nextDown
 
 internal class LoadMutationFrame(val themeGenerationBeforeLoad: Long) {
   val mutatedNames: LinkedHashSet<String> = LinkedHashSet()
   var appliedToNewContext: Map<String, Any>? = null
+  var createPaintContextDepth: Int = 0
+  var paintContextReady: Boolean = false
+}
+
+internal class LoadTrackingTerminalProfile(
+  private val delegate: TerminalProfile,
+  private val tracker: LoadVariableTracker,
+) : TerminalProfile by delegate {
+  override fun createPaintContext(
+    context: RemoteContext,
+    metrics: TerminalMetrics,
+    surface: TerminalSurfaceWriter,
+  ): PaintContext = tracker.withCreatePaintContext {
+    delegate.createPaintContext(context, metrics, surface)
+  }
 }
 
 internal class LoadVariableTracker {
@@ -25,9 +45,34 @@ internal class LoadVariableTracker {
     }
   }
 
+  fun <T> withCreatePaintContext(block: () -> T): T {
+    val frame = activeLoadFrames.lastOrNull()
+    val trackingFrame = if (frame != null && !frame.paintContextReady) frame else null
+    if (trackingFrame != null) {
+      trackingFrame.createPaintContextDepth += 1
+    }
+    var succeeded = false
+    try {
+      val result = block()
+      succeeded = true
+      return result
+    } finally {
+      if (trackingFrame != null) {
+        trackingFrame.createPaintContextDepth -= 1
+        if (succeeded && trackingFrame.createPaintContextDepth == 0) {
+          trackingFrame.paintContextReady = true
+        }
+      }
+    }
+  }
+
   fun markDocumentCallbacksEntered() {
     val currentFrame = activeLoadFrames.lastOrNull() ?: return
-    if (currentFrame.appliedToNewContext == null) {
+    if (
+      currentFrame.paintContextReady &&
+        currentFrame.createPaintContextDepth == 0 &&
+        currentFrame.appliedToNewContext == null
+    ) {
       currentFrame.appliedToNewContext = LinkedHashMap(activeOverrides)
     }
   }
@@ -71,6 +116,66 @@ internal class LoadVariableTracker {
 
   fun clearAll() {
     activeOverrides.clear()
+  }
+}
+
+internal class PlayerViewportTracker(initialMetrics: TerminalMetrics) {
+  var fieldMetrics: TerminalMetrics = initialMetrics
+    private set
+
+  var surfaceMetrics: TerminalMetrics = initialMetrics
+    private set
+
+  var contextDetached: Boolean = false
+    private set
+
+  fun isSyncedWith(targetMetrics: TerminalMetrics): Boolean =
+    !contextDetached && surfaceMetrics == targetMetrics && fieldMetrics == targetMetrics
+
+  fun recordLoadCommitted(loadMetrics: TerminalMetrics) {
+    surfaceMetrics = loadMetrics
+    contextDetached = false
+  }
+
+  fun applyPlayerViewport(
+    player: TerminalDocumentPlayer,
+    targetMetrics: TerminalMetrics,
+    documentGeneration: () -> Long,
+  ): Boolean {
+    val genBefore = documentGeneration()
+    player.setViewport(targetMetrics)
+    fieldMetrics = targetMetrics
+    surfaceMetrics = targetMetrics
+    val detached = documentGeneration() != genBefore
+    contextDetached = detached
+    return !detached
+  }
+
+  fun reconcile(
+    player: TerminalDocumentPlayer,
+    maxRetries: Int,
+    isClosed: () -> Boolean,
+    currentMetrics: () -> TerminalMetrics,
+    documentGeneration: () -> Long,
+  ) {
+    if (isClosed() || isSyncedWith(currentMetrics())) return
+    var playerMutated = false
+    AutoCloseable {
+      if (playerMutated && !isClosed() && !isSyncedWith(currentMetrics())) {
+        applyPlayerViewport(player, currentMetrics(), documentGeneration)
+      }
+    }
+      .use {
+        var retries = 0
+        while (!isClosed() && !isSyncedWith(currentMetrics())) {
+          retries += 1
+          check(retries <= maxRetries) {
+            "Viewport reconciliation did not stabilize after $maxRetries retries"
+          }
+          applyPlayerViewport(player, currentMetrics(), documentGeneration)
+          playerMutated = true
+        }
+      }
   }
 }
 
