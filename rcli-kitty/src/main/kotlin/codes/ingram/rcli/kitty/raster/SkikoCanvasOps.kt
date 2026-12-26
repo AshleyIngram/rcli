@@ -8,8 +8,6 @@ import codes.ingram.rcli.core.paint.PaintState
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import org.jetbrains.skia.BlendMode
-import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.Font
 import org.jetbrains.skia.Path
 import org.jetbrains.skia.PathMeasure
@@ -17,10 +15,12 @@ import org.jetbrains.skia.RRect
 import org.jetbrains.skia.RSXform
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
+import org.jetbrains.skia.Shader
 import org.jetbrains.skia.TextBlob
 import org.jetbrains.skia.VertexMode
 
 private const val MAX_MESH_VERTICES: Int = 32_768
+private const val SQRT_2: Float = 1.4142136f
 
 /** Post-concatenates a translation by `([dx], [dy])`; ignores non-finite values. */
 fun SkikoCanvasBackend.translate(dx: Float, dy: Float) {
@@ -65,7 +65,7 @@ fun SkikoCanvasBackend.drawRect(
   withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
     activeCanvas.drawRect(Rect.makeLTRB(left, top, right, bottom), skPaint)
   }
-  markDirtyLocalRect(left, top, right, bottom, strokePad(paint))
+  markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
 }
 
 /** Draws a rounded rectangle with uniform `(radiusX, radiusY)` corner radii. */
@@ -85,7 +85,7 @@ fun SkikoCanvasBackend.drawRoundRect(
   withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
     activeCanvas.drawRRect(rrect, skPaint)
   }
-  markDirtyLocalRect(left, top, right, bottom, strokePad(paint))
+  markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
 }
 
 /** Draws an oval inscribed inside `[left, right) x [top, bottom)`. */
@@ -101,7 +101,7 @@ fun SkikoCanvasBackend.drawOval(
   withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
     activeCanvas.drawOval(Rect.makeLTRB(left, top, right, bottom), skPaint)
   }
-  markDirtyLocalRect(left, top, right, bottom, strokePad(paint))
+  markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
 }
 
 /** Draws a circle centered at `([centerX], [centerY])` with positive finite [radius]. */
@@ -121,7 +121,7 @@ fun SkikoCanvasBackend.drawCircle(
     centerY - radius,
     centerX + radius,
     centerY + radius,
-    strokePad(paint),
+    drawPad(paint),
   )
 }
 
@@ -147,7 +147,7 @@ fun SkikoCanvasBackend.drawArc(
       skPaint,
     )
   }
-  markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, strokePad(paint))
+  markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, drawPad(paint))
 }
 
 /** Draws a line segment between `([x1], [y1])` and `([x2], [y2])`. */
@@ -163,7 +163,7 @@ fun SkikoCanvasBackend.drawLine(
   withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
     activeCanvas.drawLine(x1, y1, x2, y2, skPaint)
   }
-  val pad = max(1f, strokePad(paint))
+  val pad = max(1f, drawPad(paint))
   markDirtyLocalRect(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2), pad)
 }
 
@@ -217,7 +217,7 @@ fun SkikoCanvasBackend.drawBitmap(
   val dstRect = Rect.makeLTRB(dst.left, dst.top, dst.right, dst.bottom)
   val sampling = if (paint.filterBitmap) SamplingMode.LINEAR else SamplingMode.DEFAULT
   decodedBitmapToImage(bitmap)?.use { image ->
-    withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+    withBitmapSkiaPaint(paint) { skPaint ->
       activeCanvas.drawImageRect(image, srcRect, dstRect, sampling, skPaint, true)
     }
     markDirtyLocalRect(dst.left, dst.top, dst.right, dst.bottom)
@@ -233,30 +233,22 @@ fun SkikoCanvasBackend.drawMesh2D(
 ) {
   checkNotClosed()
   val validated = validateMesh(mesh) ?: return
-  val textureShader =
-    if (texture != null && validated.uvs != null) {
-      decodedBitmapToImage(texture)?.use { img ->
-        img.makeShader(FilterTileMode.CLAMP, FilterTileMode.CLAMP, SamplingMode.LINEAR, null)
-      }
+  val ignoreTexture = blendMode == DrawMesh2D.BLEND_COLORS_ONLY && validated.colors != null
+  val activeTexture = if (ignoreTexture) null else texture
+  val scaledTexCoords =
+    if (activeTexture != null && validated.uvs != null) {
+      scaleMeshTexCoords(validated.uvs, activeTexture) ?: return
     } else {
       null
     }
-  val texCoords =
-    if (texture != null && validated.uvs != null && textureShader != null) {
-      FloatArray(validated.uvs.size) { i ->
-        validated.uvs[i] * if (i % 2 == 0) texture.width else texture.height
-      }
-    } else {
-      null
-    }
-  val vertexBlend =
-    when {
-      textureShader != null && validated.colors != null && blendMode == DrawMesh2D.BLEND_MODULATE ->
-        BlendMode.MODULATE
-      validated.colors != null -> BlendMode.DST
-      else -> BlendMode.SRC
-    }
+  var textureShader: Shader? = null
   try {
+    if (activeTexture != null && scaledTexCoords != null) {
+      textureShader = buildMeshTextureShader(activeTexture)
+    }
+    val texCoords = scaledTexCoords?.takeIf { textureShader != null }
+    val vertexBlend =
+      resolveMeshBlendMode(textureShader != null, validated.colors != null, blendMode)
     withSkiaPaint(paint, bitmapResolver, paths::get, overrideShader = textureShader) { skPaint ->
       activeCanvas.drawVertices(
         VertexMode.TRIANGLES,
@@ -286,14 +278,34 @@ fun SkikoCanvasBackend.drawText(
   if (text.isEmpty() || !allFinite(x, y)) return
   val safeText = sanitizeUtf16(text)
   withResolvedFont(paint, fontBytes) { font ->
+    var ink: Rect? = null
     withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
       activeCanvas.drawString(safeText, x, y, font, skPaint)
+      ink = font.measureText(safeText, skPaint)
     }
-    val textWidth = font.measureTextWidth(safeText).coerceAtLeast(0f)
+    val advance = font.measureTextWidth(safeText).coerceAtLeast(0f)
     val metrics = font.metrics
-    val top = y + min(metrics.top, -paint.textSize)
-    val bottom = y + max(metrics.bottom, paint.textSize * 0.25f)
-    markDirtyLocalRect(x, top, x + max(textWidth, 1f), bottom, strokePad(paint))
+    val fontSize = font.size
+    val inkRect = ink
+    val left = if (inkRect != null && inkRect.left.isFinite()) x + min(0f, inkRect.left) else x
+    val right =
+      if (inkRect != null && inkRect.right.isFinite()) {
+        x + max(max(advance, inkRect.right), 1f)
+      } else {
+        x + max(advance, 1f)
+      }
+    val baseTop = min(metrics.top, -fontSize)
+    val top =
+      y + if (inkRect != null && inkRect.top.isFinite()) min(baseTop, inkRect.top) else baseTop
+    val baseBottom = max(metrics.bottom, fontSize * 0.25f)
+    val bottom =
+      y +
+        if (inkRect != null && inkRect.bottom.isFinite()) {
+          max(baseBottom, inkRect.bottom)
+        } else {
+          baseBottom
+        }
+    markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
   }
 }
 
@@ -316,8 +328,12 @@ fun SkikoCanvasBackend.drawTextOnPath(
         activeCanvas.drawTextBlob(blob, 0f, 0f, skPaint)
       }
       val bounds = path.bounds
-      val pad = abs(vOffset) + paint.textSize + strokePad(paint)
-      markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, pad)
+      val pad = abs(vOffset).toDouble() + font.size.toDouble() + drawPad(paint).toDouble()
+      if (pad <= MAX_DIRTY_PAD) {
+        markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, pad.toFloat())
+      } else {
+        markDirtyFull()
+      }
     }
   }
 }
@@ -353,14 +369,22 @@ private fun collectPathGlyphs(
   visibleGlyphs: MutableList<Short>,
   xforms: MutableList<RSXform>,
 ) {
-  val length = pm.length
-  if (length <= 0f) return
+  var contourStart = 0f
+  var contourLen = pm.length
+  var hasContour = true
   var dist = hOffset
   for (i in glyphs.indices) {
-    val advance = widths[i]
+    val advance = widths[i].coerceAtLeast(0f)
     val center = dist + advance * 0.5f
-    val pos = if (center in 0f..length) pm.getPosition(center) else null
-    val tan = if (pos != null) pm.getTangent(center) else null
+    while (hasContour && (contourLen <= 0f || center > contourStart + contourLen)) {
+      contourStart += contourLen
+      hasContour = pm.nextContour()
+      contourLen = if (hasContour) pm.length else 0f
+    }
+    if (!hasContour) break
+    val localCenter = center - contourStart
+    val pos = if (localCenter in 0f..contourLen) pm.getPosition(localCenter) else null
+    val tan = if (pos != null) pm.getTangent(localCenter) else null
     if (pos != null && tan != null) {
       val tx = pos.x - tan.x * (advance * 0.5f) - tan.y * vOffset
       val ty = pos.y - tan.y * (advance * 0.5f) + tan.x * vOffset
@@ -372,12 +396,17 @@ private fun collectPathGlyphs(
 }
 
 private fun SkikoCanvasBackend.drawSkiaPath(path: Path, paint: PaintState) {
-  if (path.isEmpty) return
+  val isInverseFill = path.fillMode.isInverse && paint.style != PaintBundle.STYLE_STROKE
+  if (!isInverseFill && path.isEmpty) return
   withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
     activeCanvas.drawPath(path, skPaint)
   }
-  val bounds = path.bounds
-  markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, strokePad(paint))
+  if (isInverseFill) {
+    markDirtyFull()
+  } else {
+    val bounds = path.bounds
+    markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, drawPad(paint))
+  }
 }
 
 private fun resolveBitmapSrcRect(bitmap: DecodedBitmap, src: PixelRect?): Rect? {
@@ -454,11 +483,16 @@ private fun SkikoCanvasBackend.markDirtyMeshVertices(verts: FloatArray) {
   markDirtyLocalRect(minX, minY, maxX, maxY)
 }
 
-private fun strokePad(paint: PaintState): Float =
-  if (paint.style == PaintBundle.STYLE_FILL) {
-    0f
-  } else {
-    val width = max(1f, paint.strokeWidth)
-    val miter = max(1f, paint.strokeMiter)
-    (width * miter * 0.5f).coerceAtMost(MAX_BLUR_SIGMA)
-  }
+private fun SkikoCanvasBackend.drawPad(paint: PaintState): Float {
+  val stroke =
+    if (paint.style == PaintBundle.STYLE_FILL) {
+      0.0
+    } else {
+      val strokeW = if (paint.strokeWidth.isFinite()) max(1f, paint.strokeWidth) else 1f
+      val miter = if (paint.strokeMiter.isFinite()) max(1f, paint.strokeMiter) else 1f
+      val factor = max(miter, SQRT_2)
+      strokeW.toDouble() * factor.toDouble() * 0.5
+    }
+  val effect = pathEffectPad(paint.pathEffect, paths::get).toDouble()
+  return (stroke + effect).coerceAtMost(MAX_DIRTY_PAD).toFloat()
+}

@@ -1,13 +1,15 @@
 package codes.ingram.rcli.kitty.raster
 
+import androidx.compose.remote.core.operations.DrawMesh2D
 import androidx.compose.remote.core.operations.layout.modifiers.GraphicsLayerModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
-import androidx.compose.remote.core.operations.paint.PaintPathEffects
 import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.paint.GradientSpec
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
 import codes.ingram.rcli.core.paint.TypefaceSpec
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -38,12 +40,9 @@ import org.jetbrains.skia.RRect
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
 import org.jetbrains.skia.Shader
-import org.jetbrains.skia.Surface
 import org.jetbrains.skia.Typeface
 
 internal const val MAX_BLUR_SIGMA: Float = 256f
-private const val MAX_DASH_INTERVALS: Int = 1_000
-private const val MAX_PATH_EFFECT_DEPTH: Int = 8
 private const val FULL_WHITE_ARGB: Int = 0xFFFFFFFF.toInt()
 private const val RGB_MASK: Int = 0x00FFFFFF
 
@@ -120,49 +119,94 @@ internal fun decodedBitmapToImage(decoded: DecodedBitmap): Image? {
   )
 }
 
+internal fun scaleMeshTexCoords(uvs: FloatArray, texture: DecodedBitmap): FloatArray? {
+  val scaled =
+    FloatArray(uvs.size) { i -> uvs[i] * if (i % 2 == 0) texture.width else texture.height }
+  return if (scaled.all { it.isFinite() }) scaled else null
+}
+
+internal fun buildMeshTextureShader(texture: DecodedBitmap): Shader? =
+  decodedBitmapToImage(texture)?.use { img ->
+    img.makeShader(FilterTileMode.CLAMP, FilterTileMode.CLAMP, SamplingMode.LINEAR, null)
+  }
+
+internal fun resolveMeshBlendMode(
+  hasTexture: Boolean,
+  hasColors: Boolean,
+  blendMode: Int,
+): BlendMode =
+  when {
+    hasTexture && hasColors && blendMode == DrawMesh2D.BLEND_MODULATE -> BlendMode.MODULATE
+    hasColors -> BlendMode.DST
+    else -> BlendMode.SRC
+  }
+
 internal fun withSkiaPaint(
   paintState: PaintState,
   bitmapResolver: (Int) -> DecodedBitmap?,
   pathResolver: (Int) -> Path?,
-  shaderMatrix: Matrix2D? = null,
   overrideShader: Shader? = null,
   block: (Paint) -> Unit,
 ) {
-  val localMatrix = shaderMatrix?.toMatrix33()
-  val ownedShader =
-    if (overrideShader != null) {
-      null
-    } else {
-      paintState.gradient?.let { buildGradientShader(it, localMatrix) }
-        ?: paintState.textureShader?.let { spec ->
-          val decoded = bitmapResolver(spec.bitmapId) ?: return@let null
-          val sampling =
-            if (spec.filterMode.toInt() != 0) SamplingMode.LINEAR else SamplingMode.DEFAULT
-          decodedBitmapToImage(decoded)?.use { image ->
-            image.makeShader(
-              mapTileMode(spec.tileX.toInt()),
-              mapTileMode(spec.tileY.toInt()),
-              sampling,
-              localMatrix,
-            )
-          }
-        }
-    }
-  val activeShader = overrideShader ?: ownedShader
-  val colorFilter =
-    paintState.colorFilter?.let { ColorFilter.makeBlend(it.color, mapBlendMode(it.mode)) }
-  val pathEffect = paintState.pathEffect?.let { buildPathEffect(it, pathResolver) }
-  val paint = Paint()
+  var ownedShader: Shader? = null
+  var colorFilter: ColorFilter? = null
+  var pathEffect: PathEffect? = null
+  var paint: Paint? = null
   try {
+    if (overrideShader == null) {
+      ownedShader = resolvePaintShader(paintState, bitmapResolver)
+    }
+    val activeShader = overrideShader ?: ownedShader
+    colorFilter =
+      paintState.colorFilter?.let { ColorFilter.makeBlend(it.color, mapBlendMode(it.mode)) }
+    pathEffect = paintState.pathEffect?.let { buildPathEffect(it, pathResolver) }
+    paint = Paint()
     configureSkiaPaint(paint, paintState, activeShader, colorFilter, pathEffect)
     block(paint)
   } finally {
-    paint.close()
+    paint?.close()
     ownedShader?.close()
     colorFilter?.close()
     pathEffect?.close()
   }
 }
+
+internal fun withBitmapSkiaPaint(paintState: PaintState, block: (Paint) -> Unit) {
+  var colorFilter: ColorFilter? = null
+  var paint: Paint? = null
+  try {
+    colorFilter =
+      paintState.colorFilter?.let { ColorFilter.makeBlend(it.color, mapBlendMode(it.mode)) }
+    paint = Paint()
+    paint.isAntiAlias = paintState.antiAlias
+    val alpha = if (paintState.alpha.isFinite()) paintState.alpha.coerceIn(0f, 1f) else 1f
+    paint.setAlphaf(alpha)
+    paint.blendMode = mapBlendMode(paintState.blendMode)
+    paint.colorFilter = colorFilter
+    block(paint)
+  } finally {
+    paint?.close()
+    colorFilter?.close()
+  }
+}
+
+private fun resolvePaintShader(
+  paintState: PaintState,
+  bitmapResolver: (Int) -> DecodedBitmap?,
+): Shader? =
+  paintState.gradient?.let { buildGradientShader(it) }
+    ?: paintState.textureShader?.let { spec ->
+      val decoded = bitmapResolver(spec.bitmapId) ?: return@let null
+      val sampling = if (spec.filterMode.toInt() != 0) SamplingMode.LINEAR else SamplingMode.DEFAULT
+      decodedBitmapToImage(decoded)?.use { image ->
+        image.makeShader(
+          mapTileMode(spec.tileX.toInt()),
+          mapTileMode(spec.tileY.toInt()),
+          sampling,
+          null,
+        )
+      }
+    }
 
 private fun configureSkiaPaint(
   paint: Paint,
@@ -178,20 +222,21 @@ private fun configureSkiaPaint(
   paint.strokeCap = STROKE_CAPS.getOrElse(state.strokeCap) { PaintStrokeCap.BUTT }
   paint.strokeJoin = STROKE_JOINS.getOrElse(state.strokeJoin) { PaintStrokeJoin.MITER }
   paint.blendMode = mapBlendMode(state.blendMode)
+  val clampedAlpha = if (state.alpha.isFinite()) state.alpha.coerceIn(0f, 1f) else 1f
   if (shader == null) {
     val baseAlpha = (state.color ushr 24) and 0xFF
-    val effectiveAlpha = (baseAlpha * state.alpha).roundToInt().coerceIn(0, 255)
+    val effectiveAlpha = (baseAlpha * clampedAlpha).roundToInt().coerceIn(0, 255)
     paint.color = (effectiveAlpha shl 24) or (state.color and RGB_MASK)
   } else {
     paint.color = FULL_WHITE_ARGB
-    paint.setAlphaf(state.alpha.coerceIn(0f, 1f))
+    paint.setAlphaf(clampedAlpha)
     paint.shader = shader
   }
   paint.colorFilter = colorFilter
   paint.pathEffect = pathEffect
 }
 
-internal fun buildGradientShader(spec: GradientSpec, localMatrix: Matrix33?): Shader? {
+internal fun buildGradientShader(spec: GradientSpec): Shader? {
   val colors = spec.colors
   if (colors.isEmpty()) return null
   if (colors.size == 1) return Shader.makeColor(colors[0])
@@ -200,19 +245,16 @@ internal fun buildGradientShader(spec: GradientSpec, localMatrix: Matrix33?): Sh
   val color4fs = Array(colors.size) { Color4f(colors[it]) }
   val positions = stops?.toFloatArray()
   return when (spec) {
-    is GradientSpec.Linear -> buildLinearShader(spec, color4fs, positions, localMatrix)
-    is GradientSpec.Radial ->
-      if (spec.radius <= 0f) {
+    is GradientSpec.Linear -> buildLinearShader(spec, color4fs, positions)
+    is GradientSpec.Radial -> buildRadialShader(spec, color4fs, positions)
+    is GradientSpec.TwoPointRadial -> buildConicalShader(spec, color4fs, positions)
+    is GradientSpec.Sweep ->
+      if (!allFinite(spec.centerX, spec.centerY)) {
         Shader.makeColor(colors.last())
       } else {
-        val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
-        Shader.makeRadialGradient(spec.centerX, spec.centerY, spec.radius, grad, localMatrix)
+        val grad = Gradient(Gradient.Colors(color4fs, positions, FilterTileMode.CLAMP))
+        Shader.makeSweepGradient(spec.centerX, spec.centerY, grad)
       }
-    is GradientSpec.TwoPointRadial -> buildConicalShader(spec, color4fs, positions, localMatrix)
-    is GradientSpec.Sweep -> {
-      val grad = Gradient(Gradient.Colors(color4fs, positions, FilterTileMode.CLAMP))
-      Shader.makeSweepGradient(spec.centerX, spec.centerY, grad, localMatrix)
-    }
   }
 }
 
@@ -220,31 +262,49 @@ private fun buildLinearShader(
   spec: GradientSpec.Linear,
   color4fs: Array<Color4f>,
   positions: FloatArray?,
-  localMatrix: Matrix33?,
 ): Shader {
-  if (spec.startX == spec.endX && spec.startY == spec.endY) {
-    return Shader.makeColor(spec.colors.last())
-  }
+  val dx = spec.endX - spec.startX
+  val dy = spec.endY - spec.startY
+  val valid =
+    allFinite(spec.startX, spec.startY, spec.endX, spec.endY, dx, dy) &&
+      hypot(dx, dy).isFinite() &&
+      hypot(dx.toDouble(), dy.toDouble()) > MIN_EFFECT_SCALAR
+  if (!valid) return Shader.makeColor(spec.colors.last())
   val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
-  return Shader.makeLinearGradient(
-    spec.startX,
-    spec.startY,
-    spec.endX,
-    spec.endY,
-    grad,
-    localMatrix,
-  )
+  return Shader.makeLinearGradient(spec.startX, spec.startY, spec.endX, spec.endY, grad)
+}
+
+private fun buildRadialShader(
+  spec: GradientSpec.Radial,
+  color4fs: Array<Color4f>,
+  positions: FloatArray?,
+): Shader {
+  val valid = allFinite(spec.centerX, spec.centerY, spec.radius) && spec.radius > MIN_EFFECT_SCALAR
+  if (!valid) return Shader.makeColor(spec.colors.last())
+  val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
+  return Shader.makeRadialGradient(spec.centerX, spec.centerY, spec.radius, grad)
 }
 
 private fun buildConicalShader(
   spec: GradientSpec.TwoPointRadial,
   color4fs: Array<Color4f>,
   positions: FloatArray?,
-  localMatrix: Matrix33?,
 ): Shader {
-  val degenerate =
-    spec.startX == spec.endX && spec.startY == spec.endY && spec.startRadius == spec.endRadius
-  if (degenerate) return Shader.makeColor(spec.colors.last())
+  val dx = spec.endX - spec.startX
+  val dy = spec.endY - spec.startY
+  val dr = spec.endRadius - spec.startRadius
+  val rSum = spec.startRadius + spec.endRadius
+  val distF = hypot(dx, dy)
+  val distD = hypot(dx.toDouble(), dy.toDouble())
+  val drAbsD = abs(spec.endRadius.toDouble() - spec.startRadius.toDouble())
+  val valid =
+    allFinite(spec.startX, spec.startY, spec.startRadius, spec.endX, spec.endY, spec.endRadius) &&
+      spec.startRadius >= 0f &&
+      spec.endRadius >= 0f &&
+      allFinite(dx, dy, dr, rSum, distF) &&
+      max(spec.startRadius, spec.endRadius) > MIN_EFFECT_SCALAR &&
+      !(distD <= MIN_EFFECT_SCALAR && drAbsD <= MIN_EFFECT_SCALAR)
+  if (!valid) return Shader.makeColor(spec.colors.last())
   val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
   return Shader.makeTwoPointConicalGradient(
     spec.startX,
@@ -254,106 +314,7 @@ private fun buildConicalShader(
     spec.endY,
     spec.endRadius,
     grad,
-    localMatrix,
   )
-}
-
-internal fun buildPathEffect(data: List<Float>, pathResolver: (Int) -> Path?): PathEffect? =
-  parsePathEffect(data, offset = 0, depth = 0, pathResolver)?.effect
-
-private data class ParsedPathEffect(val effect: PathEffect?, val nextOffset: Int)
-
-private fun parsePathEffect(
-  data: List<Float>,
-  offset: Int,
-  depth: Int,
-  pathResolver: (Int) -> Path?,
-): ParsedPathEffect? {
-  if (offset !in data.indices || depth > MAX_PATH_EFFECT_DEPTH) return null
-  return when (java.lang.Float.floatToRawIntBits(data[offset])) {
-    PaintPathEffects.DASH -> parseDashEffect(data, offset)
-    PaintPathEffects.DISCRETE_PATH -> parseDiscreteEffect(data, offset)
-    PaintPathEffects.PATH_DASH -> parsePathDashEffect(data, offset, pathResolver)
-    PaintPathEffects.SUM -> parseCombinedEffect(data, offset, depth, isSum = true, pathResolver)
-    PaintPathEffects.COMPOSE ->
-      parseCombinedEffect(data, offset, depth, isSum = false, pathResolver)
-    else -> null
-  }
-}
-
-private fun parseDashEffect(data: List<Float>, offset: Int): ParsedPathEffect? {
-  if (offset + 3 > data.size) return null
-  val phase = data[offset + 1]
-  val count = java.lang.Float.floatToRawIntBits(data[offset + 2])
-  if (count !in 0..MAX_DASH_INTERVALS || offset + 3 + count > data.size) return null
-  val intervals = FloatArray(count) { data[offset + 3 + it] }
-  val effect = if (isValidDash(intervals, phase)) PathEffect.makeDash(intervals, phase) else null
-  return ParsedPathEffect(effect, offset + 3 + count)
-}
-
-private fun isValidDash(intervals: FloatArray, phase: Float): Boolean {
-  if (intervals.size < 2 || intervals.size % 2 != 0 || !phase.isFinite()) return false
-  var sum = 0.0
-  for (v in intervals) {
-    if (!v.isFinite() || v < 0f) return false
-    sum += v.toDouble()
-  }
-  return sum.isFinite() && sum > 0.0 && sum <= Float.MAX_VALUE.toDouble()
-}
-
-private fun parseDiscreteEffect(data: List<Float>, offset: Int): ParsedPathEffect? {
-  if (offset + 3 > data.size) return null
-  val segLen = data[offset + 1]
-  val dev = data[offset + 2]
-  val valid = allFinite(segLen, dev) && segLen > 0f && dev >= 0f
-  val effect = if (valid) PathEffect.makeDiscrete(segLen, dev, 0) else null
-  return ParsedPathEffect(effect, offset + 3)
-}
-
-private fun parsePathDashEffect(
-  data: List<Float>,
-  offset: Int,
-  pathResolver: (Int) -> Path?,
-): ParsedPathEffect? {
-  if (offset + 5 > data.size) return null
-  val shapeId = java.lang.Float.floatToRawIntBits(data[offset + 1])
-  val advance = data[offset + 2]
-  val phase = data[offset + 3]
-  val styleCode = java.lang.Float.floatToRawIntBits(data[offset + 4])
-  val shape = pathResolver(shapeId)
-  val valid = shape != null && allFinite(advance, phase) && advance > 0f
-  val effect =
-    if (valid) {
-      val style = PATH_DASH_STYLES.getOrElse(styleCode) { PathEffect.Style.TRANSLATE }
-      PathEffect.makePath1D(shape, advance, phase, style)
-    } else {
-      null
-    }
-  return ParsedPathEffect(effect, offset + 5)
-}
-
-private fun parseCombinedEffect(
-  data: List<Float>,
-  offset: Int,
-  depth: Int,
-  isSum: Boolean,
-  pathResolver: (Int) -> Path?,
-): ParsedPathEffect? {
-  val first = parsePathEffect(data, offset + 1, depth + 1, pathResolver) ?: return null
-  val second = parsePathEffect(data, first.nextOffset, depth + 1, pathResolver)
-  if (second == null) {
-    first.effect?.close()
-    return null
-  }
-  val e1 = first.effect
-  val e2 = second.effect
-  if (e1 == null || e2 == null) {
-    e1?.close()
-    e2?.close()
-    return ParsedPathEffect(null, second.nextOffset)
-  }
-  val combined = e1.use { a -> e2.use { b -> if (isSum) a.makeSum(b) else a.makeCompose(b) } }
-  return ParsedPathEffect(combined, second.nextOffset)
 }
 
 internal fun withResolvedFont(
@@ -380,15 +341,14 @@ private fun resolveTypeface(spec: TypefaceSpec, fontBytes: ByteArray?): Typeface
       is TypefaceSpec.Named -> spec.familyName
       is TypefaceSpec.Generic ->
         when (spec.family) {
-          PaintBundle.FONT_TYPE_SANS_SERIF -> "sans-serif"
           PaintBundle.FONT_TYPE_SERIF -> "serif"
           PaintBundle.FONT_TYPE_MONOSPACE -> "monospace"
-          else -> null
+          else -> "sans-serif"
         }
     }
-  return FontMgr.default.matchFamilyStyle(family, style)
-    ?: FontMgr.default.matchFamilyStyle(null, style)
-    ?: Typeface.makeEmpty()
+  return listOf(family, "sans-serif", "serif", "monospace", null).firstNotNullOfOrNull {
+    FontMgr.default.matchFamilyStyle(it, style)
+  } ?: Typeface.makeEmpty()
 }
 
 internal fun buildBlurFilter(
@@ -396,24 +356,22 @@ internal fun buildBlurFilter(
   sigmaY: Float,
   tileMode: FilterTileMode,
 ): ImageFilter? {
-  val valid = allFinite(sigmaX, sigmaY) && sigmaX >= 0f && sigmaY >= 0f
-  if (!valid || (sigmaX <= 0f && sigmaY <= 0f)) return null
-  return ImageFilter.makeBlur(
-    sigmaX.coerceAtMost(MAX_BLUR_SIGMA),
-    sigmaY.coerceAtMost(MAX_BLUR_SIGMA),
-    tileMode,
-  )
+  if (!allFinite(sigmaX, sigmaY) || sigmaX < 0f || sigmaY < 0f) return null
+  val rx = sigmaX.coerceAtMost(MAX_BLUR_SIGMA)
+  val ry = sigmaY.coerceAtMost(MAX_BLUR_SIGMA)
+  if (rx <= MIN_EFFECT_SCALAR && ry <= MIN_EFFECT_SCALAR) return null
+  return ImageFilter.makeBlur(rx, ry, tileMode)
 }
 
 internal fun compositeGraphicsLayer(
   parentCanvas: Canvas,
-  layerSurface: Surface,
-  width: Int,
-  height: Int,
-  attributes: Map<Int, Any>,
+  frame: GraphicsLayerFrame,
   surfaceWidth: Int,
   surfaceHeight: Int,
+  extraDevicePadX: Float = 0f,
+  extraDevicePadY: Float = 0f,
 ): PixelRect? {
+  val attributes = frame.attributes
   val sx = floatAttr(attributes, GraphicsLayerModifierOperation.SCALE_X, 1f)
   val sy = floatAttr(attributes, GraphicsLayerModifierOperation.SCALE_Y, 1f)
   val rotZ = floatAttr(attributes, GraphicsLayerModifierOperation.ROTATION_Z, 0f)
@@ -431,33 +389,43 @@ internal fun compositeGraphicsLayer(
   val blurX = floatAttr(attributes, GraphicsLayerModifierOperation.BLUR_RADIUS_X, 0f)
   val blurY = floatAttr(attributes, GraphicsLayerModifierOperation.BLUR_RADIUS_Y, 0f)
   val tileModeVal = (attributes[GraphicsLayerModifierOperation.BLUR_TILE_MODE] as? Number)?.toInt()
-  val blurFilter =
-    if (hasBlur) buildBlurFilter(blurX, blurY, mapTileMode(tileModeVal ?: 0)) else null
-  val paint = Paint()
-  val saved = parentCanvas.save()
+  var blurFilter: ImageFilter? = null
+  var paint: Paint? = null
+  var saved = false
+  var saveMark = 0
   try {
-    parentCanvas.translate(tx + ox * width, ty + oy * height)
+    blurFilter = if (hasBlur) buildBlurFilter(blurX, blurY, mapTileMode(tileModeVal ?: 0)) else null
+    paint = Paint()
+    saveMark = parentCanvas.save()
+    saved = true
+    parentCanvas.translate(tx + ox * frame.width, ty + oy * frame.height)
     if (rotZ != 0f) parentCanvas.rotate(rotZ)
     if (sx != 1f || sy != 1f) parentCanvas.scale(sx, sy)
-    parentCanvas.translate(-ox * width, -oy * height)
-    applyGraphicsLayerShapeClip(parentCanvas, width.toFloat(), height.toFloat(), attributes)
+    parentCanvas.translate(-ox * frame.width, -oy * frame.height)
+    applyGraphicsLayerShapeClip(
+      parentCanvas,
+      frame.width.toFloat(),
+      frame.height.toFloat(),
+      attributes,
+    )
     paint.setAlphaf(alpha)
     paint.imageFilter = blurFilter
-    layerSurface.makeImageSnapshot().use { img -> parentCanvas.drawImage(img, 0f, 0f, paint) }
-    val blurPad =
-      if (blurFilter != null) max(blurX, blurY).coerceAtMost(MAX_BLUR_SIGMA) * 3f else 0f
+    frame.surface.makeImageSnapshot().use { img -> parentCanvas.drawImage(img, 0f, 0f, paint) }
+    val blurPadX = if (blurFilter != null) blurX.coerceIn(0f, MAX_BLUR_SIGMA) * 3f else 0f
+    val blurPadY = if (blurFilter != null) blurY.coerceIn(0f, MAX_BLUR_SIGMA) * 3f else 0f
+    val localBounds =
+      Rect.makeLTRB(-blurPadX, -blurPadY, frame.width + blurPadX, frame.height + blurPadY)
     return mapLocalBoundsToDevice(
       parentCanvas.localToDeviceAsMatrix33,
-      -blurPad,
-      -blurPad,
-      width + blurPad,
-      height + blurPad,
+      localBounds,
       surfaceWidth,
       surfaceHeight,
+      extraDevicePadX,
+      extraDevicePadY,
     )
   } finally {
-    parentCanvas.restoreToCount(saved)
-    paint.close()
+    if (saved) parentCanvas.restoreToCount(saveMark)
+    paint?.close()
     blurFilter?.close()
   }
 }
@@ -517,9 +485,6 @@ private val STROKE_CAPS: Array<PaintStrokeCap> =
 
 private val STROKE_JOINS: Array<PaintStrokeJoin> =
   arrayOf(PaintStrokeJoin.MITER, PaintStrokeJoin.ROUND, PaintStrokeJoin.BEVEL)
-
-private val PATH_DASH_STYLES: Array<PathEffect.Style> =
-  arrayOf(PathEffect.Style.TRANSLATE, PathEffect.Style.ROTATE, PathEffect.Style.MORPH)
 
 private val BLEND_MODES: Array<BlendMode> =
   arrayOf(

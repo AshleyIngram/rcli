@@ -5,6 +5,7 @@ import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.GraphicsLayer
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -14,8 +15,8 @@ import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.ClipMode
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
-import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.ImageFilter
 import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.Matrix33
 import org.jetbrains.skia.Paint
@@ -117,13 +118,15 @@ private fun nullableFloatArrayEquals(a: FloatArray?, b: FloatArray?): Boolean =
 private fun nullableIntArrayEquals(a: IntArray?, b: IntArray?): Boolean =
   if (a == null || b == null) a === b else a.contentEquals(b)
 
-private class GraphicsLayerFrame(
+internal class GraphicsLayerFrame(
   val surface: Surface,
   val width: Int,
   val height: Int,
   val isValid: Boolean,
   var attributes: Map<Int, Any> = emptyMap(),
 )
+
+private data class BlurPadEntry(val saveCount: Int, val devPadX: Float, val devPadY: Float)
 
 /**
  * Headless CPU Skia rasterizer for `:rcli-kitty`.
@@ -141,6 +144,7 @@ private constructor(
 ) : AutoCloseable {
   private val rootSurface: Surface
   private val graphicsLayerStack: ArrayDeque<GraphicsLayerFrame> = ArrayDeque()
+  private val rootBlurPadStack: ArrayDeque<BlurPadEntry> = ArrayDeque()
   private var closed: Boolean = false
 
   /** Tight pixel bounding box touched on the root surface since the last [clear]. */
@@ -155,11 +159,14 @@ private constructor(
   val saveCount: Int
     get() {
       checkNotClosed()
-      return activeCanvas.saveCount
+      return activeCanvas.saveCount - rootSaveOffset
     }
 
   internal val activeCanvas: Canvas
     get() = graphicsLayerStack.lastOrNull()?.surface?.canvas ?: rootSurface.canvas
+
+  private val rootSaveOffset: Int
+    get() = if (graphicsLayerStack.isEmpty()) 1 else 0
 
   /** Creates a backend owning a dedicated [SkikoPathRegistry]. */
   constructor(
@@ -189,6 +196,8 @@ private constructor(
     check(!paths.isClosed) { "shared SkikoPathRegistry is closed" }
     rootSurface = Surface.makeRasterN32Premul(width, height)
     rootSurface.canvas.clear(0)
+    // Permanent sentinel save so root-level clips can always be unwound cleanly in clear().
+    rootSurface.canvas.save()
   }
 
   /**
@@ -198,30 +207,38 @@ private constructor(
   fun clear(argb: Int = 0) {
     checkNotClosed()
     closeGraphicsLayerStack()
+    rootBlurPadStack.clear()
     rootSurface.canvas.restoreToCount(1)
     rootSurface.canvas.resetMatrix()
     rootSurface.canvas.clear(argb)
+    rootSurface.canvas.save()
     dirtyBounds = if ((argb ushr 24) == 0) null else PixelRect(0, 0, width, height)
   }
 
   /** Pushes the current transform and clip state and returns the prior save count. */
   fun save(): Int {
     checkNotClosed()
-    return activeCanvas.save()
+    return activeCanvas.save() - rootSaveOffset
   }
 
   /** Pops the top transform/clip state; safe no-op when already at root depth (`1`). */
   fun restore() {
     checkNotClosed()
-    if (activeCanvas.saveCount > 1) {
+    if (activeCanvas.saveCount > 1 + rootSaveOffset) {
       activeCanvas.restore()
+      if (graphicsLayerStack.isEmpty()) {
+        popBlurPadsAbove(rootSurface.canvas.saveCount)
+      }
     }
   }
 
   /** Restores the active canvas to [count], clamped to at least `1`. */
   fun restoreToCount(count: Int) {
     checkNotClosed()
-    activeCanvas.restoreToCount(count.coerceAtLeast(1))
+    activeCanvas.restoreToCount(count.coerceAtLeast(1) + rootSaveOffset)
+    if (graphicsLayerStack.isEmpty()) {
+      popBlurPadsAbove(rootSurface.canvas.saveCount)
+    }
   }
 
   /** Replaces the active canvas transform matrix with [matrix]. */
@@ -322,18 +339,27 @@ private constructor(
         else -> null
       }
     val effectiveAlpha = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 1f
-    val blurFilter = buildBlurFilter(blurRadiusX, blurRadiusY, FilterTileMode.CLAMP)
-    val paint = Paint()
+    var blurFilter: ImageFilter? = null
+    var paint: Paint? = null
     return try {
+      blurFilter = buildBlurFilter(blurRadiusX, blurRadiusY, FilterTileMode.CLAMP)
+      paint = Paint()
       paint.setAlphaf(effectiveAlpha)
       paint.imageFilter = blurFilter
-      if (blurFilter != null && bounds != null && bounds.isValid) {
-        val blurPad = max(blurRadiusX, blurRadiusY).coerceAtMost(MAX_BLUR_SIGMA) * 3f
-        markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, blurPad)
+      val priorSave = activeCanvas.saveLayer(Canvas.SaveLayerRec(bounds = rect, paint = paint))
+      if (blurFilter != null && graphicsLayerStack.isEmpty()) {
+        val localPadX = blurRadiusX.coerceIn(0f, MAX_BLUR_SIGMA) * 3f
+        val localPadY = blurRadiusY.coerceIn(0f, MAX_BLUR_SIGMA) * 3f
+        val m = rootSurface.canvas.localToDeviceAsMatrix33.mat
+        val rawX = abs(m[0]) * localPadX + abs(m[1]) * localPadY
+        val rawY = abs(m[3]) * localPadX + abs(m[4]) * localPadY
+        val devPadX = if (rawX.isFinite()) rawX else width.toFloat()
+        val devPadY = if (rawY.isFinite()) rawY else height.toFloat()
+        rootBlurPadStack.addLast(BlurPadEntry(rootSurface.canvas.saveCount, devPadX, devPadY))
       }
-      activeCanvas.saveLayer(Canvas.SaveLayerRec(bounds = rect, paint = paint))
+      priorSave - rootSaveOffset
     } finally {
-      paint.close()
+      paint?.close()
       blurFilter?.close()
     }
   }
@@ -365,17 +391,13 @@ private constructor(
     val frame = graphicsLayerStack.removeLastOrNull() ?: return
     try {
       if (frame.isValid) {
-        val dirty =
-          compositeGraphicsLayer(
-            activeCanvas,
-            frame.surface,
-            frame.width,
-            frame.height,
-            frame.attributes,
-            width,
-            height,
-          )
-        if (graphicsLayerStack.isEmpty()) {
+        val isRoot = graphicsLayerStack.isEmpty()
+        val blurPadX =
+          if (isRoot) rootBlurPadStack.sumOf { it.devPadX.toDouble() }.toFloat() else 0f
+        val blurPadY =
+          if (isRoot) rootBlurPadStack.sumOf { it.devPadY.toDouble() }.toFloat() else 0f
+        val dirty = compositeGraphicsLayer(activeCanvas, frame, width, height, blurPadX, blurPadY)
+        if (isRoot) {
           mergeDirtyDeviceRect(dirty)
         }
       }
@@ -419,20 +441,12 @@ private constructor(
     return GraphicsLayer(id, zIndex, bounds, region.width, region.height, hash, pixels)
   }
 
-  /** Encodes the full root surface as an in-memory PNG byte array. */
-  fun encodePng(): ByteArray {
-    checkNotClosed()
-    return rootSurface.makeImageSnapshot().use { image ->
-      val data = checkNotNull(image.encodeToData(EncodedImageFormat.PNG)) { "PNG encoding failed" }
-      data.use { it.bytes }
-    }
-  }
-
   /** Idempotently disposes the root surface, any active offscreen layers, and owned paths. */
   override fun close() {
     if (closed) return
     closed = true
     closeGraphicsLayerStack()
+    rootBlurPadStack.clear()
     rootSurface.close()
     if (ownsPaths) {
       paths.close()
@@ -452,22 +466,39 @@ private constructor(
   ) {
     if (graphicsLayerStack.isNotEmpty()) return
     val pad = if (localPad.isFinite() && localPad > 0f) localPad else 0f
+    var blurPadX = 0f
+    var blurPadY = 0f
+    for (entry in rootBlurPadStack) {
+      blurPadX += entry.devPadX
+      blurPadY += entry.devPadY
+    }
     val rect =
       mapLocalBoundsToDevice(
         activeCanvas.localToDeviceAsMatrix33,
-        left - pad,
-        top - pad,
-        right + pad,
-        bottom + pad,
+        Rect.makeLTRB(left - pad, top - pad, right + pad, bottom + pad),
         width,
         height,
+        blurPadX,
+        blurPadY,
       )
     mergeDirtyDeviceRect(rect)
+  }
+
+  internal fun markDirtyFull() {
+    if (graphicsLayerStack.isEmpty()) {
+      mergeDirtyDeviceRect(PixelRect(0, 0, width, height))
+    }
   }
 
   internal fun mergeDirtyDeviceRect(rect: PixelRect?) {
     if (rect == null || rect.isEmpty) return
     dirtyBounds = dirtyBounds?.union(rect) ?: rect
+  }
+
+  private fun popBlurPadsAbove(currentSaveCount: Int) {
+    while (rootBlurPadStack.isNotEmpty() && rootBlurPadStack.last().saveCount > currentSaveCount) {
+      rootBlurPadStack.removeLast()
+    }
   }
 
   private fun closeGraphicsLayerStack() {
@@ -500,33 +531,40 @@ internal fun allFinite(vararg values: Float): Boolean = values.all { it.isFinite
 
 internal fun mapLocalBoundsToDevice(
   matrix: Matrix33,
-  left: Float,
-  top: Float,
-  right: Float,
-  bottom: Float,
+  localBounds: Rect,
   surfaceWidth: Int,
   surfaceHeight: Int,
+  extraDevicePadX: Float = 0f,
+  extraDevicePadY: Float = 0f,
 ): PixelRect? {
-  if (!allFinite(left, top, right, bottom)) return null
+  val l = localBounds.left
+  val t = localBounds.top
+  val r = localBounds.right
+  val b = localBounds.bottom
+  if (!allFinite(l, t, r, b)) return null
   val m = matrix.mat
   val xs =
     floatArrayOf(
-      m[0] * left + m[1] * top + m[2],
-      m[0] * right + m[1] * top + m[2],
-      m[0] * left + m[1] * bottom + m[2],
-      m[0] * right + m[1] * bottom + m[2],
+      m[0] * l + m[1] * t + m[2],
+      m[0] * r + m[1] * t + m[2],
+      m[0] * l + m[1] * b + m[2],
+      m[0] * r + m[1] * b + m[2],
     )
   val ys =
     floatArrayOf(
-      m[3] * left + m[4] * top + m[5],
-      m[3] * right + m[4] * top + m[5],
-      m[3] * left + m[4] * bottom + m[5],
-      m[3] * right + m[4] * bottom + m[5],
+      m[3] * l + m[4] * t + m[5],
+      m[3] * r + m[4] * t + m[5],
+      m[3] * l + m[4] * b + m[5],
+      m[3] * r + m[4] * b + m[5],
     )
   if (xs.any { !it.isFinite() } || ys.any { !it.isFinite() }) return null
-  val minX = floor(xs.min().toDouble() - 1.0).toInt().coerceIn(0, surfaceWidth)
-  val minY = floor(ys.min().toDouble() - 1.0).toInt().coerceIn(0, surfaceHeight)
-  val maxX = ceil(xs.max().toDouble() + 1.0).toInt().coerceIn(0, surfaceWidth)
-  val maxY = ceil(ys.max().toDouble() + 1.0).toInt().coerceIn(0, surfaceHeight)
+  val padX =
+    if (extraDevicePadX.isFinite() && extraDevicePadX > 0f) extraDevicePadX.toDouble() else 0.0
+  val padY =
+    if (extraDevicePadY.isFinite() && extraDevicePadY > 0f) extraDevicePadY.toDouble() else 0.0
+  val minX = floor(xs.min().toDouble() - 1.0 - padX).toInt().coerceIn(0, surfaceWidth)
+  val minY = floor(ys.min().toDouble() - 1.0 - padY).toInt().coerceIn(0, surfaceHeight)
+  val maxX = ceil(xs.max().toDouble() + 1.0 + padX).toInt().coerceIn(0, surfaceWidth)
+  val maxY = ceil(ys.max().toDouble() + 1.0 + padY).toInt().coerceIn(0, surfaceHeight)
   return if (minX < maxX && minY < maxY) PixelRect(minX, minY, maxX, maxY) else null
 }

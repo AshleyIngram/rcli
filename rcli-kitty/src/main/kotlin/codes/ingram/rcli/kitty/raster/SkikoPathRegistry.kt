@@ -28,7 +28,9 @@ class SkikoPathRegistry : AutoCloseable {
 
   /**
    * Parses RemoteCompose [PathData] floats and stores the compiled path under [id], closing any
-   * previously stored path for [id]. Returns `false` if [data] is empty, oversized, or malformed.
+   * previously stored path for [id]. [winding] follows `RcPathFillType` (`0` = Winding, `1` =
+   * EvenOdd, `2` = InverseEvenOdd, `3` = InverseWinding). Returns `false` if [data] is empty,
+   * oversized, or malformed.
    */
   fun put(id: Int, data: FloatArray, winding: Int = 0): Boolean {
     checkNotClosed()
@@ -83,14 +85,6 @@ class SkikoPathRegistry : AutoCloseable {
   fun contains(id: Int): Boolean {
     checkNotClosed()
     return id in paths
-  }
-
-  /** Removes and disposes the path stored under [id], returning `true` if one existed. */
-  fun remove(id: Int): Boolean {
-    checkNotClosed()
-    val old = paths.remove(id) ?: return false
-    old.close()
-    return true
   }
 
   /** Disposes and removes all stored paths. */

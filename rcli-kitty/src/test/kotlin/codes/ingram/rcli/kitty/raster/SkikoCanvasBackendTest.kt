@@ -56,7 +56,6 @@ class SkikoCanvasBackendTest {
     assertThrows<IllegalStateException> { backend.clipRect(0f, 0f, 4f, 4f) }
     assertThrows<IllegalStateException> { backend.drawRect(0f, 0f, 4f, 4f, PaintState.DEFAULT) }
     assertThrows<IllegalStateException> { backend.readRgbaRegion() }
-    assertThrows<IllegalStateException> { backend.encodePng() }
 
     sharedPaths.close()
     sharedPaths.close()
@@ -130,6 +129,48 @@ class SkikoCanvasBackendTest {
       assertThat(rgbaAt(pixels, 6, 0, 0)).isEqualTo(listOf(0x11, 0x22, 0x33, 0xFF))
       assertThat(rgbaAt(pixels, 6, 5, 5)).isEqualTo(listOf(0x11, 0x22, 0x33, 0xFF))
     }
+  }
+
+  @Test
+  fun clear_afterRootLevelClips_resetsClipClearsFullSurfaceAndAllowsUnclippedDraws() {
+    SkikoCanvasBackend(32, 32).use { backend ->
+      val red = fillPaint(0xFFFF0000.toInt())
+      val green = fillPaint(0xFF00FF00.toInt())
+
+      // Root-level clipRect without enclosing save(): clear(0) must still clear entire surface.
+      backend.drawRect(0f, 0f, 32f, 32f, red)
+      backend.clipRect(0f, 0f, 6f, 6f)
+      assertThat(backend.saveCount).isEqualTo(1)
+      backend.clear(0)
+      assertThat(backend.dirtyBounds).isNull()
+      assertThat(backend.saveCount).isEqualTo(1)
+      assertThat(backend.readRgbaRegion().all { it == 0.toByte() }).isTrue()
+
+      // Subsequent draw outside the old root clip must succeed unclipped.
+      backend.drawRect(16f, 16f, 28f, 28f, green)
+      assertThat(rgbaAt(backend.readRgbaRegion(), 32, 22, 22)).isEqualTo(listOf(0, 255, 0, 255))
+
+      // Root-level clipRoundRect and clipPath must also be reset by clear().
+      backend.clipRoundRect(0f, 0f, 6f, 6f, CornerRadii(2f, 2f, 2f, 2f))
+      backend.clear(0)
+      backend.drawRect(16f, 16f, 28f, 28f, red)
+      assertThat(rgbaAt(backend.readRgbaRegion(), 32, 22, 22)).isEqualTo(listOf(255, 0, 0, 255))
+
+      backend.paths.put(1, horizontalLinePath(0f, 0f, 4f))
+      backend.clipPath(1)
+      backend.clear(0)
+      backend.drawRect(16f, 16f, 28f, 28f, green)
+      assertThat(rgbaAt(backend.readRgbaRegion(), 32, 22, 22)).isEqualTo(listOf(0, 255, 0, 255))
+    }
+  }
+
+  @Test
+  fun pixelRectIntersect_overlappingDisjointAndEmpty_returnsExpectedRegion() {
+    val a = PixelRect(2, 4, 10, 12)
+    val b = PixelRect(6, 2, 14, 10)
+    assertThat(a.intersect(b)).isEqualTo(PixelRect(6, 4, 10, 10))
+    assertThat(a.intersect(PixelRect(10, 4, 16, 12)).isEmpty).isTrue()
+    assertThat(a.intersect(PixelRect(0, 0, 0, 0)).isEmpty).isTrue()
   }
 
   @Test
@@ -412,11 +453,24 @@ class SkikoCanvasBackendTest {
       backend.drawBitmap(bmp, dst = FloatRect(4f, 4f, 2f, 2f))
       backend.drawBitmap(bmp, dst = FloatRect(Float.NaN, 0f, 4f, 4f))
       assertThat(backend.readRgbaRegion().all { it == 0.toByte() }).isTrue()
+
+      // Transparent paint.color must NOT hide bitmap pixels; only paint.alpha modulates bitmap.
+      val transparentColorPaint = PaintState(color = 0x00000000, alpha = 1f)
+      backend.drawBitmap(bmp, dst = FloatRect(0f, 0f, 4f, 4f), paint = transparentColorPaint)
+      assertThat(rgbaAt(backend.readRgbaRegion(), 8, 0, 0)).isEqualTo(listOf(255, 0, 0, 255))
+
+      backend.clear(0)
+      backend.drawBitmap(
+        bmp,
+        dst = FloatRect(0f, 0f, 4f, 4f),
+        paint = PaintState(color = 0x00000000, alpha = 0.5f),
+      )
+      assertThat(abs(rgbaAt(backend.readRgbaRegion(), 8, 0, 0)[3] - 128)).isAtMost(2)
     }
   }
 
   @Test
-  fun toGraphicsLayerAndEncodePng_renderedRegion_producesHashedLayerAndValidPng() {
+  fun toGraphicsLayer_renderedRegion_producesHashedLayerAndDetectsChanges() {
     SkikoCanvasBackend(16, 16).use { backend ->
       backend.drawRect(2f, 2f, 10f, 10f, fillPaint(0xFFFF0000.toInt()))
       val layer1 = backend.toGraphicsLayer(7, -1, CellRect(0, 0, 2, 1), PixelRect(0, 0, 12, 12))
@@ -428,11 +482,6 @@ class SkikoCanvasBackendTest {
       backend.drawRect(2f, 2f, 10f, 10f, fillPaint(0xFF0000FF.toInt()))
       val layer2 = backend.toGraphicsLayer(7, -1, CellRect(0, 0, 2, 1), PixelRect(0, 0, 12, 12))
       assertThat(layer2.contentHash).isNotEqualTo(layer1.contentHash)
-
-      val png = backend.encodePng()
-      assertThat(png.size).isGreaterThan(16)
-      assertThat(png.copyOfRange(0, 8).toList())
-        .isEqualTo(listOf(-119, 80, 78, 71, 13, 10, 26, 10).map { it.toByte() })
     }
   }
 
@@ -449,32 +498,62 @@ class SkikoCanvasBackendTest {
   }
 
   @Test
-  fun drawTextAndTextOnPath_unpairedSurrogatesAndPathLayout_rendersSafelyWithoutCrash() {
+  fun drawTextAndTextOnPath_unpairedSurrogatesAndMultiContour_rendersInkAndMatchesReplacement() {
     val textPaint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 14f)
-    SkikoCanvasBackend(64, 24).use { bad ->
-      SkikoCanvasBackend(64, 24).use { replacement ->
+    SkikoCanvasBackend(80, 32).use { bad ->
+      SkikoCanvasBackend(80, 32).use { replacement ->
         bad.drawText("A\uD800B", 4f, 18f, textPaint)
         replacement.drawText("A\uFFFDB", 4f, 18f, textPaint)
-        assertThat(bad.readRgbaRegion()).isEqualTo(replacement.readRgbaRegion())
+        val badBytes = bad.readRgbaRegion()
+        assertThat(badBytes.any { it != 0.toByte() }).isTrue()
+        assertThat(badBytes).isEqualTo(replacement.readRgbaRegion())
 
         bad.clear(0)
         replacement.clear(0)
         bad.drawText("A\uDC00\uD800B", 4f, 18f, textPaint)
         replacement.drawText("A\uFFFD\uFFFDB", 4f, 18f, textPaint)
-        assertThat(bad.readRgbaRegion()).isEqualTo(replacement.readRgbaRegion())
+        val reversedBytes = bad.readRgbaRegion()
+        assertThat(reversedBytes.any { it != 0.toByte() }).isTrue()
+        assertThat(reversedBytes).isEqualTo(replacement.readRgbaRegion())
 
-        // Valid emoji and negative controls (textSize = 0f, non-finite coords).
+        // Valid emoji surrogate pair renders/measures cleanly without replacing code points.
         bad.clear(0)
         bad.drawText("\uD83D\uDE00", 4f, 18f, textPaint)
+        assertThat(bad.dirtyBounds).isNotNull()
+
+        // Negative controls: textSize = 0f and non-finite coordinates produce no pixels.
         bad.clear(0)
         bad.drawText("Hi", 4f, 18f, textPaint.copy(textSize = 0f))
         bad.drawText("Hi", Float.NaN, 18f, textPaint)
         assertThat(bad.readRgbaRegion().all { it == 0.toByte() }).isTrue()
 
-        // drawTextOnPath along horizontal line (including unpaired surrogate safety).
-        bad.paths.put(1, horizontalLinePath(4f, 16f, 60f))
+        // drawTextOnPath unpaired surrogate matches U+FFFD byte-for-byte with non-zero ink.
+        bad.paths.put(1, horizontalLinePath(4f, 18f, 76f))
+        replacement.paths.put(1, horizontalLinePath(4f, 18f, 76f))
+        bad.clear(0)
+        replacement.clear(0)
         bad.drawTextOnPath("Hi\uD800", pathId = 1, hOffset = 0f, vOffset = 0f, paint = textPaint)
-        assertThat(bad.dirtyBounds).isNotNull()
+        replacement.drawTextOnPath(
+          "Hi\uFFFD",
+          pathId = 1,
+          hOffset = 0f,
+          vOffset = 0f,
+          paint = textPaint,
+        )
+        val onPathBytes = bad.readRgbaRegion()
+        assertThat(onPathBytes.any { it != 0.toByte() }).isTrue()
+        assertThat(onPathBytes).isEqualTo(replacement.readRgbaRegion())
+
+        // Multi-contour path: short contour 0 (10px) + contour 1 (60px) at y=28 draws glyphs on
+        // y=28.
+        val twoContours =
+          horizontalLinePath(4f, 10f, 14f).dropLast(1).toFloatArray() +
+            horizontalLinePath(4f, 28f, 64f)
+        bad.clear(0)
+        bad.paths.put(2, twoContours)
+        bad.drawTextOnPath("ABCDEF", pathId = 2, hOffset = 0f, vOffset = 0f, paint = textPaint)
+        val lowerHalf = bad.readRgbaRegion(PixelRect(0, 16, 80, 32))
+        assertThat(lowerHalf.any { it != 0.toByte() }).isTrue()
 
         // Negative controls: missing path ID and non-finite offset.
         bad.clear(0)

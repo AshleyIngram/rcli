@@ -1,0 +1,200 @@
+package codes.ingram.rcli.kitty.raster
+
+import androidx.compose.remote.core.operations.paint.PaintPathEffects
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import org.jetbrains.skia.Path
+import org.jetbrains.skia.PathEffect
+
+internal const val MIN_EFFECT_SCALAR: Float = 1e-3f
+internal const val MAX_DIRTY_PAD: Double = 1e9
+
+private const val MAX_DASH_INTERVALS: Int = 1_000
+private const val MAX_PATH_EFFECT_DEPTH: Int = 8
+
+private val PATH_DASH_STYLES: Array<PathEffect.Style> =
+  arrayOf(PathEffect.Style.TRANSLATE, PathEffect.Style.ROTATE, PathEffect.Style.MORPH)
+
+private data class ParsedPathEffect(val effect: PathEffect?, val nextOffset: Int)
+
+private data class MeasuredEffectPad(val pad: Float, val nextOffset: Int)
+
+internal fun buildPathEffect(data: List<Float>, pathResolver: (Int) -> Path?): PathEffect? =
+  parsePathEffect(data, offset = 0, depth = 0, pathResolver)?.effect
+
+internal fun pathEffectPad(data: List<Float>?, pathResolver: (Int) -> Path?): Float {
+  if (data == null || data.isEmpty()) return 0f
+  return measurePathEffectPad(data, offset = 0, depth = 0, pathResolver)?.pad ?: 0f
+}
+
+private fun parsePathEffect(
+  data: List<Float>,
+  offset: Int,
+  depth: Int,
+  pathResolver: (Int) -> Path?,
+): ParsedPathEffect? {
+  if (offset !in data.indices || depth > MAX_PATH_EFFECT_DEPTH) return null
+  return when (java.lang.Float.floatToRawIntBits(data[offset])) {
+    PaintPathEffects.DASH -> parseDashEffect(data, offset)
+    PaintPathEffects.DISCRETE_PATH -> parseDiscreteEffect(data, offset)
+    PaintPathEffects.PATH_DASH -> parsePathDashEffect(data, offset, pathResolver)
+    PaintPathEffects.SUM -> parseCombinedEffect(data, offset, depth, isSum = true, pathResolver)
+    PaintPathEffects.COMPOSE ->
+      parseCombinedEffect(data, offset, depth, isSum = false, pathResolver)
+    else -> null
+  }
+}
+
+private fun parseDashEffect(data: List<Float>, offset: Int): ParsedPathEffect? {
+  if (offset + 3 > data.size) return null
+  val phase = data[offset + 1]
+  val count = java.lang.Float.floatToRawIntBits(data[offset + 2])
+  if (count !in 0..MAX_DASH_INTERVALS || offset + 3 + count > data.size) return null
+  val intervals = FloatArray(count) { data[offset + 3 + it] }
+  val effect = if (isValidDash(intervals, phase)) PathEffect.makeDash(intervals, phase) else null
+  return ParsedPathEffect(effect, offset + 3 + count)
+}
+
+private fun isValidDash(intervals: FloatArray, phase: Float): Boolean {
+  if (intervals.size < 2 || intervals.size % 2 != 0 || !phase.isFinite()) return false
+  var floatSum = 0f
+  for (v in intervals) {
+    if (!v.isFinite() || v < 0f) return false
+    floatSum += v
+    if (!floatSum.isFinite()) return false
+  }
+  return floatSum > MIN_EFFECT_SCALAR
+}
+
+private fun parseDiscreteEffect(data: List<Float>, offset: Int): ParsedPathEffect? {
+  if (offset + 3 > data.size) return null
+  val segLen = data[offset + 1]
+  val dev = data[offset + 2]
+  val valid = allFinite(segLen, dev) && segLen > MIN_EFFECT_SCALAR && dev >= 0f
+  val effect = if (valid) PathEffect.makeDiscrete(segLen, dev, 0) else null
+  return ParsedPathEffect(effect, offset + 3)
+}
+
+private fun parsePathDashEffect(
+  data: List<Float>,
+  offset: Int,
+  pathResolver: (Int) -> Path?,
+): ParsedPathEffect? {
+  if (offset + 5 > data.size) return null
+  val shapeId = java.lang.Float.floatToRawIntBits(data[offset + 1])
+  val advance = data[offset + 2]
+  val phase = data[offset + 3]
+  val styleCode = java.lang.Float.floatToRawIntBits(data[offset + 4])
+  val shape = pathResolver(shapeId)
+  val valid =
+    shape != null && !shape.isEmpty && allFinite(advance, phase) && advance > MIN_EFFECT_SCALAR
+  val effect =
+    if (valid) {
+      val style = PATH_DASH_STYLES.getOrElse(styleCode) { PathEffect.Style.TRANSLATE }
+      PathEffect.makePath1D(shape, advance, phase, style)
+    } else {
+      null
+    }
+  return ParsedPathEffect(effect, offset + 5)
+}
+
+private fun parseCombinedEffect(
+  data: List<Float>,
+  offset: Int,
+  depth: Int,
+  isSum: Boolean,
+  pathResolver: (Int) -> Path?,
+): ParsedPathEffect? {
+  var e1: PathEffect? = null
+  var e2: PathEffect? = null
+  try {
+    val first = parsePathEffect(data, offset + 1, depth + 1, pathResolver) ?: return null
+    e1 = first.effect
+    val second = parsePathEffect(data, first.nextOffset, depth + 1, pathResolver) ?: return null
+    e2 = second.effect
+    val combined =
+      if (e1 != null && e2 != null) {
+        if (isSum) e1.makeSum(e2) else e1.makeCompose(e2)
+      } else {
+        null
+      }
+    return ParsedPathEffect(combined, second.nextOffset)
+  } finally {
+    e2?.close()
+    e1?.close()
+  }
+}
+
+private fun measurePathEffectPad(
+  data: List<Float>,
+  offset: Int,
+  depth: Int,
+  pathResolver: (Int) -> Path?,
+): MeasuredEffectPad? {
+  if (offset !in data.indices || depth > MAX_PATH_EFFECT_DEPTH) return null
+  return when (java.lang.Float.floatToRawIntBits(data[offset])) {
+    PaintPathEffects.DASH -> measureDashPad(data, offset)
+    PaintPathEffects.DISCRETE_PATH -> measureDiscretePad(data, offset)
+    PaintPathEffects.PATH_DASH -> measurePathDashPad(data, offset, pathResolver)
+    PaintPathEffects.SUM,
+    PaintPathEffects.COMPOSE -> measureCombinedPad(data, offset, depth, pathResolver)
+    else -> null
+  }
+}
+
+private fun measureDashPad(data: List<Float>, offset: Int): MeasuredEffectPad? {
+  if (offset + 3 > data.size) return null
+  val count = java.lang.Float.floatToRawIntBits(data[offset + 2])
+  if (count !in 0..MAX_DASH_INTERVALS || offset + 3 + count > data.size) return null
+  return MeasuredEffectPad(0f, offset + 3 + count)
+}
+
+private fun measureDiscretePad(data: List<Float>, offset: Int): MeasuredEffectPad? {
+  if (offset + 3 > data.size) return null
+  val segLen = data[offset + 1]
+  val dev = data[offset + 2]
+  val pad =
+    if (allFinite(segLen, dev) && segLen > MIN_EFFECT_SCALAR && dev > 0f) {
+      dev.toDouble().coerceAtMost(MAX_DIRTY_PAD).toFloat()
+    } else {
+      0f
+    }
+  return MeasuredEffectPad(pad, offset + 3)
+}
+
+private fun measureCombinedPad(
+  data: List<Float>,
+  offset: Int,
+  depth: Int,
+  pathResolver: (Int) -> Path?,
+): MeasuredEffectPad? {
+  val first = measurePathEffectPad(data, offset + 1, depth + 1, pathResolver) ?: return null
+  val second = measurePathEffectPad(data, first.nextOffset, depth + 1, pathResolver) ?: return null
+  val sum = (first.pad.toDouble() + second.pad.toDouble()).coerceAtMost(MAX_DIRTY_PAD).toFloat()
+  return MeasuredEffectPad(sum, second.nextOffset)
+}
+
+private fun measurePathDashPad(
+  data: List<Float>,
+  offset: Int,
+  pathResolver: (Int) -> Path?,
+): MeasuredEffectPad? {
+  if (offset + 5 > data.size) return null
+  val shapeId = java.lang.Float.floatToRawIntBits(data[offset + 1])
+  val advance = data[offset + 2]
+  val phase = data[offset + 3]
+  val shape = pathResolver(shapeId)
+  val validAdvance = allFinite(advance, phase) && advance > MIN_EFFECT_SCALAR
+  val pad =
+    if (shape != null && !shape.isEmpty && validAdvance) {
+      val b = shape.bounds
+      val maxX = max(abs(b.left), abs(b.right))
+      val maxY = max(abs(b.top), abs(b.bottom))
+      val extent = hypot(maxX.toDouble(), maxY.toDouble())
+      if (extent.isFinite()) extent.coerceAtMost(MAX_DIRTY_PAD).toFloat() else 0f
+    } else {
+      0f
+    }
+  return MeasuredEffectPad(pad, offset + 5)
+}

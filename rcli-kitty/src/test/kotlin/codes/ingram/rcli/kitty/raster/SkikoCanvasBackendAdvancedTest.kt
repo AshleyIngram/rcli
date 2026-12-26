@@ -89,6 +89,22 @@ class SkikoCanvasBackendAdvancedTest {
       assertThat(pixelRgba(invEvenOdd, 24, 0, 0)).isEqualTo(listOf(255, 0, 0, 255))
       assertThat(pixelRgba(invEvenOdd, 24, 12, 12)).isEqualTo(listOf(255, 0, 0, 255))
       assertThat(pixelRgba(invEvenOdd, 24, 5, 12)[3]).isEqualTo(0)
+
+      // Winding 3 = INVERSE_WINDING (fills outside only, leaves both ring and center transparent).
+      backend.clear(0)
+      assertThat(backend.paths.put(5, concentric, winding = 3)).isTrue()
+      backend.drawPath(5, red)
+      val invWinding = backend.readRgbaRegion()
+      assertThat(pixelRgba(invWinding, 24, 0, 0)).isEqualTo(listOf(255, 0, 0, 255))
+      assertThat(pixelRgba(invWinding, 24, 5, 12)[3]).isEqualTo(0)
+      assertThat(pixelRgba(invWinding, 24, 12, 12)[3]).isEqualTo(0)
+
+      // SkikoPathRegistry.clear() disposes stored paths and keeps registry reusable.
+      backend.paths.clear()
+      assertThat(backend.paths.contains(1)).isFalse()
+      assertThat(backend.paths.contains(5)).isFalse()
+      assertThat(backend.paths.put(1, rectPathData(0f, 0f, 4f, 4f))).isTrue()
+      assertThat(backend.paths.contains(1)).isTrue()
     }
   }
 
@@ -378,8 +394,24 @@ class SkikoCanvasBackendAdvancedTest {
       listOf(
         GradientSpec.Linear(listOf(red), null, 0f, 0f, 16f, 0f, 0),
         GradientSpec.Linear(listOf(red, blue), null, 5f, 5f, 5f, 5f, 0),
+        GradientSpec.Linear(listOf(red, blue), null, 0f, 0f, 1e-20f, 0f, 0),
+        GradientSpec.Linear(listOf(red, blue), null, -1.8e38f, 0f, 1.8e38f, 0f, 0),
+        GradientSpec.Linear(listOf(red, blue), null, 0f, 0f, 3.0e38f, 3.0e38f, 0),
         GradientSpec.Radial(listOf(red, blue), null, 8f, 8f, 0f, 0),
+        GradientSpec.Radial(listOf(red, blue), null, 8f, 8f, Float.MIN_VALUE, 0),
         GradientSpec.TwoPointRadial(listOf(red, blue), null, 8f, 8f, 4f, 8f, 8f, 4f, 0),
+        GradientSpec.TwoPointRadial(listOf(red, blue), null, -1e-4f, 0f, 0f, 1e-4f, 0f, 1e-4f, 0),
+        GradientSpec.TwoPointRadial(
+          listOf(red, blue),
+          null,
+          -Float.MAX_VALUE,
+          0f,
+          0f,
+          Float.MAX_VALUE,
+          0f,
+          Float.MAX_VALUE,
+          0,
+        ),
       )
     SkikoCanvasBackend(16, 16).use { backend ->
       for (spec in degenerateSpecs) {
@@ -443,6 +475,15 @@ class SkikoCanvasBackendAdvancedTest {
       backend.drawLine(0f, 8f, 40f, 8f, stroke.copy(pathEffect = composeEncoded.toList()))
       assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
 
+      // PathDash stamps valid shape along path, leaving gaps between stamps.
+      backend.clear(0)
+      backend.paths.put(42, rectPathData(-2f, -2f, 2f, 2f))
+      val pathDash = PaintPathEffects.pathDash(42, 12f, 0f, 0).toList()
+      backend.drawLine(4f, 8f, 36f, 8f, stroke.copy(pathEffect = pathDash))
+      val stamped = backend.readRgbaRegion()
+      assertThat(stamped.any { it != 0.toByte() }).isTrue()
+      assertThat(pixelRgba(stamped, 40, 10, 8)[3]).isEqualTo(0)
+
       // Repeating texture shader tiles the 2x2 checker across the target rect.
       backend.clear(0)
       val textured =
@@ -465,22 +506,8 @@ class SkikoCanvasBackendAdvancedTest {
   }
 
   @Test
-  fun pathEffects_invalidDashIntervalsOrMalformedData_ignoresEffectWithoutCrash() {
+  fun pathEffects_invalidDashIntervalsOrZeroPtrTraps_ignoresEffectWithoutCrash() {
     val dashTag = java.lang.Float.intBitsToFloat(PaintPathEffects.DASH)
-    val invalidPayloads =
-      listOf(
-        emptyList(),
-        listOf(java.lang.Float.intBitsToFloat(99)),
-        listOf(dashTag, 0f), // Truncated.
-        PaintPathEffects.encode(PaintPathEffects.Dash(0f)).toList(), // Empty intervals.
-        PaintPathEffects.encode(PaintPathEffects.Dash(0f, 4f)).toList(), // Odd count.
-        PaintPathEffects.encode(PaintPathEffects.Dash(0f, 0f, 0f)).toList(), // Zero sum.
-        PaintPathEffects.encode(PaintPathEffects.Dash(0f, 4f, -2f)).toList(), // Negative.
-        PaintPathEffects.encode(PaintPathEffects.Dash(0f, Float.NaN, 4f)).toList(),
-        PaintPathEffects.encode(PaintPathEffects.Dash(Float.NaN, 4f, 4f)).toList(),
-        PaintPathEffects.encode(PaintPathEffects.Dash(0f, Float.MAX_VALUE, Float.MAX_VALUE))
-          .toList(),
-      )
     val baseStroke =
       PaintState(
         color = 0xFFFFFFFF.toInt(),
@@ -489,6 +516,28 @@ class SkikoCanvasBackendAdvancedTest {
         antiAlias = false,
       )
     SkikoCanvasBackend(24, 16).use { backend ->
+      backend.paths.put(1, floatArrayOf(PathData.DONE_NAN)) // Empty path -> makePath1D 0L trap.
+      backend.paths.put(2, rectPathData(-2f, -2f, 2f, 2f))
+      val invalidPayloads =
+        listOf(
+          emptyList(),
+          listOf(java.lang.Float.intBitsToFloat(99)),
+          listOf(dashTag, 0f), // Truncated.
+          PaintPathEffects.encode(PaintPathEffects.Dash(0f)).toList(), // Empty intervals.
+          PaintPathEffects.encode(PaintPathEffects.Dash(0f, 4f)).toList(), // Odd count.
+          PaintPathEffects.encode(PaintPathEffects.Dash(0f, 0f, 0f)).toList(), // Zero sum.
+          PaintPathEffects.encode(PaintPathEffects.Dash(0f, Float.MIN_VALUE, Float.MIN_VALUE))
+            .toList(), // Subnormal sum.
+          PaintPathEffects.encode(PaintPathEffects.Dash(0f, 4f, -2f)).toList(), // Negative.
+          PaintPathEffects.encode(PaintPathEffects.Dash(0f, Float.NaN, 4f)).toList(),
+          PaintPathEffects.encode(PaintPathEffects.Dash(Float.NaN, 4f, 4f)).toList(),
+          PaintPathEffects.encode(PaintPathEffects.Dash(0f, Float.MAX_VALUE, Float.MAX_VALUE))
+            .toList(),
+          PaintPathEffects.discrete(1e-5f, 1f).toList(), // Below SK_ScalarNearlyZero.
+          PaintPathEffects.discrete(2.4e-4f, 2f).toList(), // Below SK_ScalarNearlyZero.
+          PaintPathEffects.pathDash(1, 10f, 0f, 0).toList(), // Empty stamp path.
+          PaintPathEffects.pathDash(2, 1e-5f, 0f, 0).toList(), // Tiny advance.
+        )
       for (payload in invalidPayloads) {
         backend.clear(0)
         backend.drawLine(0f, 8f, 24f, 8f, baseStroke.copy(pathEffect = payload))
@@ -565,6 +614,47 @@ class SkikoCanvasBackendAdvancedTest {
         backend.drawMesh2D(bad, whitePaint)
       }
       assertThat(backend.readRgbaRegion().all { it == 0.toByte() }).isTrue()
+    }
+  }
+
+  @Test
+  fun drawMesh2D_uvOverflowAndColorsOnly_rejectsOverflowAndIgnoresTexture() {
+    val whitePaint = PaintState(color = 0xFFFFFFFF.toInt(), antiAlias = false)
+    val solidGreen =
+      DecodedBitmap(
+        2,
+        2,
+        intArrayOf(0xFF00FF00.toInt(), 0xFF00FF00.toInt(), 0xFF00FF00.toInt(), 0xFF00FF00.toInt()),
+      )
+    SkikoCanvasBackend(24, 24).use { backend ->
+      val overflowUvMesh =
+        Mesh2D(
+          vertices = floatArrayOf(0f, 0f, 10f, 0f, 5f, 10f),
+          uvs = floatArrayOf(0f, 0f, 2e38f, 0f, 0f, 2e38f),
+        )
+      backend.drawMesh2D(
+        overflowUvMesh,
+        whitePaint,
+        DrawMesh2D.BLEND_MODULATE,
+        texture = solidGreen,
+      )
+      assertThat(backend.readRgbaRegion().all { it == 0.toByte() }).isTrue()
+      assertThat(backend.dirtyBounds).isNull()
+
+      val redVerts = intArrayOf(0xFFFF0000.toInt(), 0xFFFF0000.toInt(), 0xFFFF0000.toInt())
+      val colorOnlyMesh =
+        Mesh2D(
+          vertices = floatArrayOf(0f, 0f, 24f, 0f, 0f, 24f),
+          uvs = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f),
+          colors = redVerts,
+        )
+      backend.drawMesh2D(
+        colorOnlyMesh,
+        whitePaint,
+        DrawMesh2D.BLEND_COLORS_ONLY,
+        texture = solidGreen,
+      )
+      assertThat(pixelRgba(backend.readRgbaRegion(), 24, 4, 4)).isEqualTo(listOf(255, 0, 0, 255))
     }
   }
 }
