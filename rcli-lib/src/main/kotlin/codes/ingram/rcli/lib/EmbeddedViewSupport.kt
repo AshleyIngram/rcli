@@ -6,7 +6,7 @@ import kotlin.math.nextDown
 
 internal class LoadMutationFrame(val themeGenerationBeforeLoad: Long) {
   val mutatedNames: LinkedHashSet<String> = LinkedHashSet()
-  val staleValuesByName: LinkedHashMap<String, LinkedHashMap<Class<*>, Any>> = LinkedHashMap()
+  var appliedToNewContext: Map<String, Any>? = null
 }
 
 internal class LoadVariableTracker {
@@ -25,13 +25,17 @@ internal class LoadVariableTracker {
     }
   }
 
+  fun markDocumentCallbacksEntered() {
+    val currentFrame = activeLoadFrames.lastOrNull() ?: return
+    if (currentFrame.appliedToNewContext == null) {
+      currentFrame.appliedToNewContext = LinkedHashMap(activeOverrides)
+    }
+  }
+
   fun recordSet(name: String, value: Any) {
-    val previous = activeOverrides.put(name, value)
+    activeOverrides[name] = value
     for (frame in activeLoadFrames) {
       frame.mutatedNames.add(name)
-      if (previous != null) {
-        frame.staleValuesByName.getOrPut(name) { LinkedHashMap() }[previous.javaClass] = previous
-      }
     }
   }
 
@@ -40,23 +44,23 @@ internal class LoadVariableTracker {
     if (removed != null) {
       for (frame in activeLoadFrames) {
         frame.mutatedNames.add(name)
-        frame.staleValuesByName.getOrPut(name) { LinkedHashMap() }[removed.javaClass] = removed
       }
     }
   }
 
   fun reconcileOnto(player: TerminalDocumentPlayer, frame: LoadMutationFrame) {
+    val applied = frame.appliedToNewContext ?: return
     if (frame.mutatedNames.isEmpty()) return
-    // Pass 1: prime-and-clear any variable channels removed or replaced by a different type so
-    // TerminalDocumentPlayer.clearVariableOverride unlocks and restores baselines on the new
-    // context before Pass 2 re-applies active overrides.
-    for (name in frame.mutatedNames) {
-      val staleByType = frame.staleValuesByName[name]
-      if (staleByType != null) {
-        clearStaleOverrides(player, name, activeOverrides[name], staleByType)
+    // Pass 1: prime-and-clear only channels that were actually applied to newContext before
+    // initializeContext callbacks ran and were later removed or replaced with a different type.
+    for ((name, appliedValue) in applied) {
+      val current = activeOverrides[name]
+      if (current == null || current.javaClass != appliedValue.javaClass) {
+        player.setVariableOverride(name, appliedValue)
+        player.clearVariableOverride(name)
       }
     }
-    // Pass 2: re-apply current values for all mutated names onto the newly committed context.
+    // Pass 2: apply current active overrides for all names mutated while this load was active.
     for (name in frame.mutatedNames) {
       val current = activeOverrides[name]
       if (current != null) {
@@ -67,20 +71,6 @@ internal class LoadVariableTracker {
 
   fun clearAll() {
     activeOverrides.clear()
-  }
-
-  private fun clearStaleOverrides(
-    player: TerminalDocumentPlayer,
-    name: String,
-    current: Any?,
-    staleByType: Map<Class<*>, Any>,
-  ) {
-    for ((staleClass, staleValue) in staleByType) {
-      if (current == null || staleClass != current.javaClass) {
-        player.setVariableOverride(name, staleValue)
-        player.clearVariableOverride(name)
-      }
-    }
   }
 }
 

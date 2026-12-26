@@ -160,15 +160,25 @@ internal constructor(
       TerminalDocumentPlayer(
         profile = config.profile,
         clock = config.clock,
-        bitmapLoader = config.bitmapLoader,
+        bitmapLoader =
+          BitmapLoader { encoding, type, width, height, data ->
+            if (closed) {
+              null
+            } else {
+              loadVariableTracker.markDocumentCallbacksEntered()
+              config.bitmapLoader.decode(encoding, type, width, height, data)
+            }
+          },
         onHostAction = { event ->
           if (!closed) {
+            loadVariableTracker.markDocumentCallbacksEntered()
             _hostActions.tryEmit(event)
             config.onHostAction(event)
           }
         },
         onHaptic = { hapticType ->
           if (!closed) {
+            loadVariableTracker.markDocumentCallbacksEntered()
             config.onHaptic(hapticType)
           }
         },
@@ -209,20 +219,33 @@ internal constructor(
         player.setTheme(theme)
       }
       loadVariableTracker.reconcileOnto(player, frame)
-      var syncedMetrics = viewportBeforeLoad.metrics
-      var syncedDocGen = documentGeneration
-      var retries = 0
-      while (!closed && (viewport.metrics != syncedMetrics || documentGeneration != syncedDocGen)) {
-        retries += 1
-        check(retries <= MAX_REENTRANT_RETRIES) {
-          "Viewport reconciliation did not stabilize after $MAX_REENTRANT_RETRIES retries"
+      var playerMutated = false
+      var reconciled = false
+      AutoCloseable {
+        if (playerMutated && !reconciled && !closed) {
+          player.setViewport(viewport.metrics)
         }
-        val targetMetrics = viewport.metrics
-        val genBefore = documentGeneration
-        player.setViewport(targetMetrics)
-        syncedMetrics = targetMetrics
-        syncedDocGen = genBefore
       }
+        .use {
+          var syncedMetrics = viewportBeforeLoad.metrics
+          var syncedDocGen = documentGeneration
+          var retries = 0
+          while (
+            !closed && (viewport.metrics != syncedMetrics || documentGeneration != syncedDocGen)
+          ) {
+            retries += 1
+            check(retries <= MAX_REENTRANT_RETRIES) {
+              "Viewport reconciliation did not stabilize after $MAX_REENTRANT_RETRIES retries"
+            }
+            val targetMetrics = viewport.metrics
+            val genBefore = documentGeneration
+            player.setViewport(targetMetrics)
+            playerMutated = true
+            syncedMetrics = targetMetrics
+            syncedDocGen = genBefore
+          }
+          reconciled = true
+        }
     }
     return report
   }
@@ -458,7 +481,7 @@ internal constructor(
    * Paints one frame and emits its incremental terminal wire diff.
    *
    * If a paint-time callback mutates the viewport or loads a replacement document, re-renders up to
-   * [MAX_REENTRANT_RETRIES] times so the emitted frame matches the active document and viewport.
+   * the maximum retry limit so the emitted frame matches the active document and viewport.
    *
    * @throws IllegalStateException if this view is closed, no document is loaded, or paint-time
    *   re-entrancy does not stabilize within the bounded retry limit.
@@ -469,7 +492,7 @@ internal constructor(
    * Paints one frame and emits a complete terminal wire frame.
    *
    * If a paint-time callback mutates the viewport or loads a replacement document, re-renders up to
-   * [MAX_REENTRANT_RETRIES] times so the emitted frame matches the active document and viewport.
+   * the maximum retry limit so the emitted frame matches the active document and viewport.
    *
    * @throws IllegalStateException if this view is closed, no document is loaded, or paint-time
    *   re-entrancy does not stabilize within the bounded retry limit.
@@ -533,18 +556,21 @@ internal constructor(
     commit: () -> Unit,
   ) {
     var playerMutated = false
+    var stabilized = false
     var committed = false
     AutoCloseable {
       val needsRollback = playerMutated && !committed && !closed
-      if (needsRollback && this.viewport.metrics != targetViewport.metrics) {
+      if (needsRollback && (!stabilized || this.viewport.metrics != targetViewport.metrics)) {
         player.setViewport(this.viewport.metrics)
       }
     }
       .use {
         ensureOpen()
         if (targetViewport == this.viewport) return
+        if (targetViewport.metrics == this.viewport.metrics) {
+          stabilized = true
+        }
         var retries = 0
-        var stabilized = false
         while (!stabilized) {
           ensureOpen()
           val generationBefore = documentGeneration
