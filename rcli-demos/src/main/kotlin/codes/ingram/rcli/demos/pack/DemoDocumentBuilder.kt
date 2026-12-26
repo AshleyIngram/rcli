@@ -3,14 +3,23 @@ package codes.ingram.rcli.demos.pack
 import androidx.compose.remote.core.CoreDocument
 import androidx.compose.remote.core.RcPlatformServices
 import androidx.compose.remote.core.RcProfiles
+import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.focus.FocusManager
 import androidx.compose.remote.core.operations.Header
+import androidx.compose.remote.core.operations.Utils
+import androidx.compose.remote.core.operations.layout.PropertyKeys
 import androidx.compose.remote.core.operations.layout.managers.BoxLayout
+import androidx.compose.remote.core.operations.layout.managers.CoreText
+import androidx.compose.remote.core.operations.layout.modifiers.HostNamedActionOperation
 import androidx.compose.remote.core.operations.layout.modifiers.ShapeType
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression
 import androidx.compose.remote.creation.RemoteComposeContext
 import androidx.compose.remote.creation.RemoteComposeWriter
 import androidx.compose.remote.creation.RemoteComposeWriter.HTag
+import androidx.compose.remote.creation.actions.Action
+import androidx.compose.remote.creation.actions.HostAction
+import androidx.compose.remote.creation.actions.ValueIntegerExpressionChange
 import androidx.compose.remote.creation.modifiers.RecordingModifier
 import androidx.compose.remote.creation.modifiers.RectShape
 import androidx.compose.remote.creation.profile.Profile
@@ -171,4 +180,101 @@ internal fun RemoteComposeContext.drawCenteredArc(
   } else {
     drawArc(left, top, right, bottom, startAngle, sweepAngle)
   }
+}
+
+/** Reactive binary toggle state paired with its state-mutation and host-notification actions. */
+internal data class ToggleBinding(
+  val valueNan: Float,
+  val toggleAction: Action,
+  val hostAction: Action,
+)
+
+/** Marks a component focusable with an initial unfocused property bundle for [componentId]. */
+internal fun RecordingModifier.focusable(componentId: Int): RecordingModifier {
+  val keys = intArrayOf(PropertyKeys.FOCUSED, PropertyKeys.CAN_FOCUS)
+  val values = intArrayOf(FocusManager.FOCUSED_FALSE, FocusManager.CAN_FOCUS_TRUE)
+  return propertyBundle(componentId, -1, keys, values)
+}
+
+/** Looks up the reactive 0/1 focus state of [id] as a float-NaN reference. */
+internal fun RemoteComposeContext.focusState(id: Int): Float {
+  val raw = writer.addPropertyBundleLookup(id, PropertyKeys.FOCUSED, FocusManager.FOCUSED_FALSE)
+  return Utils.asNan(Utils.idFromLong(raw).toInt())
+}
+
+/** Builds a weighted rounded card modifier driven by dynamic [bgId] and [borderId] colors. */
+internal fun dynamicCard(bgId: Short, borderId: Short, componentId: Int = -1): RecordingModifier {
+  val base = mod(componentId).horizontalWeight(1f).fillMaxHeight().backgroundId(bgId)
+  return base.dynamicBorder(1f, 8f, borderId, ShapeType.ROUNDED_RECTANGLE).padding(8, 16, 8, 16)
+}
+
+/** Creates a 0/1 toggle state whose mutation action is ordered before its [HostAction]. */
+internal fun RemoteComposeContext.toggleState(actionName: String): ToggleBinding {
+  val stateLong = addInteger(0)
+  val stateId = Utils.idFromLong(stateLong).toInt()
+  val toggledLong = integerExpression(stateLong, 1L, RemoteComposeWriter.L_XOR)
+  val toggle = ValueIntegerExpressionChange(stateLong, toggledLong)
+  val host = HostAction(actionName, HostNamedActionOperation.INT_TYPE, stateId)
+  return ToggleBinding(Utils.asNan(stateId), toggle, host)
+}
+
+/** Attaches focusability and [ToggleBinding] click actions for [id]. */
+internal fun RecordingModifier.onToggle(id: Int, binding: ToggleBinding): RecordingModifier =
+  focusable(id).onClick(binding.toggleAction, binding.hostAction)
+
+/** Renders dynamic [textId] on the single-line CoreText fast path for Frame-1 updates. */
+internal fun RemoteComposeContext.dynamicText(
+  textId: Int,
+  color: Int,
+  widthPx: Int = 0,
+  bold: Boolean = true,
+  centered: Boolean = false,
+  colorId: Int = -1,
+) {
+  val sized = (if (widthPx > 0) mod().width(widthPx) else mod().fillMaxWidth()).height(16)
+  text(
+    textId,
+    sized,
+    color = color,
+    colorId = colorId,
+    fontSize = FONT_PX,
+    fontWeight = if (bold) 700f else 400f,
+    textAlign = if (centered) CoreText.TEXT_ALIGN_CENTER else CoreText.TEXT_ALIGN_LEFT,
+    maxLines = 1,
+  )
+}
+
+/** Renders a weighted, focusable, clickable card button with a static [label]. */
+internal fun RemoteComposeContext.actionButton(
+  id: Int,
+  label: String,
+  color: Int,
+  action: Action,
+  second: Action? = null,
+) {
+  val base = mod(id).horizontalWeight(1f).fillMaxHeight().card(color).focusable(id)
+  val clicked = if (second != null) base.onClick(action, second) else base.onClick(action)
+  cBox(clicked) { demoText(label, color, bold = true) }
+}
+
+/** Draws a time-animated Braille wave path across [width] and [height] using [waveOp]. */
+internal fun RemoteComposeContext.drawAnimatedWave(
+  width: Float,
+  height: Float,
+  pointCount: Int,
+  waveOp: Float,
+) {
+  val midY = multiply(height, 0.5f)
+  val amp = multiply(height, 0.36f)
+  val mul = AnimatedFloatExpression.MUL
+  val add = AnimatedFloatExpression.ADD
+  var pathId = -1
+  for (step in 0 until pointCount) {
+    val pointX = multiply(width, (step + 0.5f) / pointCount)
+    val phase =
+      floatExpression(RemoteContext.FLOAT_CONTINUOUS_SEC, 2f, mul, step * 8.4f / pointCount, add)
+    val pointY = floatExpression(midY, phase, waveOp, amp, mul, add)
+    if (step == 0) pathId = pathCreate(pointX, pointY) else pathAppendLineTo(pathId, pointX, pointY)
+  }
+  drawPath(pathId)
 }
