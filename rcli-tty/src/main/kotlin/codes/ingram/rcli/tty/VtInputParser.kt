@@ -44,7 +44,7 @@ internal constructor(
 
   /** Whether a bare `ESC` (`0x1B`) byte is awaiting disambiguation or timeout flush. */
   val hasPendingEscape: Boolean
-    get() = state == ST_ESC
+    get() = state == ST_ESC || state == ST_SKIP_ESC_PENDING
 
   /** Feeds a single unsigned byte (`0..255`), appending any completed events to [out]. */
   fun feed(byte: Int, out: MutableList<TerminalEvent>) {
@@ -58,7 +58,8 @@ internal constructor(
       ST_PASTE -> handlePasteByte(byte, out)
       ST_SKIP_OSC -> handleSkipByte(byte, allowBel = true)
       ST_SKIP_STR -> handleSkipByte(byte, allowBel = false)
-      ST_SKIP_ESC -> handleSkipEsc(byte, out)
+      ST_SKIP_ESC,
+      ST_SKIP_ESC_PENDING -> handleSkipEsc(byte, out)
     }
   }
 
@@ -78,14 +79,14 @@ internal constructor(
 
   /** Emits a standalone [KeyCode.Escape] if an unresolved `0x1B` is pending. */
   fun flushPendingEscape(out: MutableList<TerminalEvent>) {
-    if (state != ST_ESC) return
+    if (!hasPendingEscape) return
     state = GROUND
     out.add(keyEvent(KeyCode.Escape))
   }
 
   /** Flushes pending `ESC` or non-empty bracketed paste content on EOF and resets to ground. */
   fun flushEof(out: MutableList<TerminalEvent>) {
-    if (state == ST_ESC) {
+    if (hasPendingEscape) {
       flushPendingEscape(out)
     } else if (state == ST_PASTE) {
       for (i in 0 until pasteMatchLen) appendPasteByte(PASTE_END[i].code)
@@ -184,7 +185,9 @@ internal constructor(
   private fun handleCsiByte(byte: Int, out: MutableList<TerminalEvent>) {
     when {
       byte == ESC -> state = ST_ESC
-      byte == CAN || byte == SUB || byte >= 0x7F -> state = GROUND
+      byte == CAN || byte == SUB -> state = GROUND
+      byte == 0x7F -> Unit
+      byte >= 0x80 -> csiInvalid = true
       byte < 0x20 -> {
         state = GROUND
         handleGround(byte, out)
@@ -282,7 +285,7 @@ internal constructor(
       '\\'.code,
       CAN,
       SUB -> state = GROUND
-      ESC -> state = ST_ESC
+      ESC -> state = ST_SKIP_ESC_PENDING
       else -> handleEsc(byte, out)
     }
   }
@@ -303,6 +306,7 @@ internal constructor(
     private const val ST_SKIP_OSC = 6
     private const val ST_SKIP_STR = 7
     private const val ST_SKIP_ESC = 8
+    private const val ST_SKIP_ESC_PENDING = 9
     private const val BEL = 0x07
     private const val CAN = 0x18
     private const val SUB = 0x1A

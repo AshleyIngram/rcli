@@ -274,37 +274,80 @@ class VtInputParserTest {
   }
 
   @Test
+  fun feed_nearMissPasteOpeners_dispatchToCsiWithoutEnteringPaste() {
+    val csiCalls = mutableListOf<String>()
+    val parser =
+      VtInputParser(
+        maxPasteBytes = VtInputParser.DEFAULT_MAX_PASTE_BYTES,
+        onCsi = { prefix, params, inter, final, _ ->
+          csiCalls.add("$prefix|$params|$inter|$final")
+        },
+        onSs3 = null,
+      )
+    val stream = "\u001B[?200~a\u001B[1200~a\u001B[200;1~a\u001B[200\$~a"
+    val keyA = keyOf(KeyCode.Char('a'.code))
+    assertThat(parser.feed(stream.toByteArray(StandardCharsets.UTF_8)))
+      .containsExactly(keyA, keyA, keyA, keyA)
+      .inOrder()
+    assertThat(csiCalls)
+      .containsExactly("?|200||~", "\u0000|1200||~", "\u0000|200;1||~", "\u0000|200|$|~")
+      .inOrder()
+  }
+
+  @Test
   fun feed_bracketedPasteWithOverlappingEndSentinels_matchesExactSuffix() {
     val parser = VtInputParser()
-    val first = "\u001B[200~\u001B[20\u001B[201~"
-    val second = "\u001B[200~\u001B\u001B[201~"
-    val third = "\u001B[200~\u001B[201x\u001B[201~"
-    val events = parser.feed((first + second + third).toByteArray(StandardCharsets.UTF_8))
-    assertThat(events)
-      .containsExactly(
-        TerminalEvent.Paste("\u001B[20"),
-        TerminalEvent.Paste("\u001B"),
-        TerminalEvent.Paste("\u001B[201x"),
+    val prefixes = listOf("\u001B", "\u001B[", "\u001B[2", "\u001B[20", "\u001B[201", "\u001B[201x")
+    val stream = prefixes.joinToString(separator = "") { "\u001B[200~$it\u001B[201~" }
+    val events = parser.feed(stream.toByteArray(StandardCharsets.UTF_8))
+    assertThat(events).containsExactlyElementsIn(prefixes.map(TerminalEvent::Paste)).inOrder()
+
+    // Overlap hitting maxPasteBytes during partial-prefix flush enforces cap without injection.
+    val capped = VtInputParser(maxPasteBytes = 3)
+    assertThat(
+        capped.feed("\u001B[200~a\u001B[201\u001B[201~z".toByteArray(StandardCharsets.UTF_8)),
       )
+      .containsExactly(TerminalEvent.Paste("a\u001B["), keyOf(KeyCode.Char('z'.code)))
       .inOrder()
   }
 
   @Test
   fun feed_bracketedPasteOverflow_drainsUntilEndWithoutInjectionAndTrimsIncompleteUtf8() {
-    // "ab🚀" is 6 bytes (2 ASCII + 4-byte emoji). Cap at 4 bytes -> "ab" + 2 bytes of 🚀 -> trims
-    // to "ab".
+    // "ab🚀" is 6 bytes (2 ASCII + 4-byte emoji). Cap at 4 bytes -> trims incomplete 🚀 to "ab".
     val parser = VtInputParser(maxPasteBytes = 4)
     val injected = "\u001B[200~ab\uD83D\uDE80rm -rf\r\nq\u001B[201~z"
-    val events = parser.feed(injected.toByteArray(StandardCharsets.UTF_8))
-    assertThat(events)
+    assertThat(parser.feed(injected.toByteArray(StandardCharsets.UTF_8)))
       .containsExactly(TerminalEvent.Paste("ab"), keyOf(KeyCode.Char('z'.code)))
       .inOrder()
 
     // Exact multi-byte boundary: "aé" is 3 bytes; overflow at cap=3 preserves full "aé".
     val exactCapParser = VtInputParser(maxPasteBytes = 3)
-    val exactEvents =
-      exactCapParser.feed("\u001B[200~aéEXTRA\u001B[201~".toByteArray(StandardCharsets.UTF_8))
-    assertThat(exactEvents).containsExactly(TerminalEvent.Paste("aé"))
+    assertThat(
+        exactCapParser.feed("\u001B[200~aéEXTRA\u001B[201~".toByteArray(StandardCharsets.UTF_8)),
+      )
+      .containsExactly(TerminalEvent.Paste("aé"))
+
+    // 2-byte 'é' cut at 1 byte (cap=2) and 3-byte '€' cut at 1 byte (cap=2) & 2 bytes (cap=3).
+    val cap2 = VtInputParser(maxPasteBytes = 2)
+    assertThat(cap2.feed("\u001B[200~aéEXTRA\u001B[201~".toByteArray(StandardCharsets.UTF_8)))
+      .containsExactly(TerminalEvent.Paste("a"))
+    assertThat(cap2.feed("\u001B[200~a€EXTRA\u001B[201~".toByteArray(StandardCharsets.UTF_8)))
+      .containsExactly(TerminalEvent.Paste("a"))
+    assertThat(
+        exactCapParser.feed("\u001B[200~a€EXTRA\u001B[201~".toByteArray(StandardCharsets.UTF_8)),
+      )
+      .containsExactly(TerminalEvent.Paste("a"))
+
+    // Index-0 multi-byte truncation: cap=1 on 2-byte 'é' and 4-byte '🚀' trims to "".
+    val cap1 = VtInputParser(maxPasteBytes = 1)
+    assertThat(
+        cap1.feed(
+          "\u001B[200~é\u001B[201~\u001B[200~\uD83D\uDE80\u001B[201~"
+            .toByteArray(StandardCharsets.UTF_8),
+        ),
+      )
+      .containsExactly(TerminalEvent.Paste(""), TerminalEvent.Paste(""))
+      .inOrder()
   }
 
   @Test
@@ -366,13 +409,56 @@ class VtInputParserTest {
       )
       .inOrder()
 
-    // Repeated ESC inside OSC aborts cleanly into ST_ESC without emitting a spurious first Escape.
+    // Repeated ESC inside OSC enters pending-escape state and flushes to a single Escape.
     val out = mutableListOf<TerminalEvent>()
     out.addAll(parser.feed("\u001B]0;title\u001B\u001B".toByteArray(StandardCharsets.UTF_8)))
     assertThat(out).isEmpty()
     assertThat(parser.hasPendingEscape).isTrue()
     parser.flushPendingEscape(out)
     assertThat(out).containsExactly(keyOf(KeyCode.Escape))
+    assertThat(parser.hasPendingEscape).isFalse()
+  }
+
+  @Test
+  fun feed_controlStringMultiEscTerminators_avoidsPhantomEventsAndHandlesFollowups() {
+    val csiCalls = mutableListOf<String>()
+    val parser =
+      VtInputParser(
+        maxPasteBytes = VtInputParser.DEFAULT_MAX_PASTE_BYTES,
+        onCsi = { prefix, params, inter, final, _ ->
+          csiCalls.add("$prefix|$params|$inter|$final")
+        },
+        onSs3 = null,
+      )
+    val intros = listOf("\u001B]0;t", "\u001BPdcs", "\u001B_apc", "\u001B^pm", "\u001BXsos")
+    val keyK = keyOf(KeyCode.Char('k'.code))
+    for (intro in intros) {
+      assertThat(parser.feed("$intro\u001B\u001B\\k".toByteArray(StandardCharsets.UTF_8)))
+        .containsExactly(keyK)
+      assertThat(parser.feed("$intro\u001B\u001B\u001B\\k".toByteArray(StandardCharsets.UTF_8)))
+        .containsExactly(keyK)
+    }
+
+    // Single trailing ESC stays in ST_SKIP_ESC (not pending) so split ST completes cleanly.
+    val out = mutableListOf<TerminalEvent>()
+    out.addAll(parser.feed("\u001B]0;title\u001B".toByteArray(StandardCharsets.UTF_8)))
+    assertThat(parser.hasPendingEscape).isFalse()
+    parser.flushPendingEscape(out)
+    assertThat(out).isEmpty()
+    assertThat(parser.feed("\\k".toByteArray(StandardCharsets.UTF_8))).containsExactly(keyK)
+
+    // Repeated ESC at EOF flushes a single Escape; followed by [A or x delegates cleanly.
+    out.addAll(parser.feed("\u001B]0;title\u001B\u001B".toByteArray(StandardCharsets.UTF_8)))
+    assertThat(parser.hasPendingEscape).isTrue()
+    parser.flushEof(out)
+    assertThat(out).containsExactly(keyOf(KeyCode.Escape))
+    assertThat(parser.hasPendingEscape).isFalse()
+
+    assertThat(parser.feed("\u001B]0;title\u001B\u001B[A".toByteArray(StandardCharsets.UTF_8)))
+      .isEmpty()
+    assertThat(csiCalls).containsExactly("\u0000|||A")
+    assertThat(parser.feed("\u001B]0;title\u001B\u001Bx".toByteArray(StandardCharsets.UTF_8)))
+      .containsExactly(keyOf(KeyCode.Char('x'.code), KeyModifiers(alt = true)))
   }
 
   @Test
@@ -429,6 +515,61 @@ class VtInputParserTest {
       .inOrder()
     assertThat(csiCalls).containsExactly("5~")
     assertThat(ss3Calls).containsExactly("0:P", "2:Q").inOrder()
+  }
+
+  @Test
+  fun feed_csiDelHighBytesAndSs3Aborts_drainsCsiAndAbortsSs3Cleanly() {
+    val csiCalls = mutableListOf<String>()
+    val ss3Calls = mutableListOf<String>()
+    val parser =
+      VtInputParser(
+        maxPasteBytes = VtInputParser.DEFAULT_MAX_PASTE_BYTES,
+        onCsi = { prefix, params, inter, final, _ ->
+          csiCalls.add("$prefix|$params|$inter|$final")
+        },
+        onSs3 = { final, mod, _ -> ss3Calls.add("$mod:$final") },
+      )
+    val keyK = keyOf(KeyCode.Char('k'.code))
+
+    // 0x7F (DEL) inside CSI is ignored per ECMA-48 without corrupting params or leaking keys.
+    assertThat(parser.feed("\u001B[12\u007F34mk".toByteArray(StandardCharsets.UTF_8)))
+      .containsExactly(keyK)
+    assertThat(csiCalls).containsExactly("\u0000|1234||m")
+    csiCalls.clear()
+
+    // High bytes (>= 0x80) inside CSI invalidate and keep draining until final byte (even >256B).
+    for (bad in intArrayOf(0x80, 0x9B, 0xFF)) {
+      val csi =
+        byteArrayOf(
+          0x1B,
+          '['.code.toByte(),
+          '1'.code.toByte(),
+          bad.toByte(),
+          '3'.code.toByte(),
+          'm'.code.toByte(),
+          'k'.code.toByte(),
+        )
+      assertThat(parser.feed(csi)).containsExactly(keyK)
+    }
+    val overflowPrefix = ("\u001B[" + "1".repeat(258)).toByteArray(StandardCharsets.UTF_8)
+    val overflowTail = "34;5mk".toByteArray(StandardCharsets.UTF_8)
+    assertThat(parser.feed(overflowPrefix + byteArrayOf(0x80.toByte()) + overflowTail))
+      .containsExactly(keyK)
+    assertThat(csiCalls).isEmpty()
+
+    // ST_SS3 aborts cleanly on 0x7F, >= 0x80 (including mid-modifier), SUB, and mid-modifier ESC.
+    for (bad in intArrayOf(0x7F, 0x80, 0x9B, 0xFF, 0x1A)) {
+      val ss3 = byteArrayOf(0x1B, 'O'.code.toByte(), bad.toByte(), 'k'.code.toByte())
+      assertThat(parser.feed(ss3)).containsExactly(keyK)
+    }
+    val midModHigh =
+      byteArrayOf(0x1B, 'O'.code.toByte(), '2'.code.toByte(), 0x80.toByte(), 'k'.code.toByte())
+    assertThat(parser.feed(midModHigh)).containsExactly(keyK)
+    assertThat(parser.feed("\u001BO2\u001Ak".toByteArray(StandardCharsets.UTF_8)))
+      .containsExactly(keyK)
+    assertThat(parser.feed("\u001BO2\u001B[5~".toByteArray(StandardCharsets.UTF_8))).isEmpty()
+    assertThat(ss3Calls).isEmpty()
+    assertThat(csiCalls).containsExactly("\u0000|5||~")
   }
 
   @Test
