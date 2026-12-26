@@ -22,7 +22,7 @@ enum class SpecialKey {
   F12,
 }
 
-/** Terminal-level events emitted by [VtInputParser]. */
+/** Terminal-level events emitted by [VtInputParser] and [InputRouter]. */
 sealed interface TerminalEvent {
   /** Parsed keyboard or pointer input event mapped directly to `:rcli-core`. */
   data class Input(val event: TerminalInputEvent) : TerminalEvent
@@ -61,4 +61,10 @@ sealed interface TerminalEvent {
 
   /** Terminal focus gain (`CSI I`) or focus loss (`CSI O`). */
   data class FocusChanged(val focused: Boolean) : TerminalEvent
+
+  /** External operating-system interrupt signal (`SIGINT`). */
+  data object Interrupt : TerminalEvent
+
+  /** End-of-file reached on the terminal input stream or backend closed. */
+  data object Eof : TerminalEvent
 }
