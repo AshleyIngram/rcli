@@ -13,6 +13,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.Color4f
@@ -47,6 +48,7 @@ private const val FULL_WHITE_ARGB: Int = 0xFFFFFFFF.toInt()
 private const val RGB_MASK: Int = 0x00FFFFFF
 private const val CONICAL_FOCAL_SCALE_BOUND: Float = 8_192f
 private const val SK_CONCENTRIC_EPS: Double = 1e-5
+private const val SK_SCALAR_NEARLY_ZERO: Float = 1f / 4_096f
 
 internal fun Matrix2D.toMatrix33(): Matrix33 = Matrix33(m00, m01, m02, m10, m11, m12, 0f, 0f, 1f)
 
@@ -249,7 +251,21 @@ internal fun buildGradientShader(spec: GradientSpec): Shader? {
   return when (spec) {
     is GradientSpec.Linear -> buildLinearShader(spec, color4fs, positions)
     is GradientSpec.Radial -> buildRadialShader(spec, color4fs, positions)
-    is GradientSpec.TwoPointRadial -> buildConicalShader(spec, color4fs, positions)
+    is GradientSpec.TwoPointRadial ->
+      if (!isValidConicalGeometry(spec)) {
+        Shader.makeColor(colors.last())
+      } else {
+        val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
+        Shader.makeTwoPointConicalGradient(
+          spec.startX,
+          spec.startY,
+          spec.startRadius,
+          spec.endX,
+          spec.endY,
+          spec.endRadius,
+          grad,
+        )
+      }
     is GradientSpec.Sweep ->
       if (!allFinite(spec.centerX, spec.centerY)) {
         Shader.makeColor(colors.last())
@@ -295,29 +311,10 @@ private fun buildRadialShader(
   return Shader.makeRadialGradient(spec.centerX, spec.centerY, spec.radius, grad)
 }
 
-private fun buildConicalShader(
-  spec: GradientSpec.TwoPointRadial,
-  color4fs: Array<Color4f>,
-  positions: FloatArray?,
-): Shader {
-  if (!isValidConicalGeometry(spec)) return Shader.makeColor(spec.colors.last())
-  val grad = Gradient(Gradient.Colors(color4fs, positions, mapTileMode(spec.tileMode)))
-  return Shader.makeTwoPointConicalGradient(
-    spec.startX,
-    spec.startY,
-    spec.startRadius,
-    spec.endX,
-    spec.endY,
-    spec.endRadius,
-    grad,
-  )
-}
-
 private fun isValidConicalGeometry(spec: GradientSpec.TwoPointRadial): Boolean {
   val dx = spec.endX - spec.startX
   val dy = spec.endY - spec.startY
   val dr = spec.endRadius - spec.startRadius
-  val rSum = spec.startRadius + spec.endRadius
   val distF = hypot(dx, dy)
   val distD = hypot(dx.toDouble(), dy.toDouble())
   val drAbsD = abs(spec.endRadius.toDouble() - spec.startRadius.toDouble())
@@ -325,12 +322,26 @@ private fun isValidConicalGeometry(spec: GradientSpec.TwoPointRadial): Boolean {
   val startMag = abs(spec.startX) + abs(spec.startY)
   val endMag = abs(spec.endX) + abs(spec.endY)
   val baseValid =
-    allFinite(spec.startX, spec.startY, spec.startRadius, spec.endX, spec.endY, spec.endRadius) &&
-      spec.startRadius >= 0f &&
-      spec.endRadius >= 0f &&
-      allFinite(dx, dy, dr, rSum, distF, startMag, startMag * 2f, endMag, endMag * 2f) &&
+    allFinite(
+      spec.startX,
+      spec.startY,
+      spec.startRadius,
+      spec.endX,
+      spec.endY,
+      spec.endRadius,
+      dx,
+      dy,
+      dr,
+      spec.startRadius + spec.endRadius,
+      distF,
+      startMag,
+      startMag * 2f,
+      endMag,
+      endMag * 2f,
+    ) &&
+      min(spec.startRadius, spec.endRadius) >= 0f &&
       maxR > MIN_EFFECT_SCALAR &&
-      !(distD <= MIN_EFFECT_SCALAR && drAbsD <= MIN_EFFECT_SCALAR)
+      max(distD, drAbsD) > MIN_EFFECT_SCALAR
   if (!baseValid) return false
   val invMaxR = 1f / maxR
   val concentricValid = allFinite(invMaxR, startMag * invMaxR, endMag * invMaxR)
@@ -338,21 +349,69 @@ private fun isValidConicalGeometry(spec: GradientSpec.TwoPointRadial): Boolean {
   val invDist = 1f / distF
   val maxCoordUnit = max(startMag, endMag) * invDist
   val maxRUnit = maxR * invDist
-  val drUnit = abs(dr) * invDist
+  val r0Div = spec.startRadius / distF
+  val r1Div = spec.endRadius / distF
+  val r0Mul = spec.startRadius * invDist
+  val r1Mul = spec.endRadius * invDist
   val unitValid =
-    allFinite(invDist, maxCoordUnit, maxRUnit, drUnit) &&
-      allFinite(
-        invDist * CONICAL_FOCAL_SCALE_BOUND,
-        maxCoordUnit * CONICAL_FOCAL_SCALE_BOUND,
-        maxRUnit * CONICAL_FOCAL_SCALE_BOUND,
-      )
-  val ratioValid = dr == 0f || allFinite(spec.startRadius / dr, spec.endRadius / dr)
-  val nonConcentricValid = unitValid && ratioValid
-  return if (distD <= MIN_EFFECT_SCALAR) {
-    concentricValid && nonConcentricValid
-  } else {
-    nonConcentricValid
-  }
+    allFinite(
+      invDist,
+      maxCoordUnit,
+      maxRUnit,
+      abs(dr) * invDist,
+      r0Div,
+      r1Div,
+      r0Mul,
+      r1Mul,
+      invDist * CONICAL_FOCAL_SCALE_BOUND,
+      maxCoordUnit * CONICAL_FOCAL_SCALE_BOUND,
+      maxRUnit * CONICAL_FOCAL_SCALE_BOUND,
+    )
+  val focalValid =
+    abs(dr) <= SK_CONCENTRIC_EPS ||
+      (allFinite(spec.startRadius / dr, spec.endRadius / dr) &&
+        abs(dr) > Math.ulp(maxR) &&
+        isValidConicalFocal(r0Div, r1Div, invDist, maxCoordUnit) &&
+        isValidConicalFocal(r0Mul, r1Mul, invDist, maxCoordUnit))
+  return unitValid && focalValid && (distD > MIN_EFFECT_SCALAR || concentricValid)
+}
+
+private fun isValidConicalFocal(
+  r0u: Float,
+  r1u: Float,
+  invDist: Float,
+  maxCoordUnit: Float,
+): Boolean {
+  val drU = r1u - r0u
+  if (drU == 0f) return false
+  val rawFx = r0u / (r0u - r1u)
+  if (!allFinite(r0u, r1u, drU, rawFx, r1u / drU)) return false
+  val swapped = abs(rawFx - 1f) <= SK_SCALAR_NEARLY_ZERO
+  val fx = if (swapped) 0f else rawFx
+  val r1After = if (swapped) r0u else r1u
+  val oneMinusFx = 1f - fx
+  if (abs(oneMinusFx) <= SK_SCALAR_NEARLY_ZERO) return false
+  val r1Norm = r1After / abs(oneMinusFx)
+  val focalOnCircle = abs(1f - r1Norm) <= SK_SCALAR_NEARLY_ZERO
+  val denom = if (focalOnCircle) 1f else r1Norm * r1Norm - 1f
+  val scaleX = if (focalOnCircle) 0.5f else r1Norm / denom
+  val scaleY = if (focalOnCircle) 0.5f else 1f / sqrt(abs(denom))
+  val invOneMinus = invDist / oneMinusFx
+  val totalScaleX = invDist * scaleX
+  val totalScaleY = invDist * scaleY
+  return allFinite(
+    oneMinusFx,
+    r1Norm,
+    denom,
+    scaleX,
+    scaleY,
+    invOneMinus,
+    invOneMinus * scaleX,
+    invOneMinus * scaleY,
+    totalScaleX,
+    totalScaleY,
+    (maxCoordUnit + abs(fx)) * scaleX,
+  ) && totalScaleX != 0f && totalScaleY != 0f
 }
 
 internal fun withResolvedFont(

@@ -245,6 +245,57 @@ class SkikoCanvasBackendDirtyAndEdgeTest {
   }
 
   @Test
+  fun gradients_conicalUnitSpaceRadiusCollapse_fallsBackWithoutNullptr() {
+    val colors = listOf(0xFFFF0000.toInt(), 0xFF0000FF.toInt())
+    fun conical(r0: Float, x1: Float, y1: Float, r1: Float, mode: Int = 0) =
+      GradientSpec.TwoPointRadial(colors, null, 0f, 0f, r0, x1, y1, r1, mode)
+
+    val collapsedSpecs =
+      listOf(
+        // 1-ULP radius difference collapses under float32 division (r0 / d == r1 / d)
+        conical(8190f, 1.999f, 0f, Math.nextUp(8190f)),
+        conical(8190f, 1.4f, 1.4f, Math.nextUp(8190f)),
+        conical(1_000_000f, 1.5f, 0f, Math.nextUp(1_000_000f)),
+        conical(1_000_000f, 0.7f, 0f, Math.nextUp(1_000_000f)),
+        conical(1_000_000f, 3.0f, 0f, Math.nextUp(1_000_000f)),
+        conical(1e30f, 100f, 0f, Math.nextUp(1e30f)),
+        conical(1e30f, 0f, 1e13f, Math.nextUp(1e30f), mode = 2),
+        // Extreme unit-space r1Norm^2 overflow in Skia FocalData::set
+        conical(0f, 1f, 0f, 1e20f),
+        conical(1e20f, 1f, 0f, 0f),
+      )
+    SkikoCanvasBackend(16, 16).use { backend ->
+      for (spec in collapsedSpecs) {
+        backend.clear(0)
+        backend.drawRect(0f, 0f, 16f, 16f, PaintState(gradient = spec))
+        val px = backend.readRgbaRegion()
+        assertThat(alphaAt(px, 16, 8, 8)).isEqualTo(255)
+        // Fallback shader is solid colors.last() (blue).
+        assertThat(px[(8 * 16 + 8) * 4 + 2].toInt() and 0xFF).isEqualTo(255)
+      }
+
+      // Negative control 1: normal non-degenerate conical gradient (r0=2, r1=12, d=4) renders
+      // distinct start (red) and end (blue) pixels instead of solid fallback.
+      backend.clear(0)
+      val normalConical = GradientSpec.TwoPointRadial(colors, null, 4f, 8f, 2f, 8f, 8f, 12f, 0)
+      backend.drawRect(0f, 0f, 16f, 16f, PaintState(gradient = normalConical))
+      val normalPx = backend.readRgbaRegion()
+      assertThat(normalPx[(8 * 16 + 4) * 4].toInt() and 0xFF).isGreaterThan(200)
+      assertThat(normalPx[(8 * 16 + 4) * 4 + 2].toInt() and 0xFF).isLessThan(50)
+      assertThat(normalPx[(15 * 16 + 15) * 4 + 2].toInt() and 0xFF).isGreaterThan(150)
+
+      // Negative control 2: equal-radii strip conical gradient still renders distinct colors.
+      backend.clear(0)
+      val stripConical = GradientSpec.TwoPointRadial(colors, null, 8f, 8f, 4f, 14f, 8f, 4f, 0)
+      backend.drawRect(0f, 0f, 16f, 16f, PaintState(gradient = stripConical))
+      val stripPx = backend.readRgbaRegion()
+      assertThat(stripPx[(8 * 16 + 4) * 4].toInt() and 0xFF).isGreaterThan(200)
+      assertThat(stripPx[(8 * 16 + 4) * 4 + 2].toInt() and 0xFF).isLessThan(50)
+      assertThat(stripPx[(8 * 16 + 14) * 4 + 2].toInt() and 0xFF).isGreaterThan(200)
+    }
+  }
+
+  @Test
   fun pathEffects_extremeDiscreteDeviationComposedWithDash_completesPromptlyWithoutHang() {
     val composed =
       PaintPathEffects.compose(
