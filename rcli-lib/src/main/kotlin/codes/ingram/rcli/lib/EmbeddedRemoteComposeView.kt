@@ -203,6 +203,10 @@ internal constructor(
    */
   public fun loadDocument(bytes: ByteArray): ProfileCompatibilityReport {
     ensureOpen()
+    if (playerViewportTracker.fieldMetrics != viewport.metrics) {
+      reconcilePlayerViewport()
+      ensureOpen()
+    }
     val loadMetrics = playerViewportTracker.fieldMetrics
     val frame = loadVariableTracker.pushFrame(themeGenerationBeforeLoad = themeGeneration)
     val report =
@@ -222,13 +226,7 @@ internal constructor(
         player.setTheme(theme)
       }
       loadVariableTracker.reconcileOnto(player, frame)
-      playerViewportTracker.reconcile(
-        player = player,
-        maxRetries = MAX_REENTRANT_RETRIES,
-        isClosed = { closed },
-        currentMetrics = { viewport.metrics },
-        documentGeneration = { documentGeneration },
-      )
+      reconcilePlayerViewport()
     }
     return report
   }
@@ -247,13 +245,7 @@ internal constructor(
   public fun setViewport(viewport: EmbeddedViewport) {
     ensureOpen()
     if (viewport == this.viewport) {
-      playerViewportTracker.reconcile(
-        player = player,
-        maxRetries = MAX_REENTRANT_RETRIES,
-        isClosed = { closed },
-        currentMetrics = { this.viewport.metrics },
-        documentGeneration = { documentGeneration },
-      )
+      reconcilePlayerViewport()
       return
     }
     val newEmitter = config.emitterFactory.create(viewport)
@@ -350,6 +342,10 @@ internal constructor(
    */
   public fun dispatchKey(event: TerminalInputEvent.Key): Boolean {
     ensureOpen()
+    if (!hasDocument) return false
+    reconcilePlayerViewport()
+    ensureOpen()
+    if (!hasDocument) return false
     return player.dispatchKey(event)
   }
 
@@ -370,10 +366,13 @@ internal constructor(
   ): Boolean {
     ensureOpen()
     if (!hasDocument) return false
+    reconcilePlayerViewport()
+    ensureOpen()
+    if (!hasDocument) return false
 
     val translated = translatePointer(event, viewport, viewportRelative)
     if (translated == null) {
-      return cancelActiveGestureIfNeeded(event)
+      return finishOrCancelPointerGesture(event, translated = null)
     }
 
     return when (event.kind) {
@@ -390,16 +389,8 @@ internal constructor(
       }
       PointerKind.SCROLL -> dispatchPointerScroll(translated)
       PointerKind.MOVE -> if (!pointerActive) false else player.dispatchPointer(translated.event)
-      PointerKind.UP -> dispatchPointerUp(event, translated)
-      PointerKind.CANCEL -> {
-        if (!pointerActive) {
-          false
-        } else {
-          pointerActive = false
-          activeButton = null
-          player.dispatchPointer(translated.event)
-        }
-      }
+      PointerKind.UP,
+      PointerKind.CANCEL -> finishOrCancelPointerGesture(event, translated)
     }
   }
 
@@ -415,13 +406,7 @@ internal constructor(
   public fun renderFrame(): RenderResult {
     ensureOpen()
     check(hasDocument) { "Cannot renderFrame before loadDocument()" }
-    playerViewportTracker.reconcile(
-      player = player,
-      maxRetries = MAX_REENTRANT_RETRIES,
-      isClosed = { closed },
-      currentMetrics = { viewport.metrics },
-      documentGeneration = { documentGeneration },
-    )
+    reconcilePlayerViewport()
     ensureOpen()
     val generation = documentGeneration
     val startViewportGeneration = viewportGeneration
@@ -552,6 +537,16 @@ internal constructor(
     check(!closed) { "EmbeddedRemoteComposeView is closed" }
   }
 
+  private fun reconcilePlayerViewport() {
+    playerViewportTracker.reconcile(
+      player = player,
+      maxRetries = MAX_REENTRANT_RETRIES,
+      isClosed = { closed },
+      currentMetrics = { viewport.metrics },
+      documentGeneration = { documentGeneration },
+    )
+  }
+
   private fun applyViewportUpdate(
     targetViewport: EmbeddedViewport,
     commit: () -> Unit,
@@ -636,52 +631,37 @@ internal constructor(
 
   private fun dispatchPointerScroll(translated: TranslatedPointer): Boolean {
     if (!translated.inBounds) return false
-    val scrollEvent = translated.event
-    if (scrollEvent.scrollDeltaY == 0) return false
-    val baseY = scrollEvent.pixelY ?: viewport.metrics.cellCenterY(scrollEvent.row)
-    val deltaY =
-      -(scrollEvent.scrollDeltaY.toDouble() * viewport.metrics.cellPixelHeight.toDouble()).toFloat()
-    val endY = baseY + deltaY
-    if (!deltaY.isFinite() || !endY.isFinite()) return false
+    if (!hasFiniteScrollDelta(translated.event, viewport.metrics)) return false
     if (pointerActive && !cancelActiveGestureBeforeTransition()) return false
-    return player.dispatchPointer(scrollEvent)
+    return player.dispatchPointer(translated.event)
   }
 
-  private fun dispatchPointerUp(
+  private fun finishOrCancelPointerGesture(
     rawEvent: TerminalInputEvent.Pointer,
-    translated: TranslatedPointer,
+    translated: TranslatedPointer?,
   ): Boolean {
     if (!pointerActive) return false
-    if (rawEvent.button != MouseButton.NONE && rawEvent.button != activeButton) return false
+    val matchesButton = rawEvent.button == MouseButton.NONE || rawEvent.button == activeButton
+    val shouldFinish =
+      rawEvent.kind == PointerKind.CANCEL || (rawEvent.kind == PointerKind.UP && matchesButton)
+    if (!shouldFinish) return false
     pointerActive = false
     activeButton = null
     val forwarded =
-      if (translated.inBounds) {
-        translated.event
-      } else {
-        translated.event.copy(kind = PointerKind.CANCEL)
+      when {
+        translated == null ->
+          TerminalInputEvent.Pointer(
+            kind = PointerKind.CANCEL,
+            col = 0,
+            row = 0,
+            button = rawEvent.button,
+            modifiers = rawEvent.modifiers,
+          )
+        rawEvent.kind == PointerKind.CANCEL -> translated.event
+        translated.inBounds -> translated.event
+        else -> translated.event.copy(kind = PointerKind.CANCEL)
       }
     return player.dispatchPointer(forwarded)
-  }
-
-  private fun cancelActiveGestureIfNeeded(rawEvent: TerminalInputEvent.Pointer): Boolean {
-    if (!pointerActive) return false
-    val shouldCancel =
-      rawEvent.kind == PointerKind.CANCEL ||
-        (rawEvent.kind == PointerKind.UP &&
-          (rawEvent.button == MouseButton.NONE || rawEvent.button == activeButton))
-    if (!shouldCancel) return false
-    pointerActive = false
-    activeButton = null
-    val cancelEvent =
-      TerminalInputEvent.Pointer(
-        kind = PointerKind.CANCEL,
-        col = 0,
-        row = 0,
-        button = rawEvent.button,
-        modifiers = rawEvent.modifiers,
-      )
-    return player.dispatchPointer(cancelEvent)
   }
 
   private companion object {

@@ -262,3 +262,14 @@ internal fun translatePixelAxis(
     if (inBounds && rawLocalPx >= viewportPx) viewportPx.nextDown() else rawLocalPx
   return TranslatedAxis(localPx = clampedLocalPx, inBounds = inBounds)
 }
+
+internal fun hasFiniteScrollDelta(
+  scrollEvent: TerminalInputEvent.Pointer,
+  metrics: TerminalMetrics,
+): Boolean {
+  if (scrollEvent.scrollDeltaY == 0) return false
+  val baseY = scrollEvent.pixelY ?: metrics.cellCenterY(scrollEvent.row)
+  val deltaY = -(scrollEvent.scrollDeltaY.toDouble() * metrics.cellPixelHeight.toDouble()).toFloat()
+  val endY = baseY + deltaY
+  return deltaY.isFinite() && endY.isFinite()
+}
