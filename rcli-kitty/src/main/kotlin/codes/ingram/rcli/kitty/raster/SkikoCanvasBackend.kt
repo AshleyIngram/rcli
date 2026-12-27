@@ -165,6 +165,9 @@ private constructor(
   internal val activeCanvas: Canvas
     get() = graphicsLayerStack.lastOrNull()?.surface?.canvas ?: rootSurface.canvas
 
+  internal val activeDeviceScale: Double
+    get() = effectiveDeviceScale(activeCanvas.localToDeviceAsMatrix33)
+
   private val rootSaveOffset: Int
     get() = if (graphicsLayerStack.isEmpty()) 1 else 0
 
@@ -349,15 +352,14 @@ private constructor(
       paint.imageFilter = blurFilter
       val priorSave = activeCanvas.saveLayer(Canvas.SaveLayerRec(bounds = rect, paint = paint))
       if (blurFilter != null && graphicsLayerStack.isEmpty()) {
-        val localPadX = blurRadiusX.coerceIn(0f, MAX_BLUR_SIGMA) * 3f
-        val localPadY = blurRadiusY.coerceIn(0f, MAX_BLUR_SIGMA) * 3f
-        val m = rootSurface.canvas.localToDeviceAsMatrix33.mat
-        val rawX = abs(m[0]) * localPadX + abs(m[1]) * localPadY
-        val rawY = abs(m[3]) * localPadX + abs(m[4]) * localPadY
-        val maxPad = MAX_DIRTY_PAD.toFloat()
-        val devPadX = if (rawX.isFinite()) rawX.coerceAtMost(maxPad) else maxPad
-        val devPadY = if (rawY.isFinite()) rawY.coerceAtMost(maxPad) else maxPad
-        rootBlurPadStack.addLast(BlurPadEntry(rootSurface.canvas.saveCount, devPadX, devPadY))
+        rootBlurPadStack.addLast(
+          computeSaveLayerBlurEntry(
+            rootSurface.canvas.saveCount,
+            rootSurface.canvas.localToDeviceAsMatrix33.mat,
+            blurRadiusX,
+            blurRadiusY,
+          ),
+        )
       }
       priorSave - rootSaveOffset
     } finally {
@@ -538,6 +540,44 @@ private constructor(
 }
 
 internal fun allFinite(vararg values: Float): Boolean = values.all { it.isFinite() }
+
+private fun computeSaveLayerBlurEntry(
+  saveCount: Int,
+  mat: FloatArray,
+  blurRadiusX: Float,
+  blurRadiusY: Float,
+): BlurPadEntry {
+  val localPadX = blurRadiusX.coerceIn(0f, MAX_BLUR_SIGMA).toDouble() * 3.0 + 1.0
+  val localPadY = blurRadiusY.coerceIn(0f, MAX_BLUR_SIGMA).toDouble() * 3.0 + 1.0
+  val m0 = mat[0].toDouble()
+  val m1 = mat[1].toDouble()
+  val m3 = mat[3].toDouble()
+  val m4 = mat[4].toDouble()
+  val dot = abs(m0 * m1 + m3 * m4)
+  val normSq = m0 * m0 + m1 * m1 + m3 * m3 + m4 * m4
+  val det = abs(m0 * m4 - m1 * m3)
+  val shearedOrSingular =
+    !normSq.isFinite() ||
+      !dot.isFinite() ||
+      !det.isFinite() ||
+      dot > 1e-4 * normSq ||
+      dot > 1e-5 ||
+      det < 1e-4 * normSq
+  val rawX: Double
+  val rawY: Double
+  if (shearedOrSingular) {
+    val maxLocalPad = max(localPadX, localPadY)
+    rawX = (abs(m0) + abs(m1)) * maxLocalPad + 3.0
+    rawY = (abs(m3) + abs(m4)) * maxLocalPad + 3.0
+  } else {
+    rawX = abs(m0) * localPadX + abs(m1) * localPadY + 3.0
+    rawY = abs(m3) * localPadX + abs(m4) * localPadY + 3.0
+  }
+  val maxPad = MAX_DIRTY_PAD.toFloat()
+  val devPadX = if (rawX.isFinite()) rawX.coerceAtMost(MAX_DIRTY_PAD).toFloat() else maxPad
+  val devPadY = if (rawY.isFinite()) rawY.coerceAtMost(MAX_DIRTY_PAD).toFloat() else maxPad
+  return BlurPadEntry(saveCount, devPadX, devPadY)
+}
 
 internal fun mapLocalBoundsToDevice(
   matrix: Matrix33,

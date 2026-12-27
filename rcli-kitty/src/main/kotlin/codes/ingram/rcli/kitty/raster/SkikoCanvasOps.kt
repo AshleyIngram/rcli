@@ -83,7 +83,7 @@ fun SkikoCanvasBackend.drawRect(
 ) {
   checkNotClosed()
   if (!FloatRect(left, top, right, bottom).isValid) return
-  withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawRect(Rect.makeLTRB(left, top, right, bottom), skPaint)
   }
   markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
@@ -103,7 +103,7 @@ fun SkikoCanvasBackend.drawRoundRect(
   if (!FloatRect(left, top, right, bottom).isValid || !allFinite(radiusX, radiusY)) return
   val rrect =
     RRect.makeLTRB(left, top, right, bottom, radiusX.coerceAtLeast(0f), radiusY.coerceAtLeast(0f))
-  withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawRRect(rrect, skPaint)
   }
   markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
@@ -119,7 +119,7 @@ fun SkikoCanvasBackend.drawOval(
 ) {
   checkNotClosed()
   if (!FloatRect(left, top, right, bottom).isValid) return
-  withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawOval(Rect.makeLTRB(left, top, right, bottom), skPaint)
   }
   markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
@@ -134,7 +134,7 @@ fun SkikoCanvasBackend.drawCircle(
 ) {
   checkNotClosed()
   if (!allFinite(centerX, centerY, radius) || radius <= 0f) return
-  withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawCircle(centerX, centerY, radius, skPaint)
   }
   markDirtyLocalRect(
@@ -156,7 +156,7 @@ fun SkikoCanvasBackend.drawArc(
 ) {
   checkNotClosed()
   if (!bounds.isValid || !allFinite(startAngle, sweepAngle) || sweepAngle == 0f) return
-  withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawArc(
       bounds.left,
       bounds.top,
@@ -181,7 +181,7 @@ fun SkikoCanvasBackend.drawLine(
 ) {
   checkNotClosed()
   if (!allFinite(x1, y1, x2, y2)) return
-  withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawLine(x1, y1, x2, y2, skPaint)
   }
   val pad = max(1f, drawPad(paint, forceStroke = true))
@@ -270,7 +270,13 @@ fun SkikoCanvasBackend.drawMesh2D(
     val texCoords = scaledTexCoords?.takeIf { textureShader != null }
     val vertexBlend =
       resolveMeshBlendMode(textureShader != null, validated.colors != null, blendMode)
-    withSkiaPaint(paint, bitmapResolver, paths::get, overrideShader = textureShader) { skPaint ->
+    withSkiaPaint(
+      paint,
+      bitmapResolver,
+      paths::get,
+      activeDeviceScale,
+      overrideShader = textureShader,
+    ) { skPaint ->
       activeCanvas.drawVertices(
         VertexMode.TRIANGLES,
         validated.vertices,
@@ -300,7 +306,7 @@ fun SkikoCanvasBackend.drawText(
   val safeText = sanitizeUtf16(text)
   withResolvedFont(paint, fontBytes) { font ->
     var ink: Rect? = null
-    withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+    withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
       activeCanvas.drawString(safeText, x, y, font, skPaint)
       ink = font.measureText(safeText, skPaint)
     }
@@ -345,7 +351,7 @@ fun SkikoCanvasBackend.drawTextOnPath(
   val safeText = sanitizeUtf16(text)
   withResolvedFont(paint, fontBytes) { font ->
     buildTextOnPathBlob(safeText, path, hOffset, vOffset, font)?.use { blob ->
-      withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+      withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
         activeCanvas.drawTextBlob(blob, 0f, 0f, skPaint)
       }
       val bounds = path.bounds
@@ -419,7 +425,7 @@ private fun collectPathGlyphs(
 private fun SkikoCanvasBackend.drawSkiaPath(path: Path, paint: PaintState) {
   val isInverseFill = path.fillMode.isInverse
   if (!isInverseFill && path.isEmpty) return
-  withSkiaPaint(paint, bitmapResolver, paths::get) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawPath(path, skPaint)
   }
   if (isInverseFill) {
@@ -514,6 +520,6 @@ private fun SkikoCanvasBackend.drawPad(paint: PaintState, forceStroke: Boolean =
       val factor = max(miter, SQRT_2)
       strokeW.toDouble() * factor.toDouble() * 0.5
     }
-  val effect = pathEffectPad(paint.pathEffect, paths::get).toDouble()
+  val effect = pathEffectPad(paint.pathEffect, paths::get, activeDeviceScale).toDouble()
   return (stroke + effect).coerceAtMost(MAX_DIRTY_PAD).toFloat()
 }

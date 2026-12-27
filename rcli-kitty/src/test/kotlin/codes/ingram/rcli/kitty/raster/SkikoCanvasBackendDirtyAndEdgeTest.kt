@@ -4,6 +4,7 @@ import androidx.compose.remote.core.operations.PathData
 import androidx.compose.remote.core.operations.layout.modifiers.GraphicsLayerModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import androidx.compose.remote.core.operations.paint.PaintPathEffects
+import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.paint.GradientSpec
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
@@ -722,6 +723,258 @@ class SkikoCanvasBackendHardeningTest {
       val sumPx = backend.readRgbaRegion()
       assertThat(alphaAt(sumPx, 700, 20, 60)).isEqualTo(255)
       assertThat(alphaAt(sumPx, 700, 28, 60)).isEqualTo(255)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun saveLayer_boundedRotatedScaledBlur_enclosesAllPixels() {
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    val bitmap = DecodedBitmap(8, 8, IntArray(64) { 0xFF00FF00.toInt() })
+    SkikoCanvasBackend(256, 256).use { backend ->
+      // Reproducer S1: pure rotation + uniform scale (zero skew), bounded saveLayer with drawRect.
+      for (sigma in listOf(0.5f, 2.7f)) {
+        backend.clear(0)
+        backend.save()
+        backend.translate(128f, 128f)
+        backend.rotate(30f)
+        backend.scale(0.25f, 0.25f)
+        backend.translate(-128f, -128f)
+        val s =
+          backend.saveLayer(
+            bounds = FloatRect(118f, 118f, 138f, 138f),
+            blurRadiusX = sigma,
+            blurRadiusY = sigma,
+          )
+        backend.drawRect(118f, 118f, 138f, 138f, red)
+        backend.restoreToCount(s)
+        backend.restore()
+        assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+
+      // Reproducer S2: high-alpha bounded saveLayer with drawRect and drawBitmap under skew/rot.
+      for (useBitmap in listOf(false, true)) {
+        backend.clear(0)
+        backend.save()
+        backend.translate(128f, 128f)
+        backend.rotate(219.95541f)
+        backend.skew(0.027164936f, 1.2631974f)
+        backend.scale(1.6034455f, -1.2752292f)
+        backend.translate(-128f, -128f)
+        val bounds = FloatRect(113f, 113f, 143f, 143f)
+        val s =
+          backend.saveLayer(bounds = bounds, blurRadiusX = 1.8259844f, blurRadiusY = 6.310699f)
+        if (useBitmap) {
+          backend.drawBitmap(bitmap, bounds)
+        } else {
+          backend.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, red)
+        }
+        backend.restoreToCount(s)
+        backend.restore()
+        assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+
+      // Negative control: non-blurred saveLayer under rotation/scale/skew matches plain drawRect
+      // dirtyBounds with zero blur inflation.
+      backend.clear(0)
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.rotate(30f)
+      backend.skew(0.2f, -0.1f)
+      backend.scale(0.5f, 0.5f)
+      backend.translate(-128f, -128f)
+      backend.drawRect(118f, 118f, 138f, 138f, red.copy(antiAlias = false))
+      val plainDirty = backend.dirtyBounds
+      backend.restore()
+
+      backend.clear(0)
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.rotate(30f)
+      backend.skew(0.2f, -0.1f)
+      backend.scale(0.5f, 0.5f)
+      backend.translate(-128f, -128f)
+      val s = backend.saveLayer(bounds = FloatRect(118f, 118f, 138f, 138f))
+      backend.drawRect(118f, 118f, 138f, 138f, red.copy(antiAlias = false))
+      backend.restoreToCount(s)
+      backend.restore()
+      assertThat(backend.dirtyBounds).isEqualTo(plainDirty)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun saveLayer_unboundedSkewedAnisotropicBlur_enclosesAllPixels() {
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    SkikoCanvasBackend(256, 256).use { backend ->
+      // Reproducer S3: near-singular skew + strongly anisotropic blur (bounds = null).
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.rotate(232.40721f)
+      backend.skew(-0.79965186f, -1.2576236f)
+      backend.scale(1.9646655f, -0.06348338f)
+      backend.translate(-128f, -128f)
+      val s3 = backend.saveLayer(bounds = null, blurRadiusX = 0.38858277f, blurRadiusY = 69.51408f)
+      backend.drawRect(118f, 118f, 138f, 138f, red)
+      backend.restoreToCount(s3)
+      backend.restore()
+      assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Reproducer S4: skewed anisotropic blur variant (bounds = null).
+      backend.clear(0)
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.rotate(232.40721f)
+      backend.skew(-0.8f, -1.24f)
+      backend.scale(2.0f, -0.1f)
+      backend.translate(-128f, -128f)
+      val s4 = backend.saveLayer(bounds = null, blurRadiusX = 0.5f, blurRadiusY = 60f)
+      backend.drawRect(108f, 108f, 148f, 148f, red)
+      backend.restoreToCount(s4)
+      backend.restore()
+      assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Negative control: non-skewed anisotropic blur keeps tight horizontal dirtyBounds.
+      backend.clear(0)
+      val sAniso = backend.saveLayer(bounds = null, blurRadiusX = 0.5f, blurRadiusY = 20f)
+      backend.drawRect(118f, 118f, 138f, 138f, red)
+      backend.restoreToCount(sAniso)
+      val dirty = backend.dirtyBounds!!
+      assertThat(dirty.left).isAtLeast(110)
+      assertThat(dirty.right).isAtMost(146)
+      assertThat(dirty.top).isLessThan(70)
+      assertThat(dirty.bottom).isGreaterThan(186)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun pathEffects_composePathDashOverContourSplitting_rejectsPromptlyWithValidNegativeControls() {
+    val stroke =
+      PaintState(
+        color = 0xFFFFFFFF.toInt(),
+        style = PaintBundle.STYLE_STROKE,
+        strokeWidth = 2f,
+        antiAlias = false,
+      )
+    SkikoCanvasBackend(240, 120).use { backend ->
+      backend.paths.put(1, squarePathData(-3f, -3f, 3f, 3f))
+      backend.paths.put(2, manySegmentPathData(250))
+
+      val tinyDash = PaintPathEffects.dash(0f, 0.125f, 0.125f)
+      val pd1000 = PaintPathEffects.pathDash(2, 1000f, 0f, 0)
+      val sum2 = PaintPathEffects.sum(pd1000, pd1000)
+      val sum4 = PaintPathEffects.sum(sum2, sum2)
+      val burstIntervals = FloatArray(802) { i -> if (i < 800) 0.01f else 50f }
+      val burstDash = PaintPathEffects.dash(0f, *burstIntervals)
+
+      val blocked =
+        listOf(
+          PaintPathEffects.compose(pd1000, tinyDash).toList(),
+          PaintPathEffects.compose(sum4, tinyDash).toList(),
+          PaintPathEffects.compose(pd1000, burstDash).toList(),
+        )
+      for (payload in blocked) {
+        assertThat(pathEffectPad(payload, backend.paths::get)).isEqualTo(0f)
+        backend.clear(0)
+        backend.drawLine(20f, 60f, 220f, 60f, stroke.copy(pathEffect = payload))
+        assertThat(alphaAt(backend.readRgbaRegion(), 240, 120, 60)).isEqualTo(255)
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+
+      // Negative controls: COMPOSE(Dash, PathDash) and COMPOSE(Discrete, Dash) still render.
+      backend.clear(0)
+      backend.drawLine(20f, 60f, 220f, 60f, stroke)
+      val solidPx = backend.readRgbaRegion()
+
+      val validOrder =
+        PaintPathEffects.compose(
+            PaintPathEffects.dash(0f, 12f, 12f),
+            PaintPathEffects.pathDash(1, 16f, 0f, 0),
+          )
+          .toList()
+      assertThat(pathEffectPad(validOrder, backend.paths::get)).isGreaterThan(0f)
+      backend.clear(0)
+      backend.drawLine(20f, 60f, 220f, 60f, stroke.copy(pathEffect = validOrder))
+      assertThat(backend.readRgbaRegion()).isNotEqualTo(solidPx)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      val validDiscreteDash =
+        PaintPathEffects.compose(
+            PaintPathEffects.discrete(6f, 2f),
+            PaintPathEffects.dash(0f, 10f, 10f),
+          )
+          .toList()
+      assertThat(pathEffectPad(validDiscreteDash, backend.paths::get)).isGreaterThan(0f)
+      backend.clear(0)
+      backend.drawLine(20f, 60f, 220f, 60f, stroke.copy(pathEffect = validDiscreteDash))
+      assertThat(backend.readRgbaRegion()).isNotEqualTo(solidPx)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun pathEffects_downscaledAndShearedCanvas_scalesCapsToDeviceSpace() {
+    val stroke =
+      PaintState(
+        color = 0xFFFFFFFF.toInt(),
+        style = PaintBundle.STYLE_STROKE,
+        strokeWidth = 2f,
+        antiAlias = false,
+      )
+    SkikoCanvasBackend(240, 120).use { backend ->
+      backend.paths.put(1, squarePathData(-3f, -3f, 3f, 3f))
+      backend.paths.put(2, manySegmentPathData(250))
+
+      // Downscale 0.01x turns local advance=10.51f into 0.1051 device px -> rejected symmetrically.
+      val downscalePd = PaintPathEffects.pathDash(2, 10.51f, 0f, 0).toList()
+      assertThat(pathEffectPad(downscalePd, backend.paths::get, deviceScale = 0.01)).isEqualTo(0f)
+      backend.save()
+      backend.scale(0.01f, 0.01f)
+      backend.drawLine(
+        0f,
+        6000f,
+        24000f,
+        6000f,
+        stroke.copy(strokeWidth = 200f, pathEffect = downscalePd),
+      )
+      backend.restore()
+      assertThat(alphaAt(backend.readRgbaRegion(), 240, 120, 60)).isEqualTo(255)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Downscaled Dash and Discrete also enforce device-space MIN_EFFECT_STEP symmetrically.
+      val smallDash = PaintPathEffects.dash(0f, 4f, 4f).toList()
+      val smallDiscrete = PaintPathEffects.discrete(10f, 5f).toList()
+      assertThat(buildPathEffect(smallDash, backend.paths::get, deviceScale = 0.01)).isNull()
+      assertThat(buildPathEffect(smallDiscrete, backend.paths::get, deviceScale = 0.01)).isNull()
+      assertThat(pathEffectPad(smallDiscrete, backend.paths::get, deviceScale = 0.01)).isEqualTo(0f)
+
+      // Strong shear reduces sigmaMin so dense PathDash is rejected under skew too.
+      backend.clear(0)
+      backend.save()
+      backend.skew(100f, 0f)
+      assertThat(backend.activeDeviceScale).isLessThan(0.02)
+      backend.drawLine(0f, 60f, 240f, 60f, stroke.copy(pathEffect = downscalePd))
+      backend.restore()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Upscaling never relaxes local-space caps (clamped to <= 1.0).
+      val tinyLocal = PaintPathEffects.pathDash(1, 0.1f, 0f, 0).toList()
+      assertThat(buildPathEffect(tinyLocal, backend.paths::get, deviceScale = 10.0)).isNull()
+      assertThat(pathEffectPad(tinyLocal, backend.paths::get, deviceScale = 10.0)).isEqualTo(0f)
+
+      // Negative control: normal-scale sparse PathDash still stamps distinct squares with gaps.
+      backend.clear(0)
+      val sparsePd = PaintPathEffects.pathDash(1, 20f, 0f, 0).toList()
+      assertThat(pathEffectPad(sparsePd, backend.paths::get, deviceScale = 1.0)).isGreaterThan(0f)
+      backend.drawLine(20f, 60f, 200f, 60f, stroke.copy(pathEffect = sparsePd))
+      val px = backend.readRgbaRegion()
+      assertThat(alphaAt(px, 240, 20, 60)).isEqualTo(255)
+      assertThat(alphaAt(px, 240, 30, 60)).isEqualTo(0)
       assertAllNonTransparentInsideDirtyBounds(backend)
     }
   }

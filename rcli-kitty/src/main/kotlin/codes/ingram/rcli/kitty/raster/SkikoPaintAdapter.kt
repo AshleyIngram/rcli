@@ -149,6 +149,7 @@ internal fun withSkiaPaint(
   paintState: PaintState,
   bitmapResolver: (Int) -> DecodedBitmap?,
   pathResolver: (Int) -> Path?,
+  deviceScale: Double,
   overrideShader: Shader? = null,
   block: (Paint) -> Unit,
 ) {
@@ -163,7 +164,7 @@ internal fun withSkiaPaint(
     val activeShader = overrideShader ?: ownedShader
     colorFilter =
       paintState.colorFilter?.let { ColorFilter.makeBlend(it.color, mapBlendMode(it.mode)) }
-    pathEffect = paintState.pathEffect?.let { buildPathEffect(it, pathResolver) }
+    pathEffect = paintState.pathEffect?.let { buildPathEffect(it, pathResolver, deviceScale) }
     paint = Paint()
     configureSkiaPaint(paint, paintState, activeShader, colorFilter, pathEffect)
     block(paint)
