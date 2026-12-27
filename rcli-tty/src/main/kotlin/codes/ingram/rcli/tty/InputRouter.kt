@@ -54,6 +54,7 @@ internal constructor(
   private val escapeTimeoutNanos: Long
   private var hasEscapeTimer: Boolean = false
   private var escapeStartNanos: Long = 0L
+  private var subMilliTimeouts: Int = 0
 
   private var viewportSize: TerminalSize? = viewportSize
   private var originCol: Int = originCol
@@ -86,6 +87,7 @@ internal constructor(
     if (events.isNotEmpty() || timeoutMs == 0L) return events
 
     val pollTimeoutNanos = clampMillisToNanos(timeoutMs)
+    subMilliTimeouts = 0
     var continuePolling = true
     while (continuePolling && events.isEmpty()) {
       continuePolling = pollStep(startNanos, pollTimeoutNanos, events)
@@ -217,18 +219,15 @@ internal constructor(
   ): Boolean =
     when (byte) {
       TerminalBackend.READ_EOF -> {
+        drainSignals(events)
         parser.flushEof(events)
         hasEscapeTimer = false
         events.add(TerminalEvent.Eof)
         false
       }
-      TerminalBackend.READ_TIMEOUT -> {
-        val afterRead = clockNanos()
-        drainSignals(events)
-        flushExpiredEscape(afterRead, events)
-        events.isEmpty() && (afterRead - beforeReadNanos) > 0L
-      }
+      TerminalBackend.READ_TIMEOUT -> handleReadTimeout(beforeReadNanos, events)
       else -> {
+        subMilliTimeouts = 0
         val wasPending = parser.hasPendingEscape
         parser.feed(byte, events)
         if (parser.hasPendingEscape) {
@@ -242,6 +241,26 @@ internal constructor(
         true
       }
     }
+
+  private fun handleReadTimeout(
+    beforeReadNanos: Long,
+    events: MutableList<TerminalEvent>,
+  ): Boolean {
+    val afterRead = clockNanos()
+    drainSignals(events)
+    flushExpiredEscape(afterRead, events)
+    if (events.isNotEmpty()) return false
+
+    val readElapsed = afterRead - beforeReadNanos
+    return when {
+      readElapsed <= 0L -> false
+      readElapsed >= NANOS_PER_MILLI -> {
+        subMilliTimeouts = 0
+        true
+      }
+      else -> ++subMilliTimeouts <= MAX_SUB_MILLI_TIMEOUT_RETRIES
+    }
+  }
 
   private fun syncEscapeTimer(nowNanos: Long) {
     if (!parser.hasPendingEscape) {
@@ -299,6 +318,7 @@ internal constructor(
     const val DEFAULT_ESCAPE_TIMEOUT_MS: Long = 25L
 
     private const val NANOS_PER_MILLI: Long = 1_000_000L
+    private const val MAX_SUB_MILLI_TIMEOUT_RETRIES: Int = 2
     private const val MAX_TIMEOUT_MS: Long = Long.MAX_VALUE / (2L * NANOS_PER_MILLI)
     private const val ESC_BYTE: Int = 0x1B
     private const val CR_CODE: Int = '\r'.code

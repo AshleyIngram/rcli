@@ -164,6 +164,89 @@ class InputRouterTest {
   }
 
   @Test
+  fun poll_repeatedSubMilliReadTimeout_boundsRetriesAndStillEmitsExpiredEscape() {
+    // Sub-ms (+1ns) timeouts from start of poll(50L) terminate in 3 bounded reads.
+    val startBackend = FakeClockBackend(timeoutAdvanceNanos = 1L)
+    InputRouter(startBackend, VtInputParser(), 25L, null, 0, 0, startBackend::nowNanos).use { router
+      ->
+      assertThat(router.poll(50L)).isEmpty()
+      assertThat(startBackend.recordedReadTimeouts).containsExactly(50L, 50L, 50L).inOrder()
+      assertThat(startBackend.nowNanos).isEqualTo(3L)
+    }
+
+    // After a 24.5ms early wakeup on readByte(25L), repeated +1ns timeouts on readByte(1L)
+    // terminate in 3 bounded reads rather than spinning 500,000 times.
+    val afterEarlyWakeBackend = FakeClockBackend(timeoutAdvanceNanos = 1L)
+    afterEarlyWakeBackend.enqueueStep { 0x1B }
+    afterEarlyWakeBackend.enqueueStep {
+      afterEarlyWakeBackend.advanceNanos(24_500_000L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    InputRouter(
+        afterEarlyWakeBackend,
+        VtInputParser(),
+        25L,
+        null,
+        0,
+        0,
+        afterEarlyWakeBackend::nowNanos,
+      )
+      .use { router ->
+        assertThat(router.poll(100L)).isEmpty()
+        assertThat(afterEarlyWakeBackend.recordedReadTimeouts)
+          .containsExactly(100L, 25L, 1L, 1L, 1L)
+          .inOrder()
+        assertThat(afterEarlyWakeBackend.nowNanos).isEqualTo(24_500_003L)
+      }
+
+    // Positive control: byte read and >=1ms wakeup reset sub-ms counter, and a sub-ms wakeup that
+    // expires the escape timer still emits Escape unconditionally.
+    val expiringBackend = FakeClockBackend(timeoutAdvanceNanos = 1L)
+    expiringBackend.enqueueStep {
+      expiringBackend.advanceNanos(1L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    expiringBackend.enqueueStep {
+      expiringBackend.advanceNanos(1L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    expiringBackend.enqueueStep { 0x1B }
+    expiringBackend.enqueueStep {
+      expiringBackend.advanceNanos(24_500_000L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    expiringBackend.enqueueStep {
+      expiringBackend.advanceNanos(1L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    expiringBackend.enqueueStep {
+      expiringBackend.advanceNanos(1L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    expiringBackend.enqueueStep {
+      expiringBackend.advanceNanos(500_000L)
+      TerminalBackend.READ_TIMEOUT
+    }
+    InputRouter(expiringBackend, VtInputParser(), 25L, null, 0, 0, expiringBackend::nowNanos).use {
+      router ->
+      assertThat(router.poll(100L)).containsExactly(keyEvent(KeyCode.Escape))
+      assertThat(expiringBackend.recordedReadTimeouts)
+        .containsExactly(100L, 100L, 100L, 25L, 1L, 1L, 1L)
+        .inOrder()
+    }
+  }
+
+  @Test
+  fun poll_realNanoTimeImmediateReadTimeout_returnsPromptlyWithoutBusySpin() {
+    val backend = FakeClockBackend(advanceClockOnTimeout = false)
+    InputRouter(backend).use { router ->
+      assertThat(router.poll(Long.MAX_VALUE)).isEmpty()
+      assertThat(backend.recordedReadTimeouts.size).isIn(1..10)
+      assertThat(backend.recordedReadTimeouts.first()).isGreaterThan(0L)
+    }
+  }
+
+  @Test
   fun poll_zeroTimeout_drainsSignalsAndExpiredEscapeWithoutReadingBackend() {
     val backend = FakeClockBackend()
     val parser = VtInputParser()
@@ -334,6 +417,45 @@ class InputRouterTest {
     InputRouter(cleanEofBackend, VtInputParser(), 25L, null, 0, 0, cleanEofBackend::nowNanos).use {
       router ->
       assertThat(router.poll(100L)).containsExactly(TerminalEvent.Eof)
+    }
+  }
+
+  @Test
+  fun poll_eofWithConcurrentSignals_drainsSignalsBeforePendingEscapeAndEof() {
+    val openBackend = FakeClockBackend(initialSize = TerminalSize(80, 24))
+    openBackend.enqueueStep { 0x1B }
+    openBackend.enqueueStep {
+      openBackend.currentSize = TerminalSize(110, 42)
+      openBackend.emitSignal(TerminalSignal.WINCH)
+      openBackend.emitSignal(TerminalSignal.INT)
+      TerminalBackend.READ_EOF
+    }
+    InputRouter(openBackend, VtInputParser(), 25L, null, 0, 0, openBackend::nowNanos).use { router
+      ->
+      assertThat(router.poll(100L))
+        .containsExactly(
+          TerminalEvent.Interrupt,
+          TerminalEvent.Resize(TerminalSize(110, 42)),
+          keyEvent(KeyCode.Escape),
+          TerminalEvent.Eof,
+        )
+        .inOrder()
+    }
+
+    // Negative control: when backend closes before returning READ_EOF, stale WINCH is dropped
+    // cleanly while SIGINT is still emitted before Eof.
+    val closedBackend = FakeClockBackend(initialSize = TerminalSize(80, 24))
+    closedBackend.enqueueStep {
+      closedBackend.emitSignal(TerminalSignal.INT)
+      closedBackend.emitSignal(TerminalSignal.WINCH)
+      closedBackend.close()
+      TerminalBackend.READ_EOF
+    }
+    InputRouter(closedBackend, VtInputParser(), 25L, null, 0, 0, closedBackend::nowNanos).use {
+      router ->
+      assertThat(router.poll(100L))
+        .containsExactly(TerminalEvent.Interrupt, TerminalEvent.Eof)
+        .inOrder()
     }
   }
 
@@ -1058,6 +1180,7 @@ private class FakeClockBackend(
   initialSize: TerminalSize = TerminalSize.DEFAULT,
   initialNanos: Long = 0L,
   private val advanceClockOnTimeout: Boolean = true,
+  private val timeoutAdvanceNanos: Long? = null,
 ) : TerminalBackend {
   var currentSize: TerminalSize = initialSize
   var nowNanos: Long = initialNanos
@@ -1111,7 +1234,11 @@ private class FakeClockBackend(
     recordedReadTimeouts.add(timeoutMs)
     if (closed) return TerminalBackend.READ_EOF
     if (queue.isNotEmpty()) return queue.removeFirst().invoke()
-    if (advanceClockOnTimeout) advanceMs(timeoutMs)
+    if (timeoutAdvanceNanos != null) {
+      advanceNanos(timeoutAdvanceNanos)
+    } else if (advanceClockOnTimeout) {
+      advanceMs(timeoutMs)
+    }
     return TerminalBackend.READ_TIMEOUT
   }
 
