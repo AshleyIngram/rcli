@@ -27,9 +27,12 @@ import codes.ingram.rcli.tty.TerminalSessionConfig
 import codes.ingram.rcli.tty.TerminalSessionMode
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Configuration for [RcliTerminalApp] controlling viewport mode, renderer selection, capability
@@ -94,8 +97,18 @@ public data class RcliTerminalAppConfig(
     ): TerminalRendererFactory = TerminalRendererFactory { capabilities, mode ->
       val profile = profileProvider(capabilities)
       val emitter = emitterProvider(capabilities, profile, mode)
-      val targetFps = targetFpsProvider(capabilities, profile)
-      TerminalRenderer(profile = profile, emitter = emitter, targetFps = targetFps)
+      var committed = false
+      AutoCloseable {
+        if (!committed) {
+          (emitter as? AutoCloseable)?.close()
+        }
+      }
+        .use {
+          val targetFps = targetFpsProvider(capabilities, profile)
+          TerminalRenderer(profile = profile, emitter = emitter, targetFps = targetFps).also {
+            committed = true
+          }
+        }
     }
   }
 }
@@ -146,8 +159,10 @@ internal constructor(
     val theme: TerminalTheme?,
     val variables: Map<String, Any>,
     val profileSwap: PendingProfileSwap?,
+    val shouldExit: Boolean = false,
   )
 
+  private val sessionUseLock = ReentrantReadWriteLock()
   private val stateLock = ReentrantLock()
   private val running = AtomicBoolean(false)
   private val stopRequested = AtomicBoolean(false)
@@ -166,30 +181,32 @@ internal constructor(
 
   /** Most recent terminal capabilities (live while running, or last probed / configured). */
   public val currentCapabilities: TerminalCapabilities
-    get() = stateLock.withLock {
-      activeSession?.currentCapabilities
-        ?: lastCapabilities
-        ?: config.capabilities
-        ?: TerminalCapabilities.DEFAULT
-    }
+    get() =
+      readSessionOr(
+        { lastCapabilities ?: config.capabilities ?: TerminalCapabilities.DEFAULT },
+        TerminalSession::currentCapabilities,
+      )
 
   /** Most recent viewport [TerminalMetrics], or `null` before the first [run]. */
   public val currentMetrics: TerminalMetrics?
-    get() = stateLock.withLock { activeSession?.currentMetrics ?: lastMetrics }
+    get() = readSessionOr({ lastMetrics }, TerminalSession::currentMetrics)
 
   /** Active or staged [TerminalTheme]. */
   public val currentTheme: TerminalTheme
-    get() = stateLock.withLock {
-      activeSession?.currentTheme
-        ?: pendingTheme
-        ?: lastTheme
-        ?: config.initialTheme
-        ?: (lastCapabilities ?: config.capabilities ?: TerminalCapabilities.DEFAULT).theme
-    }
+    get() =
+      readSessionOr(
+        {
+          pendingTheme
+            ?: lastTheme
+            ?: config.initialTheme
+            ?: (lastCapabilities ?: config.capabilities ?: TerminalCapabilities.DEFAULT).theme
+        },
+        TerminalSession::currentTheme,
+      )
 
   /** Active or last-used [TerminalProfile], or `null` before the first [run]. */
   public val currentProfile: TerminalProfile?
-    get() = stateLock.withLock { activeSession?.currentProfile ?: lastProfile }
+    get() = readSessionOr({ lastProfile }, TerminalSession::currentProfile)
 
   /** Whether [run] is currently active. */
   public val isRunning: Boolean
@@ -211,15 +228,7 @@ internal constructor(
    */
   public fun setDocument(bytes: ByteArray): ProfileCompatibilityReport? {
     val copy = bytes.copyOf()
-    val session = stateLock.withLock {
-      checkNotClosedLocked()
-      val current = activeSession
-      if (current == null) {
-        pendingDocument = copy
-      }
-      current
-    }
-    return session?.setDocument(copy)
+    return mutateSession({ if (it == null) pendingDocument = copy }) { it.setDocument(copy) }
   }
 
   /**
@@ -237,51 +246,35 @@ internal constructor(
       }
     }
     var replacedStagedEmitter: TerminalFrameEmitter? = null
-    val session = stateLock.withLock {
-      checkNotClosedLocked()
-      val current = activeSession
-      if (current == null) {
-        val prev = pendingProfileSwap
-        if (prev != null && prev.emitter !== emitter) {
-          replacedStagedEmitter = prev.emitter
+    val report =
+      mutateSession({ current ->
+        if (current == null) {
+          val prev = pendingProfileSwap
+          if (prev != null && prev.emitter !== emitter) replacedStagedEmitter = prev.emitter
+          pendingProfileSwap = PendingProfileSwap(profile, emitter, targetFps)
         }
-        pendingProfileSwap = PendingProfileSwap(profile, emitter, targetFps)
+      }) {
+        it.swapProfile(profile, emitter, targetFps)
       }
-      current
-    }
     (replacedStagedEmitter as? AutoCloseable)?.close()
-    return session?.swapProfile(profile, emitter, targetFps)
+    return report
   }
 
   /** Updates the active [TerminalTheme], or stages it for the next [run] when idle. */
   public fun setTheme(theme: TerminalTheme) {
-    val session = stateLock.withLock {
-      checkNotClosedLocked()
-      pendingTheme = theme
-      activeSession
-    }
-    session?.setTheme(theme)
+    mutateSession({ if (it == null) pendingTheme = theme }) { it.setTheme(theme) }
   }
 
   /** Sets or updates a named host variable override (validated eagerly and persisted). */
   public fun setVariableOverride(name: String, value: Any) {
     validateVariableOverride(name, value)
-    val session = stateLock.withLock {
-      checkNotClosedLocked()
-      pendingVariables[name] = value
-      activeSession
-    }
-    session?.setVariableOverride(name, value)
+    mutateSession({ pendingVariables[name] = value }) { it.setVariableOverride(name, value) }
   }
 
   /** Clears a previously configured named host variable override. */
   public fun clearVariableOverride(name: String) {
-    val session = stateLock.withLock {
-      checkNotClosedLocked()
-      pendingVariables.remove(name)
-      activeSession
-    }
-    session?.clearVariableOverride(name)
+    require(name.isNotBlank()) { "Variable name must not be blank" }
+    mutateSession({ pendingVariables.remove(name) }) { it.clearVariableOverride(name) }
   }
 
   /** Requests clean shutdown of an active or upcoming [run] loop (lock-free, idempotent). */
@@ -305,21 +298,31 @@ internal constructor(
     onKeyIntercept: (TerminalInputEvent.Key) -> Boolean = { false },
     onHaptic: (Int) -> Unit = {},
   ) {
+    currentCoroutineContext().ensureActive()
     val staged = beginRun(initialDocument) ?: return
     var swapInstalled = false
     try {
       AutoCloseable {
-        if (!swapInstalled) {
-          (staged.profileSwap?.emitter as? AutoCloseable)?.close()
-        }
+        if (!swapInstalled) (staged.profileSwap?.emitter as? AutoCloseable)?.close()
       }
         .use {
           val ownsBackend = providedBackend == null
           val activeBackend = providedBackend ?: backendFactory()
+          val swap = staged.profileSwap
+          val effectiveRendererFactory =
+            if (swap != null) {
+              TerminalRendererFactory.fixed(
+                swap.profile,
+                swap.emitter,
+                swap.targetFps ?: TerminalRenderer.defaultTargetFpsFor(swap.profile),
+              )
+            } else {
+              config.rendererFactory
+            }
           val sessionConfig =
             TerminalSessionConfig(
               mode = config.mode,
-              rendererFactory = config.rendererFactory,
+              rendererFactory = effectiveRendererFactory,
               capabilities = config.capabilities,
               initialTheme = staged.theme ?: config.initialTheme,
               targetFpsOverride = config.targetFpsOverride,
@@ -332,22 +335,15 @@ internal constructor(
           withOwnedBackend(activeBackend, ownsBackend) {
             TerminalSession(activeBackend, sessionConfig, clock, bitmapLoader, pollDispatcher)
               .use { liveSession ->
-                for ((name, value) in staged.variables) {
-                  liveSession.setVariableOverride(name, value)
-                }
-                val swap = staged.profileSwap
-                if (swap != null) {
-                  liveSession.swapProfile(swap.profile, swap.emitter, swap.targetFps)
-                  swapInstalled = true
-                }
-                runLiveSession(liveSession, staged.document)
+                swapInstalled = true
+                for ((name, value) in staged.variables) liveSession.setVariableOverride(name, value)
+                runLiveSession(liveSession, staged.document, staged.variables)
               }
           }
         }
+      currentCoroutineContext().ensureActive()
     } finally {
-      if (!closed.get()) {
-        stopRequested.set(false)
-      }
+      if (!closed.get()) stopRequested.set(false)
       running.set(false)
     }
   }
@@ -378,43 +374,102 @@ internal constructor(
       running.set(false)
       return@withLock null
     }
-    val doc = initialDocument?.copyOf() ?: pendingDocument?.copyOf()
-    val theme = pendingTheme
-    val vars = LinkedHashMap(pendingVariables)
-    val swap = pendingProfileSwap.also { pendingProfileSwap = null }
-    StagedState(doc, theme, vars, swap)
+    drainPendingLocked(overrideDoc = initialDocument?.copyOf())
   }
 
-  private suspend fun runLiveSession(liveSession: TerminalSession, document: ByteArray?) {
-    stateLock.withLock {
-      activeSession = liveSession
-      if (stopRequested.get() || closed.get()) {
-        liveSession.requestExit()
-      }
-    }
+  private fun drainPendingLocked(overrideDoc: ByteArray? = null): StagedState {
+    val doc = overrideDoc ?: pendingDocument?.copyOf()
+    pendingDocument = null
+    val theme = pendingTheme.also { pendingTheme = null }
+    val vars = LinkedHashMap(pendingVariables)
+    val swap = pendingProfileSwap.also { pendingProfileSwap = null }
+    return StagedState(doc, theme, vars, swap, stopRequested.get() || closed.get())
+  }
+
+  private suspend fun runLiveSession(
+    liveSession: TerminalSession,
+    initialDocument: ByteArray?,
+    initialVariables: Map<String, Any>,
+  ) {
+    var lateSwap: PendingProfileSwap? = null
+    var lateSwapInstalled = false
     try {
-      liveSession.run(document)
+      AutoCloseable { if (!lateSwapInstalled) (lateSwap?.emitter as? AutoCloseable)?.close() }
+        .use {
+          val drained =
+            sessionUseLock.writeLock().withLock {
+              val late = stateLock.withLock {
+                activeSession = liveSession
+                drainPendingLocked()
+              }
+              lateSwap = late.profileSwap
+              if (late.shouldExit) {
+                liveSession.requestExit()
+              } else {
+                applyLateStagedMutations(liveSession, initialVariables, late)
+                if (late.profileSwap != null) lateSwapInstalled = true
+              }
+              late
+            }
+          if (!drained.shouldExit) liveSession.run(drained.document ?: initialDocument)
+        }
     } finally {
+      val finalCapabilities = liveSession.currentCapabilities
+      val finalMetrics = liveSession.currentMetrics
+      val finalTheme = liveSession.currentTheme
+      val finalProfile = liveSession.currentProfile
       stateLock.withLock {
-        lastCapabilities = liveSession.currentCapabilities
-        lastMetrics = liveSession.currentMetrics
-        lastTheme = liveSession.currentTheme
-        lastProfile = liveSession.currentProfile
+        lastCapabilities = finalCapabilities
+        lastMetrics = finalMetrics
+        lastTheme = finalTheme
+        lastProfile = finalProfile
         activeSession = null
       }
+      sessionUseLock.writeLock().withLock {}
     }
   }
+
+  private fun applyLateStagedMutations(
+    liveSession: TerminalSession,
+    initialVariables: Map<String, Any>,
+    late: StagedState,
+  ) {
+    for (name in initialVariables.keys) {
+      if (name !in late.variables) liveSession.clearVariableOverride(name)
+    }
+    for ((name, value) in late.variables) {
+      if (initialVariables[name] != value) liveSession.setVariableOverride(name, value)
+    }
+    if (late.theme != null) liveSession.setTheme(late.theme)
+    val swap = late.profileSwap
+    if (swap != null) liveSession.swapProfile(swap.profile, swap.emitter, swap.targetFps)
+  }
+
+  private inline fun <T> readSessionOr(fallback: () -> T, read: (TerminalSession) -> T): T {
+    val (session, cached) = stateLock.withLock { activeSession to fallback() }
+    return if (session != null) read(session) else cached
+  }
+
+  private inline fun <T> mutateSession(
+    stageLocked: (TerminalSession?) -> Unit,
+    call: (TerminalSession) -> T,
+  ): T? =
+    sessionUseLock.readLock().withLock {
+      val session = stateLock.withLock {
+        checkNotClosedLocked()
+        val current = activeSession
+        stageLocked(current)
+        current
+      }
+      session?.let(call)
+    }
 
   private suspend inline fun withOwnedBackend(
     backend: TerminalBackend,
     ownsBackend: Boolean,
     block: () -> Unit,
   ) {
-    if (ownsBackend) {
-      backend.use { block() }
-    } else {
-      block()
-    }
+    if (ownsBackend) backend.use { block() } else block()
   }
 
   private fun checkNotClosedLocked() {

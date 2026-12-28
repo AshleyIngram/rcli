@@ -494,50 +494,50 @@ class RcliTerminalAppTest {
     }
     app.close()
   }
+}
 
-  private fun runTimed(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) = runBlocking {
-    withTimeout(5_000L, block)
+internal fun runTimed(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) = runBlocking {
+  withTimeout(5_000L, block)
+}
+
+internal fun noProbeConfig(
+  mode: TerminalSessionMode = TerminalSessionMode.Fullscreen,
+  initialTheme: TerminalTheme? = null,
+): RcliTerminalAppConfig =
+  RcliTerminalAppConfig(
+    mode = mode,
+    initialTheme = initialTheme,
+    protocol = TerminalProtocolOptions(probeCapabilities = false),
+  )
+
+internal class NamedProfile(
+  override val id: String,
+  private val delegate: TerminalProfile,
+) : TerminalProfile by delegate {
+  override val capabilities: ProfileCapabilities
+    get() = delegate.capabilities
+}
+
+internal class TrackingEmitter(
+  private val marker: String = "",
+  private val delegate: TerminalFrameEmitter =
+    StandardFrameEmitter(
+      ansiLevel = AnsiLevel.TRUECOLOR,
+      extendedUnderlines = false,
+    ),
+) : TerminalFrameEmitter, AutoCloseable {
+  val emitFullCount = AtomicInteger(0)
+  val closeCount = AtomicInteger(0)
+
+  override fun emitFull(frame: TerminalFrame): String {
+    emitFullCount.incrementAndGet()
+    return marker + delegate.emitFull(frame)
   }
 
-  private fun noProbeConfig(
-    mode: TerminalSessionMode = TerminalSessionMode.Fullscreen,
-    initialTheme: TerminalTheme? = null,
-  ): RcliTerminalAppConfig =
-    RcliTerminalAppConfig(
-      mode = mode,
-      initialTheme = initialTheme,
-      protocol = TerminalProtocolOptions(probeCapabilities = false),
-    )
+  override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String =
+    delegate.emitDiff(previous, current)
 
-  private class NamedProfile(
-    override val id: String,
-    private val delegate: TerminalProfile,
-  ) : TerminalProfile by delegate {
-    override val capabilities: ProfileCapabilities
-      get() = delegate.capabilities
-  }
-
-  private class TrackingEmitter(
-    private val marker: String = "",
-    private val delegate: TerminalFrameEmitter =
-      StandardFrameEmitter(
-        ansiLevel = AnsiLevel.TRUECOLOR,
-        extendedUnderlines = false,
-      ),
-  ) : TerminalFrameEmitter, AutoCloseable {
-    val emitFullCount = AtomicInteger(0)
-    val closeCount = AtomicInteger(0)
-
-    override fun emitFull(frame: TerminalFrame): String {
-      emitFullCount.incrementAndGet()
-      return marker + delegate.emitFull(frame)
-    }
-
-    override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String =
-      delegate.emitDiff(previous, current)
-
-    override fun close() {
-      closeCount.incrementAndGet()
-    }
+  override fun close() {
+    closeCount.incrementAndGet()
   }
 }
