@@ -1163,6 +1163,205 @@ class TerminalSessionHardeningTest {
       assertThat(session.currentCapabilities.synchronizedOutput).isTrue()
       assertThat(session.currentTheme).isEqualTo(TerminalTheme.LIGHT)
     }
+
+  @Test
+  fun close_concurrentDuringFactoryWithSharedEmitter_closesSharedEmitterOnce() = runBlocking {
+    val factoryEntered = CountDownLatch(1)
+    val closeDone = CountDownLatch(1)
+    val sharedCloseCount = AtomicInteger(0)
+    val sharedEmitter = CloseableStandardEmitter(onClose = { sharedCloseCount.incrementAndGet() })
+    val fixedFactory = TerminalRendererFactory.fixed(StandardTerminalProfile(), sharedEmitter)
+    val createCount = AtomicInteger(0)
+    val backend =
+      TestTerminalBackend(
+        initialSize = TerminalSize(20, 4),
+        env = mapOf("TERM" to "xterm-256color"),
+        autoResponder = { written ->
+          if (written.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+            "\u001B[?62;c".toByteArray(StandardCharsets.UTF_8)
+          } else {
+            null
+          }
+        },
+      )
+    val session =
+      TerminalSession(
+        backend = backend,
+        config =
+          TerminalSessionConfig(
+            capabilities = null,
+            rendererFactory =
+              TerminalRendererFactory { caps, mode ->
+                if (createCount.getAndIncrement() == 1) {
+                  factoryEntered.countDown()
+                  closeDone.await(5, TimeUnit.SECONDS)
+                }
+                fixedFactory.create(caps, mode)
+              },
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+          ),
+        pollDispatcher = Dispatchers.IO,
+      )
+
+    val runJob = launch(Dispatchers.Default) { session.run(encodeTextDocument("SHARED")) }
+    assertThat(factoryEntered.await(5, TimeUnit.SECONDS)).isTrue()
+    session.close()
+    closeDone.countDown()
+    runJob.join()
+
+    assertThat(createCount.get()).isEqualTo(2)
+    assertThat(sharedCloseCount.get()).isEqualTo(1)
+    assertThat(backend.writtenText()).doesNotContain("\u001B[?1049h")
+    assertThat(backend.isRawMode).isFalse()
+    assertThat(session.isRunning).isFalse()
+  }
+
+  @Test
+  fun close_concurrentWithThemeChangedEvents_exitsCleanlyWithoutIllegalState() = runBlocking {
+    val themeBurst = "\u001B[?997;1n\u001B[?997;2n".repeat(150)
+    val themeCaps = TerminalCapabilities(ansiLevel = AnsiLevel.TRUECOLOR, themeEvents = true)
+    repeat(20) {
+      val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4))
+      val started = CountDownLatch(1)
+      backend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("THEME_RACE")) started.countDown()
+      }
+      val session =
+        TerminalSession(
+          backend = backend,
+          config =
+            noProbeConfig(
+              capabilities = themeCaps,
+              protocol = noProbeProtocol(idlePollTimeoutMs = 1L),
+            ),
+          pollDispatcher = Dispatchers.IO,
+        )
+      val runJob = launch(Dispatchers.Default) { session.run(encodeTextDocument("THEME_RACE")) }
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue()
+      backend.pushInput(themeBurst)
+      session.close()
+      runJob.join()
+
+      assertThat(session.isRunning).isFalse()
+      assertThat(backend.isRawMode).isFalse()
+      assertFailsWith<IllegalStateException> { session.setTheme(TerminalTheme.DARK) }
+    }
+  }
+
+  @Test
+  fun run_concurrentBackendCloseDuringStartupProbe_exitsCleanlyWithoutIllegalState() = runBlocking {
+    val probeWritten = CountDownLatch(1)
+    val backend =
+      TestTerminalBackend(
+        initialSize = TerminalSize(20, 6),
+        env = mapOf("TERM" to "xterm-256color"),
+        onWrite = { bytes ->
+          if (bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) probeWritten.countDown()
+        },
+      )
+    val session =
+      TerminalSession(
+        backend = backend,
+        config =
+          TerminalSessionConfig(
+            capabilities = null,
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+          ),
+        pollDispatcher = Dispatchers.IO,
+      )
+
+    val runJob = launch(Dispatchers.Default) { session.run(encodeTextDocument("STARTUP")) }
+    assertThat(probeWritten.await(5, TimeUnit.SECONDS)).isTrue()
+    backend.close()
+    runJob.join()
+
+    assertThat(backend.isClosed).isTrue()
+    assertThat(session.isRunning).isFalse()
+    session.close()
+
+    // Negative control: backend already closed before run() starts still throws IllegalState.
+    val preClosedBackend = TestTerminalBackend(initialSize = TerminalSize(20, 6))
+    val preClosedSession = newSession(preClosedBackend, noProbeConfig())
+    preClosedBackend.close()
+    assertFailsWith<IllegalStateException> { preClosedSession.run(encodeTextDocument("PRE")) }
+    preClosedSession.close()
+  }
+
+  @Test
+  fun buildFrameWire_preWrappedEmptyInlineFrameAfterRewind_resetsInlineDrawnRows() = runBlocking {
+    val syncCaps = TerminalCapabilities(ansiLevel = AnsiLevel.TRUECOLOR, synchronizedOutput = true)
+    val backend = TestTerminalBackend(initialSize = TerminalSize(20, 10))
+    val frames = AtomicInteger(0)
+    val sessionRef = AtomicReference<TerminalSession>()
+    val swapped = AtomicBoolean(false)
+    backend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("ROW_FRAME_1") && swapped.compareAndSet(false, true)) {
+        sessionRef.get().setDocument(encodeTextDocument("B"))
+      } else if (swapped.get() && text.contains("\r\u001B[3A\u001B[J")) {
+        sessionRef.get().requestExit()
+      }
+    }
+    val preWrappedEmptySecond =
+      object : TerminalFrameEmitter {
+        override fun emitFull(frame: TerminalFrame): String =
+          if (frames.incrementAndGet() == 1) "\u001B[?2026hROW_FRAME_1\u001B[?2026l"
+          else "\u001B[?2026h\u001B[?2026l"
+
+        override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String = ""
+      }
+    val session =
+      newSession(
+        backend,
+        noProbeConfig(
+          mode = TerminalSessionMode.Inline(rows = 4, clearOnExit = true),
+          capabilities = syncCaps,
+          rendererFactory =
+            TerminalRendererFactory.fixed(StandardTerminalProfile(), preWrappedEmptySecond),
+        ),
+      )
+    sessionRef.set(session)
+    session.use { it.run(encodeTextDocument("A")) }
+    assertThat(countOccurrences(backend.writtenText(), "\r\u001B[3A\u001B[J")).isEqualTo(1)
+
+    // Negative control: pre-wrapped empty diff (without rewind) preserves drawn rows for exit.
+    val diffBackend = TestTerminalBackend(initialSize = TerminalSize(20, 10))
+    val diffRef = AtomicReference<TerminalSession>()
+    val diffTriggered = AtomicBoolean(false)
+    val diffCalls = AtomicInteger(0)
+    diffBackend.onWrite = { bytes ->
+      if (
+        bytes.toString(StandardCharsets.UTF_8).contains("DIFF_BASE") &&
+          diffTriggered.compareAndSet(false, true)
+      ) {
+        diffRef.get().setTheme(TerminalTheme.DARK)
+      }
+    }
+    val preWrappedEmptyDiff =
+      object : TerminalFrameEmitter {
+        override fun emitFull(frame: TerminalFrame): String = "\u001B[?2026hDIFF_BASE\u001B[?2026l"
+
+        override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String {
+          diffCalls.incrementAndGet()
+          diffRef.get().requestExit()
+          return "\u001B[?2026h\u001B[?2026l"
+        }
+      }
+    val diffSession =
+      newSession(
+        diffBackend,
+        noProbeConfig(
+          mode = TerminalSessionMode.Inline(rows = 4, clearOnExit = true),
+          capabilities = syncCaps,
+          rendererFactory =
+            TerminalRendererFactory.fixed(StandardTerminalProfile(), preWrappedEmptyDiff),
+        ),
+      )
+    diffRef.set(diffSession)
+    diffSession.use { it.run(encodeTextDocument("BASE")) }
+    assertThat(diffCalls.get()).isEqualTo(1)
+    assertThat(countOccurrences(diffBackend.writtenText(), "\r\u001B[3A\u001B[J")).isEqualTo(1)
+  }
 }
 
 private fun countOccurrences(text: String, needle: String): Int {

@@ -214,36 +214,14 @@ internal constructor(
       if (!backend.isRawMode) {
         backend.enterRawMode()
         enteredRawMode = true
+      } else {
+        check(!backend.isClosed) { "TerminalBackend is closed" }
       }
-      if (config.capabilities == null && config.protocol.probeCapabilities) {
-        val probed =
-          withContext(pollDispatcher) {
-            TerminalCapabilityProber(timeoutMs = config.protocol.probeTimeoutMs).probe(backend)
-          }
-        if (shouldStop) return
-        applyProbedCapabilities(probed)
+      val router = startSessionRouter()
+      if (router != null) {
+        activeRouter = router
+        runEventLoop(router)
       }
-      if (shouldStop) return
-      val modes = TerminalSessionVt.resolveModes(config.mode, currentCapabilities, config.protocol)
-      val enterSeq = TerminalSessionVt.buildEnterSequence(modes)
-      enteredModes = modes
-      if (enterSeq.isNotEmpty()) {
-        backend.write(enterSeq)
-        backend.flush()
-      }
-      val bounds = stateLock.withLock { TerminalSize(metrics.columns, metrics.rows) }
-      val router =
-        InputRouter(
-          backend,
-          VtInputParser(),
-          config.protocol.escapeTimeoutMs,
-          bounds,
-          config.mode.originCol,
-          0,
-          clockNanos,
-        )
-      activeRouter = router
-      runEventLoop(router)
     } catch (t: Throwable) {
       primaryError = t
       throw t
@@ -267,47 +245,84 @@ internal constructor(
     emitterToClose?.close()
   }
 
+  private suspend fun startSessionRouter(): InputRouter? =
+    try {
+      if (config.capabilities == null && config.protocol.probeCapabilities) {
+        val probed =
+          withContext(pollDispatcher) {
+            TerminalCapabilityProber(timeoutMs = config.protocol.probeTimeoutMs).probe(backend)
+          }
+        if (!shouldStop && !backend.isClosed) applyProbedCapabilities(probed)
+      }
+      if (shouldStop || backend.isClosed) {
+        null
+      } else {
+        val modes =
+          TerminalSessionVt.resolveModes(config.mode, currentCapabilities, config.protocol)
+        val enterSeq = TerminalSessionVt.buildEnterSequence(modes)
+        enteredModes = modes
+        if (enterSeq.isNotEmpty()) {
+          backend.write(enterSeq)
+          backend.flush()
+        }
+        val bounds = stateLock.withLock { TerminalSize(metrics.columns, metrics.rows) }
+        InputRouter(
+          backend,
+          VtInputParser(),
+          config.protocol.escapeTimeoutMs,
+          bounds,
+          config.mode.originCol,
+          0,
+          clockNanos,
+        )
+      }
+    } catch (e: IllegalStateException) {
+      if (backend.isClosed) null else throw e
+    }
+
   private suspend fun runEventLoop(router: InputRouter) {
     var renderedWithoutPoll = false
     while (!shouldStop && currentCoroutineContext().isActive) {
-      val immediate = router.poll(0L)
-      if (immediate.isNotEmpty()) handleEvents(immediate, router)
+      handleEvents(router.poll(0L), router)
       if (shouldStop) break
       val waitMs = stateLock.withLock {
         if (lastDocumentBytes == null) null else scheduler.nextDelayMs()
       }
-      if (waitMs == 0L) {
-        if (renderedWithoutPoll) pollAndHandle(router, 1L)
-        renderedWithoutPoll = false
-        if (!shouldStop) {
-          renderAndEmitFrame()
-          renderedWithoutPoll = true
-          currentCoroutineContext().ensureActive()
+      val pollTimeoutMs =
+        when {
+          waitMs != 0L -> minOf(waitMs ?: Long.MAX_VALUE, config.protocol.idlePollTimeoutMs)
+          renderedWithoutPoll -> 1L
+          else -> null
         }
-      } else {
+      if (pollTimeoutMs != null) {
+        handleEvents(withContext(pollDispatcher) { router.poll(pollTimeoutMs) }, router)
         renderedWithoutPoll = false
-        pollAndHandle(router, minOf(waitMs ?: Long.MAX_VALUE, config.protocol.idlePollTimeoutMs))
+      }
+      if (waitMs == 0L && !shouldStop) {
+        renderAndEmitFrame()
+        renderedWithoutPoll = true
+        currentCoroutineContext().ensureActive()
       }
     }
   }
 
-  private suspend fun pollAndHandle(router: InputRouter, timeoutMs: Long) {
-    val polled = withContext(pollDispatcher) { router.poll(timeoutMs) }
-    if (polled.isNotEmpty()) handleEvents(polled, router)
-  }
-
   private fun applyProbedCapabilities(probed: TerminalCapabilities) {
     val renderer = config.rendererFactory.create(probed, config.mode)
+    val size =
+      try {
+        if (backend.isClosed) null else backend.size()
+      } catch (e: IllegalStateException) {
+        if (backend.isClosed) null else throw e
+      }
     var emitterToClose: TerminalFrameEmitter? = null
     stateLock.withLock {
-      if (closed.get()) {
-        emitterToClose = renderer.emitter
+      if (closed.get() || size == null) {
+        if (renderer.emitter !== emitter) emitterToClose = renderer.emitter
         return@withLock
       }
       capabilities = probed
       if (!themeExplicitlySet && probed.theme != TerminalTheme.UNKNOWN) theme = probed.theme
-      metrics =
-        TerminalSessionVt.deriveMetrics(backend.size(), config.mode, probed, config.densityOverride)
+      metrics = TerminalSessionVt.deriveMetrics(size, config.mode, probed, config.densityOverride)
       val prev =
         installRendererLocked(renderer.profile, renderer.emitter, renderer.targetFps).second
       if (prev !== renderer.emitter) emitterToClose = prev
@@ -356,7 +371,7 @@ internal constructor(
             return
           }
         is TerminalEvent.Resize -> handleResize(event, router)
-        is TerminalEvent.ThemeChanged -> setTheme(event.theme)
+        is TerminalEvent.ThemeChanged -> handleThemeChanged(event.theme)
         is TerminalEvent.Paste ->
           dispatchWithHostActions(true) { router.dispatchPaste(event, player) }
         is TerminalEvent.Input -> handleInputEvent(event.event, router)
@@ -364,6 +379,14 @@ internal constructor(
         is TerminalEvent.FocusChanged -> Unit
       }
     }
+  }
+
+  private fun handleThemeChanged(nextTheme: TerminalTheme) = stateLock.withLock {
+    if (shouldStop || theme == nextTheme) return@withLock
+    theme = nextTheme
+    player.setTheme(nextTheme)
+    stateGeneration++
+    scheduler.markDirty(immediate = true)
   }
 
   private fun handleInputEvent(input: TerminalInputEvent, router: InputRouter) {
@@ -451,6 +474,7 @@ internal constructor(
     val isFull =
       prev == null || prev.grid.columns != frame.grid.columns || prev.grid.rows != frame.grid.rows
     val rawWire = if (isFull) emitter.emitFull(frame) else emitter.emitDiff(prev, frame)
+    val (innerWire, _) = TerminalSessionVt.stripSynchronizedOutput(rawWire)
     val rewoundInline = config.mode is TerminalSessionMode.Inline && isFull && inlineDrawnRows > 0
     val prefix = buildString {
       if (pendingGraphicsClear) {
@@ -463,7 +487,7 @@ internal constructor(
     }
     lastEmittedFrame = frame
     if (config.mode is TerminalSessionMode.Inline) {
-      if (rawWire.isNotEmpty()) inlineDrawnRows = frame.grid.rows
+      if (innerWire.isNotEmpty()) inlineDrawnRows = frame.grid.rows
       else if (rewoundInline) inlineDrawnRows = 0
     }
     return TerminalSessionVt.composeFrameWire(prefix, rawWire, capabilities.synchronizedOutput)

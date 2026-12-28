@@ -195,7 +195,7 @@ internal object TerminalSessionVt {
   fun buildInlineRewindAndClear(prevRows: Int): String =
     "\r" + (if (prevRows > 1) "\u001B[${prevRows - 1}A" else "") + "\u001B[J"
 
-  fun composeFrameWire(prefix: String, rawWire: String, synchronizedOutput: Boolean): String {
+  fun stripSynchronizedOutput(rawWire: String): Pair<String, Boolean> {
     val rawWasWrapped =
       rawWire.startsWith(SYNC_OUTPUT_BEGIN) &&
         rawWire.endsWith(SYNC_OUTPUT_END) &&
@@ -206,6 +206,11 @@ internal object TerminalSessionVt {
       } else {
         rawWire
       }
+    return innerWire to rawWasWrapped
+  }
+
+  fun composeFrameWire(prefix: String, rawWire: String, synchronizedOutput: Boolean): String {
+    val (innerWire, rawWasWrapped) = stripSynchronizedOutput(rawWire)
     val combined = if (prefix.isEmpty()) innerWire else prefix + innerWire
     if (combined.isEmpty()) return ""
     return if (synchronizedOutput || rawWasWrapped) {
