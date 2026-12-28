@@ -34,20 +34,7 @@ public data class StreamCapabilities(
   public val extendedKeyboard: Boolean,
   public val variableTextSizing: Boolean,
   public val extendedUnderlines: Boolean,
-) {
-  internal companion object {
-    fun from(capabilities: ProfileCapabilities): StreamCapabilities =
-      StreamCapabilities(
-        ansiLevel = capabilities.ansiLevel.name.lowercase(Locale.ROOT),
-        synchronizedOutput = capabilities.synchronizedOutput,
-        themeEvents = capabilities.themeEvents,
-        inlineGraphics = capabilities.inlineGraphics,
-        extendedKeyboard = capabilities.extendedKeyboard,
-        variableTextSizing = capabilities.variableTextSizing,
-        extendedUnderlines = capabilities.extendedUnderlines,
-      )
-  }
-}
+)
 
 /** Inbound NDJSON control messages sent by an external host CLI to `StreamProtocol`. */
 @Serializable
@@ -206,6 +193,17 @@ public sealed interface StreamOutboundMessage {
   public data class Error(public val code: String, public val message: String) :
     StreamOutboundMessage
 }
+
+internal fun ProfileCapabilities.toStreamCapabilities(): StreamCapabilities =
+  StreamCapabilities(
+    ansiLevel = ansiLevel.name.lowercase(Locale.ROOT),
+    synchronizedOutput = synchronizedOutput,
+    themeEvents = themeEvents,
+    inlineGraphics = inlineGraphics,
+    extendedKeyboard = extendedKeyboard,
+    variableTextSizing = variableTextSizing,
+    extendedUnderlines = extendedUnderlines,
+  )
 
 internal fun ProfileCompatibilityReport.toOutboundMessage():
   StreamOutboundMessage.CompatibilityReport =

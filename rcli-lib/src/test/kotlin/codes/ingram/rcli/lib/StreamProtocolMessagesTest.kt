@@ -247,10 +247,9 @@ class StreamProtocolMessagesTest {
   }
 
   @Test
-  fun streamCapabilitiesFrom_profileCapabilities_mapsAnsiLevelLowercaseAndFlags() {
+  fun toStreamCapabilities_profileCapabilities_mapsAnsiLevelLowercaseAndFlags() {
     val allEnabled =
-      StreamCapabilities.from(
-        ProfileCapabilities(
+      ProfileCapabilities(
           ansiLevel = AnsiLevel.TRUECOLOR,
           synchronizedOutput = true,
           themeEvents = true,
@@ -258,8 +257,8 @@ class StreamProtocolMessagesTest {
           extendedKeyboard = true,
           variableTextSizing = true,
           extendedUnderlines = true,
-        ),
-      )
+        )
+        .toStreamCapabilities()
     assertThat(allEnabled)
       .isEqualTo(
         StreamCapabilities(
@@ -273,9 +272,13 @@ class StreamProtocolMessagesTest {
         ),
       )
 
+    val encoded = STREAM_PROTOCOL_JSON.encodeToString(StreamCapabilities.serializer(), allEnabled)
+    assertThat(STREAM_PROTOCOL_JSON.decodeFromString(StreamCapabilities.serializer(), encoded))
+      .isEqualTo(allEnabled)
+
     val levelNames =
       AnsiLevel.entries.map { level ->
-        StreamCapabilities.from(ProfileCapabilities(ansiLevel = level)).ansiLevel
+        ProfileCapabilities(ansiLevel = level).toStreamCapabilities().ansiLevel
       }
     assertThat(levelNames).containsExactly("none", "ansi16", "ansi256", "truecolor").inOrder()
   }
