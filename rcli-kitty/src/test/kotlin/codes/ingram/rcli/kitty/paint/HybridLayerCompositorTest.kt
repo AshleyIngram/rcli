@@ -697,6 +697,70 @@ class HybridLayerCompositorRegressionTest {
     assertEquals(0x00, pixels[off + 1].toInt() and 0xFF)
     assertEquals(0xFF, pixels[off + 2].toInt() and 0xFF)
   }
+
+  @Test
+  fun flushTo_fractionalMetricsRightmostPixelColumn_doesNotCropOutEdgePixel() {
+    val fractional =
+      TerminalMetrics(columns = 15, rows = 9, cellPixelWidth = 10.7f, cellPixelHeight = 19.2f)
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    val surface = MutableTerminalSurface(fractional.columns, fractional.rows)
+    HybridLayerCompositor(fractional).use { compositor ->
+      assertEquals(161, compositor.surfaceWidth)
+      compositor.draw(CellRect(14, 0, 15, 1), Matrix2D.IDENTITY) {
+        it.drawRect(160f, 0f, 161f, 16f, red)
+      }
+      compositor.flushTo(surface)
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    assertEquals(CellRect(14, 0, 15, 1), layer.bounds)
+    assertEquals(12, layer.pixelWidth)
+    val pixels = layer.copyRgbaPixels()
+    val rightEdgeOff = (8 * layer.pixelWidth + (layer.pixelWidth - 1)) * 4
+    assertEquals(0xFF, pixels[rightEdgeOff].toInt() and 0xFF)
+    assertEquals(0x00, pixels[rightEdgeOff + 1].toInt() and 0xFF)
+    assertEquals(0x00, pixels[rightEdgeOff + 2].toInt() and 0xFF)
+    assertEquals(0xFF, pixels[rightEdgeOff + 3].toInt() and 0xFF)
+    // Negative control: unpainted pixel at the left side of the same cell crop remains transparent,
+    // and drawing strictly beyond surfaceWidth emits zero layers.
+    val leftEdgeOff = (8 * layer.pixelWidth) * 4
+    assertEquals(0, pixels[leftEdgeOff + 3].toInt() and 0xFF)
+
+    val outOfBoundsSurface = MutableTerminalSurface(fractional.columns, fractional.rows)
+    HybridLayerCompositor(fractional).use { compositor ->
+      compositor.draw(CellRect(14, 0, 15, 1), Matrix2D.IDENTITY) {
+        it.drawRect(161f, 0f, 165f, 16f, red)
+      }
+      compositor.flushTo(outOfBoundsSurface)
+    }
+    assertTrue(outOfBoundsSurface.buildFrame().graphicsLayers.isEmpty())
+  }
+
+  @Test
+  fun draw_fractionalMetricsCellBoundaryPixel_marksForegroundMaskMatchingPxToCol() {
+    val fractional =
+      TerminalMetrics(columns = 20, rows = 10, cellPixelWidth = 8.4f, cellPixelHeight = 16.3f)
+    assertEquals(2, fractional.pxToCol(25f))
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    val blue = PaintState(color = 0xFF0000FF.toInt())
+    HybridLayerCompositor(fractional).use { compositor ->
+      compositor.markTextCells(CellRect(3, 0, 4, 1))
+      compositor.draw(CellRect(2, 0, 4, 1), Matrix2D.IDENTITY) {
+        it.drawRect(25f, 0f, 26f, 16f, red)
+      }
+      assertTrue(compositor.overlapsForeground(CellRect(2, 0, 3, 1)))
+      assertTrue(compositor.overlapsForeground(CellRect(3, 0, 4, 1)))
+      // Negative controls: adjacent empty cells remain unmarked.
+      assertFalse(compositor.overlapsForeground(CellRect(1, 0, 2, 1)))
+      assertFalse(compositor.overlapsForeground(CellRect(4, 0, 5, 1)))
+
+      // Subsequent draw in cell col=2 must route to FOREGROUND to preserve painter's order.
+      compositor.draw(CellRect(2, 0, 3, 1), Matrix2D.IDENTITY) {
+        it.drawRect(20f, 0f, 26f, 16f, blue)
+      }
+      assertFalse(compositor.hasBackgroundBackend)
+      assertTrue(compositor.hasForegroundBackend)
+    }
+  }
 }
 
 private fun runEagerClipDrawAlpha(

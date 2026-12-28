@@ -404,19 +404,27 @@ class HybridLayerCompositor(
     var markedAny = false
     for (row in scanCells.top until scanCells.bottom) {
       val pyTop =
-        (row.toDouble() * metrics.cellPixelHeight).roundToInt().coerceIn(region.top, region.bottom)
-      val pyBottom =
-        ((row + 1).toDouble() * metrics.cellPixelHeight).roundToInt().coerceIn(pyTop, region.bottom)
+        floor(row.toDouble() * metrics.cellPixelHeight).toInt().coerceIn(region.top, region.bottom)
+      val rawPyBottom =
+        if (row + 1 >= metrics.rows) {
+          surfaceHeight
+        } else {
+          ceil((row + 1).toDouble() * metrics.cellPixelHeight).toInt()
+        }
+      val pyBottom = rawPyBottom.coerceIn(pyTop, region.bottom)
       val rowOffset = row * metrics.columns
       for (col in scanCells.left until scanCells.right) {
         val index = rowOffset + col
         if (foregroundMask[index]) continue
         val pxLeft =
-          (col.toDouble() * metrics.cellPixelWidth).roundToInt().coerceIn(region.left, region.right)
-        val pxRight =
-          ((col + 1).toDouble() * metrics.cellPixelWidth)
-            .roundToInt()
-            .coerceIn(pxLeft, region.right)
+          floor(col.toDouble() * metrics.cellPixelWidth).toInt().coerceIn(region.left, region.right)
+        val rawPxRight =
+          if (col + 1 >= metrics.columns) {
+            surfaceWidth
+          } else {
+            ceil((col + 1).toDouble() * metrics.cellPixelWidth).toInt()
+          }
+        val pxRight = rawPxRight.coerceIn(pxLeft, region.right)
         if (cellHasVisiblePixel(region, pxLeft, pyTop, pxRight, pyBottom, pixels)) {
           foregroundMask[index] = true
           markedAny = true
@@ -743,17 +751,23 @@ private fun unionCellRects(a: CellRect, b: CellRect): CellRect =
 
 private fun HybridLayerCompositor.cellRectToPixelRect(cellRect: CellRect): PixelRect {
   val cropLeft =
-    (cellRect.left.toDouble() * metrics.cellPixelWidth).roundToInt().coerceIn(0, surfaceWidth - 1)
+    floor(cellRect.left.toDouble() * metrics.cellPixelWidth).toInt().coerceIn(0, surfaceWidth - 1)
   val cropTop =
-    (cellRect.top.toDouble() * metrics.cellPixelHeight).roundToInt().coerceIn(0, surfaceHeight - 1)
-  val cropRight =
-    (cellRect.right.toDouble() * metrics.cellPixelWidth)
-      .roundToInt()
-      .coerceIn(cropLeft + 1, surfaceWidth)
-  val cropBottom =
-    (cellRect.bottom.toDouble() * metrics.cellPixelHeight)
-      .roundToInt()
-      .coerceIn(cropTop + 1, surfaceHeight)
+    floor(cellRect.top.toDouble() * metrics.cellPixelHeight).toInt().coerceIn(0, surfaceHeight - 1)
+  val rawRight =
+    if (cellRect.right >= metrics.columns) {
+      surfaceWidth
+    } else {
+      ceil(cellRect.right.toDouble() * metrics.cellPixelWidth).toInt()
+    }
+  val rawBottom =
+    if (cellRect.bottom >= metrics.rows) {
+      surfaceHeight
+    } else {
+      ceil(cellRect.bottom.toDouble() * metrics.cellPixelHeight).toInt()
+    }
+  val cropRight = rawRight.coerceIn(cropLeft + 1, surfaceWidth)
+  val cropBottom = rawBottom.coerceIn(cropTop + 1, surfaceHeight)
   return PixelRect(cropLeft, cropTop, cropRight, cropBottom)
 }
 
