@@ -3,6 +3,7 @@ package codes.ingram.rcli.lib
 import androidx.compose.remote.core.CoreDocument
 import androidx.compose.remote.core.RemoteClock
 import androidx.compose.remote.core.RemoteComposeBuffer
+import androidx.compose.remote.core.SystemClock
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
 import codes.ingram.rcli.core.context.BitmapLoader
@@ -38,7 +39,7 @@ public class RcliPlayer(
   /** Active [TerminalProfile] used for compatibility checks and rendering. */
   public val profile: TerminalProfile,
   private val emitterFactory: FrameEmitterFactory,
-  private val clock: RemoteClock = RemoteClock.SYSTEM,
+  private val clock: RemoteClock = SystemClock(),
   private val bitmapLoader: BitmapLoader = DefaultBitmapLoader,
 ) {
   /**
@@ -168,8 +169,34 @@ public class RcliPlayer(
     }
   }
 
+  /** Creates a [StreamProtocol] bound to this player for stdio or Unix domain socket sessions. */
+  public fun createStreamProtocol(
+    initialViewport: EmbeddedViewport = EmbeddedViewport.of(columns = 80, rows = 24),
+    initialTheme: TerminalTheme = TerminalTheme.UNKNOWN,
+    maxFrameBytes: Int = StreamProtocol.DEFAULT_MAX_FRAME_BYTES,
+  ): StreamProtocol = StreamProtocol(this, initialViewport, initialTheme, maxFrameBytes)
+
   internal fun createEmitter(viewport: EmbeddedViewport): TerminalFrameEmitter =
     emitterFactory.create(viewport)
+
+  internal fun openStreamView(
+    profile: TerminalProfile,
+    viewport: EmbeddedViewport,
+    initialTheme: TerminalTheme,
+    onHostAction: (HostActionEvent) -> Unit,
+  ): EmbeddedRemoteComposeView =
+    EmbeddedRemoteComposeView(
+      EmbeddedViewConfig(
+        profile = profile,
+        emitterFactory = emitterFactory,
+        clock = if (clock === RemoteClock.SYSTEM) SystemClock() else clock,
+        bitmapLoader = bitmapLoader,
+        initialTheme = initialTheme,
+        onHostAction = onHostAction,
+        onHaptic = {},
+      ),
+      viewport,
+    )
 
   public companion object {
     private val NO_OP_BITMAP_LOADER: BitmapLoader = BitmapLoader { _, _, _, _, _ -> null }
@@ -181,7 +208,7 @@ public class RcliPlayer(
     public fun standard(
       ansiLevel: AnsiLevel = AnsiLevel.TRUECOLOR,
       useQuadrantCanvas: Boolean = false,
-      clock: RemoteClock = RemoteClock.SYSTEM,
+      clock: RemoteClock = SystemClock(),
       bitmapLoader: BitmapLoader = DefaultBitmapLoader,
     ): RcliPlayer {
       val profile =
@@ -207,7 +234,7 @@ public class RcliPlayer(
     public fun custom(
       profile: TerminalProfile,
       emitterFactory: FrameEmitterFactory,
-      clock: RemoteClock = RemoteClock.SYSTEM,
+      clock: RemoteClock = SystemClock(),
       bitmapLoader: BitmapLoader = DefaultBitmapLoader,
     ): RcliPlayer =
       RcliPlayer(
