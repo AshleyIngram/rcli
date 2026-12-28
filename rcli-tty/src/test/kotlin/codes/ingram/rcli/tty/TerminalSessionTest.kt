@@ -37,6 +37,7 @@ import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import com.google.common.truth.Truth.assertThat
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.time.ZoneOffset
@@ -740,6 +741,521 @@ class TerminalSessionMutationTest {
     assertFailsWith<IllegalStateException> { session.setVariableOverride("k", "v") }
     assertFailsWith<IllegalStateException> { session.clearVariableOverride("k") }
   }
+}
+
+class TerminalSessionHardeningTest {
+
+  @Test
+  fun close_concurrentWhileRunActive_exitsCleanlyWithoutRouterErrorOrDoubleClose() = runBlocking {
+    repeat(10) {
+      val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4))
+      val emitterClosed = AtomicInteger(0)
+      val emitter = CloseableStandardEmitter(onClose = { emitterClosed.incrementAndGet() })
+      val started = CountDownLatch(1)
+      backend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("ACTIVE")) started.countDown()
+      }
+      val session =
+        TerminalSession(
+          backend = backend,
+          config =
+            noProbeConfig(
+              rendererFactory = TerminalRendererFactory.fixed(StandardTerminalProfile(), emitter),
+              protocol = noProbeProtocol(idlePollTimeoutMs = 1L),
+            ),
+          pollDispatcher = Dispatchers.IO,
+        )
+      val runJob = launch(Dispatchers.Default) { session.run(encodeTextDocument("ACTIVE")) }
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue()
+      backend.pushInput("abc")
+      session.close()
+      runJob.join()
+      session.close()
+
+      assertThat(emitterClosed.get()).isEqualTo(1)
+      assertThat(session.isRunning).isFalse()
+      assertThat(backend.isRawMode).isFalse()
+      assertThat(backend.isClosed).isFalse()
+      assertThat(backend.writtenText()).contains("\u001B[?1049l")
+    }
+  }
+
+  @Test
+  fun close_concurrentDuringCapabilityProbe_closesEmittersOnceWithoutAltScreenEntry() =
+    runBlocking {
+      val probeStarted = CountDownLatch(1)
+      val closeDone = CountDownLatch(1)
+      val initCloseCount = AtomicInteger(0)
+      val probedCloseCount = AtomicInteger(0)
+      val createCount = AtomicInteger(0)
+      val backend =
+        BlockingProbeBackend(
+          probeStarted = probeStarted,
+          releaseProbe = closeDone,
+          env = mapOf("TERM" to "xterm-256color"),
+        )
+      val session =
+        TerminalSession(
+          backend = backend,
+          config =
+            TerminalSessionConfig(
+              capabilities = null,
+              rendererFactory =
+                TerminalRendererFactory { _, _ ->
+                  val idx = createCount.getAndIncrement()
+                  val counter = if (idx == 0) initCloseCount else probedCloseCount
+                  TerminalRenderer(
+                    StandardTerminalProfile(),
+                    CloseableStandardEmitter(onClose = { counter.incrementAndGet() }),
+                  )
+                },
+              protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+            ),
+          pollDispatcher = Dispatchers.IO,
+        )
+
+      val runJob = launch(Dispatchers.Default) { session.run(encodeTextDocument("PROBE")) }
+      assertThat(probeStarted.await(5, TimeUnit.SECONDS)).isTrue()
+      session.close()
+      closeDone.countDown()
+      runJob.join()
+
+      assertThat(initCloseCount.get()).isEqualTo(1)
+      if (createCount.get() > 1) assertThat(probedCloseCount.get()).isEqualTo(1)
+      assertThat(backend.writtenText()).doesNotContain("\u001B[?1049h")
+      assertThat(backend.isRawMode).isFalse()
+      assertThat(session.isRunning).isFalse()
+    }
+
+  @Test
+  fun close_concurrentRenderAndKeyIntercept_blocksPostExitOutputAndActions() = runBlocking {
+    val writeStarted = CountDownLatch(1)
+    val closeDone = CountDownLatch(1)
+    val emitterClosed = AtomicInteger(0)
+    val frameEmitter =
+      object : TerminalFrameEmitter, AutoCloseable {
+        override fun emitFull(frame: TerminalFrame): String = "FRAME_PAYLOAD_XYZ"
+
+        override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String = ""
+
+        override fun close() {
+          emitterClosed.incrementAndGet()
+        }
+      }
+    val renderBackend =
+      TestTerminalBackend(initialSize = TerminalSize(20, 4)).apply {
+        onWrite = { bytes ->
+          if (bytes.toString(StandardCharsets.UTF_8).contains("FRAME_PAYLOAD_XYZ")) {
+            writeStarted.countDown()
+            closeDone.await(5, TimeUnit.SECONDS)
+          }
+        }
+      }
+    val renderSession =
+      TerminalSession(
+        backend = renderBackend,
+        config =
+          noProbeConfig(
+            rendererFactory =
+              TerminalRendererFactory.fixed(StandardTerminalProfile(), frameEmitter),
+            protocol = noProbeProtocol(idlePollTimeoutMs = 5L),
+          ),
+        pollDispatcher = Dispatchers.IO,
+      )
+    val runJob = launch(Dispatchers.Default) { renderSession.run(encodeTextDocument("R")) }
+    assertThat(writeStarted.await(5, TimeUnit.SECONDS)).isTrue()
+    renderSession.close()
+    closeDone.countDown()
+    runJob.join()
+
+    val out = renderBackend.writtenText()
+    val exitIdx = out.indexOf("\u001B[?1049l")
+    val frameIdx = out.indexOf("FRAME_PAYLOAD_XYZ")
+    assertThat(exitIdx).isAtLeast(0)
+    assertThat(frameIdx).isAtLeast(0)
+    assertThat(frameIdx).isLessThan(exitIdx)
+    assertThat(emitterClosed.get()).isEqualTo(1)
+    assertThat(renderBackend.isRawMode).isFalse()
+
+    // close() inside onKeyIntercept returning false must not dispatch or fire onHostAction.
+    val interceptBackend =
+      TestTerminalBackend(initialSize = TerminalSize(20, 8)).apply { pushInput("\t\r") }
+    val hostActions = AtomicInteger(0)
+    val interceptRef = AtomicReference<TerminalSession>()
+    val interceptSession =
+      newSession(
+        interceptBackend,
+        noProbeConfig(
+          onHostAction = { hostActions.incrementAndGet() },
+          onKeyIntercept = { key ->
+            if (key.code == KeyCode.Enter) interceptRef.get().close()
+            false
+          },
+        ),
+      )
+    interceptRef.set(interceptSession)
+    interceptSession.run(encodeButtonOnlyDocument(actionId = 9))
+    assertThat(hostActions.get()).isEqualTo(0)
+    assertThat(interceptBackend.isRawMode).isFalse()
+  }
+
+  @Test
+  fun run_overloadedContinuousAnimation_processesCtrlCWithoutInputStarvation() = runBlocking {
+    val backend = SessionFakeClockBackend(initialSize = TerminalSize(20, 4))
+    val frames = AtomicInteger(0)
+    val slowEmitter =
+      object : TerminalFrameEmitter {
+        override fun emitFull(frame: TerminalFrame): String = renderSlow()
+
+        override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String =
+          renderSlow()
+
+        private fun renderSlow(): String {
+          val n = frames.incrementAndGet()
+          // Advance clock past the 10ms WakeIn deadline so waitMs == 0L on every iteration.
+          backend.nowNanos += 20_000_000L
+          if (n == 1) backend.enqueue(0x03)
+          return "F$n"
+        }
+      }
+    val session =
+      newSession(
+        backend = backend,
+        config =
+          noProbeConfig(
+            rendererFactory = TerminalRendererFactory.fixed(StandardTerminalProfile(), slowEmitter),
+          ),
+        clock = backend.remoteClock,
+        clockNanos = backend::nowNanos,
+      )
+    session.use { it.run(encodeWakeInDocument(wakeSeconds = 0.01f)) }
+
+    assertThat(frames.get()).isAtMost(2)
+    assertThat(backend.isRawMode).isFalse()
+    assertThat(session.isRunning).isFalse()
+  }
+
+  @Test
+  fun run_teardownFailureAndPartialEnter_preservesPrimaryExceptionAndRestoresModes() = runBlocking {
+    // Primary callback error is preserved with teardown IOException attached as suppressed.
+    val teardownFailBackend =
+      FaultInjectingBackend(
+        failWriteWhen = { it.contains("\u001B[?1049l") },
+        writeError = IOException("broken-pipe-on-teardown"),
+      )
+    teardownFailBackend.delegate.pushInput("x")
+    val errSession =
+      newSession(
+        teardownFailBackend,
+        noProbeConfig(onKeyIntercept = { error("original-callback-error") }),
+      )
+    val thrown = assertFailsWith<IllegalStateException> { errSession.run(encodeTextDocument("E")) }
+    assertThat(thrown.message).isEqualTo("original-callback-error")
+    assertThat(thrown.suppressed).hasLength(1)
+    assertThat(thrown.suppressed[0]).isInstanceOf(IOException::class.java)
+    assertThat(thrown.suppressed[0].message).isEqualTo("broken-pipe-on-teardown")
+    assertThat(teardownFailBackend.isRawMode).isFalse()
+    assertThat(errSession.isRunning).isFalse()
+    errSession.close()
+
+    // Partial enterTerminalModes flush failure still attempts to restore alt-screen and raw mode.
+    val flushCalls = AtomicInteger(0)
+    val partialEnterBackend =
+      FaultInjectingBackend(
+        failFlushWhen = { flushCalls.incrementAndGet() == 1 },
+        flushError = IOException("flush-failed"),
+      )
+    val partialSession = newSession(partialEnterBackend, noProbeConfig())
+    val flushThrown = assertFailsWith<IOException> { partialSession.run(encodeTextDocument("P")) }
+    assertThat(flushThrown.message).isEqualTo("flush-failed")
+    assertThat(partialEnterBackend.delegate.writtenText()).contains("\u001B[?1049h")
+    assertThat(partialEnterBackend.delegate.writtenText()).contains("\u001B[?1049l")
+    assertThat(partialEnterBackend.isRawMode).isFalse()
+    partialSession.close()
+
+    // Clean EOF exit with broken pipe on teardown does not crash.
+    val brokenPipeEof =
+      FaultInjectingBackend(
+        failWriteWhen = { it.contains("\u001B[?1049l") },
+        writeError = IOException("broken-pipe"),
+      )
+    brokenPipeEof.delegate.pushEof()
+    newSession(brokenPipeEof, noProbeConfig()).use { it.run(encodeTextDocument("EOF")) }
+    assertThat(brokenPipeEof.isRawMode).isFalse()
+  }
+
+  @Test
+  fun composeFrameWire_preWrappedSyncWithPrefixes_emitsSingleOuterSyncEnvelope() = runBlocking {
+    val syncCaps =
+      TerminalCapabilities(
+        ansiLevel = AnsiLevel.TRUECOLOR,
+        synchronizedOutput = true,
+        kittyGraphics = true,
+      )
+
+    // 1. Pre-wrapped 2026 emitter + inline rewind produces single outer 2026 h/l pair.
+    val inlineBackend = TestTerminalBackend(initialSize = TerminalSize(20, 10))
+    val inlineFrames = AtomicInteger(0)
+    val inlineRef = AtomicReference<TerminalSession>()
+    val inlineSwapped = AtomicBoolean(false)
+    inlineBackend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("PRE1") && inlineSwapped.compareAndSet(false, true)) {
+        inlineRef.get().setDocument(encodeTextDocument("TWO"))
+      } else if (text.contains("PRE2")) {
+        inlineRef.get().requestExit()
+      }
+    }
+    val preWrappedInline =
+      object : TerminalFrameEmitter {
+        override fun emitFull(frame: TerminalFrame): String =
+          "\u001B[?2026hPRE${inlineFrames.incrementAndGet()}\u001B[?2026l"
+
+        override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String = ""
+      }
+    val inlineSession =
+      newSession(
+        inlineBackend,
+        noProbeConfig(
+          mode = TerminalSessionMode.Inline(rows = 4, clearOnExit = true),
+          capabilities = syncCaps,
+          rendererFactory =
+            TerminalRendererFactory.fixed(StandardTerminalProfile(), preWrappedInline),
+        ),
+      )
+    inlineRef.set(inlineSession)
+    inlineSession.use { it.run(encodeTextDocument("ONE")) }
+    val inlineOut = inlineBackend.writtenText()
+    assertThat(inlineOut).contains("\u001B[?2026h\r\u001B[3A\u001B[JPRE2\u001B[?2026l")
+    assertThat(countOccurrences(inlineOut, TerminalSessionVt.SYNC_OUTPUT_BEGIN)).isEqualTo(2)
+    assertThat(countOccurrences(inlineOut, TerminalSessionVt.SYNC_OUTPUT_END)).isEqualTo(2)
+
+    // 2. Pre-wrapped 2026 emitter + Kitty graphics clear on swapProfile has zero nested 2026 h/l.
+    val kittyBackend = TestTerminalBackend(initialSize = TerminalSize(20, 4))
+    val kittyRef = AtomicReference<TerminalSession>()
+    val swapped = AtomicBoolean(false)
+    val preWrappedKitty =
+      object : TerminalFrameEmitter {
+        override fun emitFull(frame: TerminalFrame): String = "\u001B[?2026hKITTY\u001B[?2026l"
+
+        override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String = ""
+      }
+    kittyBackend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("KITTY") && swapped.compareAndSet(false, true)) {
+        kittyRef.get().swapProfile(StandardTerminalProfile(), preWrappedKitty)
+      } else if (swapped.get() && text.contains(TerminalSessionVt.KITTY_CLEAR_GRAPHICS)) {
+        kittyRef.get().requestExit()
+      }
+    }
+    val kittySession =
+      newSession(
+        kittyBackend,
+        noProbeConfig(
+          capabilities = syncCaps,
+          rendererFactory =
+            TerminalRendererFactory.fixed(InlineGraphicsTestProfile(), preWrappedKitty),
+        ),
+      )
+    kittyRef.set(kittySession)
+    kittySession.use { it.run(encodeTextDocument("K")) }
+    val kittyOut = kittyBackend.writtenText()
+    assertThat(kittyOut)
+      .contains("\u001B[?2026h${TerminalSessionVt.KITTY_CLEAR_GRAPHICS}KITTY\u001B[?2026l")
+    assertThat(countOccurrences(kittyOut, TerminalSessionVt.SYNC_OUTPUT_BEGIN)).isEqualTo(2)
+    assertThat(countOccurrences(kittyOut, TerminalSessionVt.SYNC_OUTPUT_END)).isEqualTo(2)
+  }
+
+  @Test
+  fun run_inlineEmptyRedrawAndVerticalShrink_resetsDrawnRowsAndRewindsExactHeight() = runBlocking {
+    // Empty full inline redraw after rewind resets inlineDrawnRows so exit emits no second rewind.
+    val emptyRedrawBackend = TestTerminalBackend(initialSize = TerminalSize(20, 10))
+    val emptyFrames = AtomicInteger(0)
+    val emptyRef = AtomicReference<TerminalSession>()
+    val swappedDoc = AtomicBoolean(false)
+    emptyRedrawBackend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("FIRST") && swappedDoc.compareAndSet(false, true)) {
+        emptyRef.get().setDocument(encodeTextDocument("B"))
+      } else if (swappedDoc.get() && text.contains("\r\u001B[3A\u001B[J")) {
+        emptyRef.get().requestExit()
+      }
+    }
+    val emptySecondEmitter =
+      object : TerminalFrameEmitter {
+        override fun emitFull(frame: TerminalFrame): String =
+          if (emptyFrames.incrementAndGet() == 1) "FIRST" else ""
+
+        override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String = ""
+      }
+    val emptySession =
+      newSession(
+        emptyRedrawBackend,
+        noProbeConfig(
+          mode = TerminalSessionMode.Inline(rows = 4, clearOnExit = true),
+          rendererFactory =
+            TerminalRendererFactory.fixed(StandardTerminalProfile(), emptySecondEmitter),
+        ),
+      )
+    emptyRef.set(emptySession)
+    emptySession.use { it.run(encodeTextDocument("A")) }
+    assertThat(countOccurrences(emptyRedrawBackend.writtenText(), "\r\u001B[3A\u001B[J"))
+      .isEqualTo(1)
+
+    // Inline vertical shrink (10 -> 2 rows) rewinds 4 rows on resize and 2 rows on exit.
+    val shrinkBackend = TestTerminalBackend(initialSize = TerminalSize(20, 10))
+    val shrinkRef = AtomicReference<TerminalSession>()
+    val shrunk = AtomicBoolean(false)
+    shrinkBackend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("SH") && shrunk.compareAndSet(false, true)) {
+        shrinkBackend.resize(20, 2, emitSignal = true)
+      } else if (shrunk.get() && text.contains("\r\u001B[3A\u001B[J")) {
+        shrinkRef.get().requestExit()
+      }
+    }
+    val shrinkSession =
+      newSession(
+        shrinkBackend,
+        noProbeConfig(mode = TerminalSessionMode.Inline(rows = 4, clearOnExit = true)),
+      )
+    shrinkRef.set(shrinkSession)
+    shrinkSession.use { it.run(encodeTextDocument("SH")) }
+    val shrinkOut = shrinkBackend.writtenText()
+    assertThat(shrinkOut).contains("\r\u001B[3A\u001B[J")
+    assertThat(shrinkOut).contains("\r\u001B[1A\u001B[J\u001B[0m\u001B[?25h")
+  }
+
+  @Test
+  fun setTheme_explicitBeforeRunWithActiveProbe_preservesExplicitThemeOverProbedTheme() =
+    runBlocking {
+      val sessionRef = AtomicReference<TerminalSession>()
+      val backend =
+        TestTerminalBackend(
+          initialSize = TerminalSize(20, 4),
+          env = mapOf("COLORTERM" to "truecolor"),
+          autoResponder = { written ->
+            if (written.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+              "\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c".toByteArray(StandardCharsets.UTF_8)
+            } else {
+              null
+            }
+          },
+          onWrite = { written ->
+            if (written.toString(StandardCharsets.UTF_8).contains("\u001B[?1049h")) {
+              sessionRef.get().requestExit()
+            }
+          },
+        )
+      val session =
+        newSession(
+          backend,
+          TerminalSessionConfig(
+            capabilities = null,
+            initialTheme = null,
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 50L),
+          ),
+        )
+      sessionRef.set(session)
+      session.setTheme(TerminalTheme.LIGHT)
+      session.use { it.run() }
+
+      assertThat(session.currentCapabilities.synchronizedOutput).isTrue()
+      assertThat(session.currentTheme).isEqualTo(TerminalTheme.LIGHT)
+    }
+}
+
+private fun countOccurrences(text: String, needle: String): Int {
+  var count = 0
+  var idx = text.indexOf(needle)
+  while (idx >= 0) {
+    count++
+    idx = text.indexOf(needle, idx + needle.length)
+  }
+  return count
+}
+
+private class BlockingProbeBackend(
+  private val probeStarted: CountDownLatch,
+  private val releaseProbe: CountDownLatch,
+  private val env: Map<String, String> = emptyMap(),
+) : TerminalBackend {
+  private val delegate = TestTerminalBackend(initialSize = TerminalSize(20, 4), env = env)
+  private val blockedOnce = AtomicBoolean(false)
+
+  override val isRawMode: Boolean
+    get() = delegate.isRawMode
+
+  override val isClosed: Boolean
+    get() = delegate.isClosed
+
+  fun writtenText(): String = delegate.writtenText()
+
+  override fun size(): TerminalSize = delegate.size()
+
+  override fun enterRawMode() = delegate.enterRawMode()
+
+  override fun exitRawMode() = delegate.exitRawMode()
+
+  override fun readByte(timeoutMs: Long): Int {
+    if (blockedOnce.compareAndSet(false, true)) {
+      probeStarted.countDown()
+      releaseProbe.await(5, TimeUnit.SECONDS)
+      return TerminalBackend.READ_TIMEOUT
+    }
+    return delegate.readByte(timeoutMs)
+  }
+
+  override fun write(bytes: ByteArray) = delegate.write(bytes)
+
+  override fun flush() = delegate.flush()
+
+  override fun onSignal(signal: TerminalSignal, handler: () -> Unit): AutoCloseable =
+    delegate.onSignal(signal, handler)
+
+  override fun getEnv(name: String): String? = delegate.getEnv(name)
+
+  override fun close() = delegate.close()
+}
+
+private class FaultInjectingBackend(
+  private val failWriteWhen: (String) -> Boolean = { false },
+  private val writeError: Throwable = IOException("write-error"),
+  private val failFlushWhen: () -> Boolean = { false },
+  private val flushError: Throwable = IOException("flush-error"),
+) : TerminalBackend {
+  val delegate = TestTerminalBackend(initialSize = TerminalSize(20, 4))
+
+  override val isRawMode: Boolean
+    get() = delegate.isRawMode
+
+  override val isClosed: Boolean
+    get() = delegate.isClosed
+
+  override fun size(): TerminalSize = delegate.size()
+
+  override fun enterRawMode() = delegate.enterRawMode()
+
+  override fun exitRawMode() = delegate.exitRawMode()
+
+  override fun readByte(timeoutMs: Long): Int = delegate.readByte(timeoutMs)
+
+  override fun write(bytes: ByteArray) {
+    delegate.write(bytes)
+    if (failWriteWhen(bytes.toString(StandardCharsets.UTF_8))) throw writeError
+  }
+
+  override fun flush() {
+    if (failFlushWhen()) throw flushError
+    delegate.flush()
+  }
+
+  override fun onSignal(signal: TerminalSignal, handler: () -> Unit): AutoCloseable =
+    delegate.onSignal(signal, handler)
+
+  override fun getEnv(name: String): String? = delegate.getEnv(name)
+
+  override fun close() = delegate.close()
 }
 
 private suspend fun runUntilText(

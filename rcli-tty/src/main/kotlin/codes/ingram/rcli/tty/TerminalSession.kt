@@ -14,6 +14,7 @@ import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.core.surface.TerminalMetrics
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -51,7 +52,6 @@ internal constructor(
   private val running = AtomicBoolean(false)
   private val exitRequested = AtomicBoolean(false)
   private val closed = AtomicBoolean(false)
-  private val modesActive = AtomicBoolean(false)
   private val variableOverrides = LinkedHashMap<String, Any>()
   private val pendingHostActions = ArrayDeque<HostActionEvent>()
 
@@ -65,8 +65,10 @@ internal constructor(
       config.densityOverride,
     )
   private var theme: TerminalTheme = config.initialTheme ?: capabilities.theme
+  private var themeExplicitlySet: Boolean = config.initialTheme != null
   private var profile: TerminalProfile
   private var emitter: TerminalFrameEmitter
+  private var emitterClosed: Boolean = false
   private var player: TerminalDocumentPlayer
   private val scheduler: FrameScheduler
 
@@ -112,6 +114,9 @@ internal constructor(
   internal val currentTargetFps: Int
     get() = stateLock.withLock { scheduler.targetFps }
 
+  private val shouldStop: Boolean
+    get() = exitRequested.get() || closed.get()
+
   /** Decodes and loads [bytes] atomically, scheduling an immediate redraw on success. */
   fun setDocument(bytes: ByteArray): ProfileCompatibilityReport {
     val copy = bytes.copyOf()
@@ -155,6 +160,7 @@ internal constructor(
   /** Updates active [TerminalTheme] and schedules an immediate redraw if changed. */
   fun setTheme(theme: TerminalTheme) = stateLock.withLock {
     check(!closed.get()) { "TerminalSession is closed" }
+    themeExplicitlySet = true
     if (this.theme == theme) return@withLock
     this.theme = theme
     player.setTheme(theme)
@@ -185,11 +191,26 @@ internal constructor(
   fun requestExit() = exitRequested.set(true)
 
   /** Runs the interactive loop until exit, interrupt, EOF, or cancellation; always restores TTY. */
+  @Suppress("TooGenericExceptionCaught") // Captures primaryError so teardown cannot mask it.
   suspend fun run(initialDocument: ByteArray? = null) {
-    check(!closed.get()) { "TerminalSession is closed" }
-    check(running.compareAndSet(false, true)) { "TerminalSession is already running" }
+    stateLock.withLock {
+      check(!closed.get()) { "TerminalSession is closed" }
+      check(running.compareAndSet(false, true)) { "TerminalSession is already running" }
+    }
+    var primaryError: Throwable? = null
     try {
-      if (initialDocument != null) setDocument(initialDocument)
+      if (initialDocument != null) {
+        val copy = initialDocument.copyOf()
+        stateLock.withLock {
+          if (shouldStop) return
+          player.load(copy)
+          lastDocumentBytes = copy
+          lastEmittedFrame = null
+          stateGeneration++
+          scheduler.markDirty(immediate = true)
+        }
+      }
+      if (shouldStop) return
       if (!backend.isRawMode) {
         backend.enterRawMode()
         enteredRawMode = true
@@ -199,16 +220,17 @@ internal constructor(
           withContext(pollDispatcher) {
             TerminalCapabilityProber(timeoutMs = config.protocol.probeTimeoutMs).probe(backend)
           }
+        if (shouldStop) return
         applyProbedCapabilities(probed)
       }
+      if (shouldStop) return
       val modes = TerminalSessionVt.resolveModes(config.mode, currentCapabilities, config.protocol)
       val enterSeq = TerminalSessionVt.buildEnterSequence(modes)
+      enteredModes = modes
       if (enterSeq.isNotEmpty()) {
         backend.write(enterSeq)
         backend.flush()
       }
-      enteredModes = modes
-      modesActive.set(true)
       val bounds = stateLock.withLock { TerminalSize(metrics.columns, metrics.rows) }
       val router =
         InputRouter(
@@ -222,61 +244,75 @@ internal constructor(
         )
       activeRouter = router
       runEventLoop(router)
+    } catch (t: Throwable) {
+      primaryError = t
+      throw t
     } finally {
-      runAll(
-        listOf(::exitModesSafely, ::closeRouterSafely, ::exitRawModeSafely, { running.set(false) }),
-      )
+      teardownAfterRun(primaryError)
     }
   }
 
-  /** Idempotently marks closed, requests exit, restores modes, and closes any closeable emitter. */
+  /** Idempotently marks closed, requests exit, and closes any closeable emitter when idle. */
   override fun close() {
     if (!closed.compareAndSet(false, true)) return
     exitRequested.set(true)
-    val emitterToClose = stateLock.withLock { emitter as? AutoCloseable }
-    runAll(
-      listOfNotNull(
-        ::exitModesSafely,
-        ::closeRouterSafely,
-        ::exitRawModeSafely,
-        emitterToClose?.let { c -> { c.close() } },
-      ),
-    )
+    val emitterToClose = stateLock.withLock {
+      if (!running.get() && !emitterClosed) {
+        emitterClosed = true
+        emitter as? AutoCloseable
+      } else {
+        null
+      }
+    }
+    emitterToClose?.close()
   }
 
   private suspend fun runEventLoop(router: InputRouter) {
-    while (!exitRequested.get() && !closed.get() && currentCoroutineContext().isActive) {
+    var renderedWithoutPoll = false
+    while (!shouldStop && currentCoroutineContext().isActive) {
       val immediate = router.poll(0L)
-      if (immediate.isNotEmpty()) {
-        handleEvents(immediate, router)
-        if (exitRequested.get() || closed.get()) break
-      }
+      if (immediate.isNotEmpty()) handleEvents(immediate, router)
+      if (shouldStop) break
       val waitMs = stateLock.withLock {
         if (lastDocumentBytes == null) null else scheduler.nextDelayMs()
       }
       if (waitMs == 0L) {
-        renderAndEmitFrame()
-        currentCoroutineContext().ensureActive()
+        if (renderedWithoutPoll) pollAndHandle(router, 1L)
+        renderedWithoutPoll = false
+        if (!shouldStop) {
+          renderAndEmitFrame()
+          renderedWithoutPoll = true
+          currentCoroutineContext().ensureActive()
+        }
       } else {
-        val sliceMs = minOf(waitMs ?: Long.MAX_VALUE, config.protocol.idlePollTimeoutMs)
-        val polled = withContext(pollDispatcher) { router.poll(sliceMs) }
-        if (polled.isNotEmpty()) handleEvents(polled, router)
+        renderedWithoutPoll = false
+        pollAndHandle(router, minOf(waitMs ?: Long.MAX_VALUE, config.protocol.idlePollTimeoutMs))
       }
     }
   }
 
+  private suspend fun pollAndHandle(router: InputRouter, timeoutMs: Long) {
+    val polled = withContext(pollDispatcher) { router.poll(timeoutMs) }
+    if (polled.isNotEmpty()) handleEvents(polled, router)
+  }
+
   private fun applyProbedCapabilities(probed: TerminalCapabilities) {
     val renderer = config.rendererFactory.create(probed, config.mode)
-    var oldEmitter: TerminalFrameEmitter? = null
+    var emitterToClose: TerminalFrameEmitter? = null
     stateLock.withLock {
+      if (closed.get()) {
+        emitterToClose = renderer.emitter
+        return@withLock
+      }
       capabilities = probed
-      if (config.initialTheme == null && probed.theme != TerminalTheme.UNKNOWN) theme = probed.theme
+      if (!themeExplicitlySet && probed.theme != TerminalTheme.UNKNOWN) theme = probed.theme
       metrics =
         TerminalSessionVt.deriveMetrics(backend.size(), config.mode, probed, config.densityOverride)
-      oldEmitter =
+      val prev =
         installRendererLocked(renderer.profile, renderer.emitter, renderer.targetFps).second
+      if (prev !== renderer.emitter) emitterToClose = prev
     }
-    if (oldEmitter !== renderer.emitter) (oldEmitter as? AutoCloseable)?.close()
+    (emitterToClose as? AutoCloseable)?.close()
   }
 
   private fun installRendererLocked(
@@ -337,7 +373,7 @@ internal constructor(
           exitRequested.set(true)
           return
         }
-        if (config.onKeyIntercept(input)) return
+        if (config.onKeyIntercept(input) || shouldStop) return
         dispatchWithHostActions(true) { router.dispatch(input, player) }
       }
       is TerminalInputEvent.Pointer ->
@@ -347,11 +383,14 @@ internal constructor(
 
   private fun dispatchWithHostActions(immediate: Boolean, block: () -> Boolean) {
     val actions = stateLock.withLock {
-      if (lastDocumentBytes == null) return
+      if (shouldStop || lastDocumentBytes == null) return
       if (block()) scheduler.markDirty(immediate = immediate)
       drainHostActionsLocked()
     }
-    for (action in actions) config.onHostAction(action)
+    for (action in actions) {
+      if (shouldStop) return
+      config.onHostAction(action)
+    }
   }
 
   private fun handleResize(event: TerminalEvent.Resize, router: InputRouter) = stateLock.withLock {
@@ -384,7 +423,10 @@ internal constructor(
         scheduler.beginFrame(startNanos)
         player.renderFrame() to drainHostActionsLocked()
       }
-    for (action in actions) config.onHostAction(action)
+    for (action in actions) {
+      if (closed.get() || exitRequested.get()) return
+      config.onHostAction(action)
+    }
     val wire = stateLock.withLock {
       if (exitRequested.get() || closed.get() || stateGeneration != genBefore) {
         scheduler.finishFrame(result, startNanos)
@@ -395,8 +437,12 @@ internal constructor(
       built
     }
     if (wire.isNotEmpty() && !backend.isClosed) {
-      backend.write(wire)
-      backend.flush()
+      try {
+        backend.write(wire)
+        backend.flush()
+      } catch (e: IllegalStateException) {
+        if (!backend.isClosed) throw e
+      }
     }
   }
 
@@ -405,21 +451,22 @@ internal constructor(
     val isFull =
       prev == null || prev.grid.columns != frame.grid.columns || prev.grid.rows != frame.grid.rows
     val rawWire = if (isFull) emitter.emitFull(frame) else emitter.emitDiff(prev, frame)
-    val payload = buildString {
+    val rewoundInline = config.mode is TerminalSessionMode.Inline && isFull && inlineDrawnRows > 0
+    val prefix = buildString {
       if (pendingGraphicsClear) {
         append(TerminalSessionVt.KITTY_CLEAR_GRAPHICS)
         pendingGraphicsClear = false
       }
-      if (config.mode is TerminalSessionMode.Inline && isFull && inlineDrawnRows > 0) {
+      if (rewoundInline) {
         append(TerminalSessionVt.buildInlineRewindAndClear(inlineDrawnRows))
       }
-      append(rawWire)
     }
     lastEmittedFrame = frame
-    if (config.mode is TerminalSessionMode.Inline && rawWire.isNotEmpty()) {
-      inlineDrawnRows = frame.grid.rows
+    if (config.mode is TerminalSessionMode.Inline) {
+      if (rawWire.isNotEmpty()) inlineDrawnRows = frame.grid.rows
+      else if (rewoundInline) inlineDrawnRows = 0
     }
-    return TerminalSessionVt.wrapSynchronizedOutput(payload, capabilities.synchronizedOutput)
+    return TerminalSessionVt.composeFrameWire(prefix, rawWire, capabilities.synchronizedOutput)
   }
 
   private fun createPlayerLocked(
@@ -444,8 +491,37 @@ internal constructor(
     if (pendingHostActions.isEmpty()) emptyList()
     else List(pendingHostActions.size) { pendingHostActions.removeFirst() }
 
+  @Suppress("TooGenericExceptionCaught") // Rethrows or attaches teardown errors to primaryError.
+  private fun teardownAfterRun(primaryError: Throwable?) {
+    try {
+      runAll(
+        listOf(
+          ::exitModesSafely,
+          {
+            val router = activeRouter
+            activeRouter = null
+            router?.close()
+            Unit
+          },
+          {
+            if (enteredRawMode) {
+              enteredRawMode = false
+              backend.exitRawMode()
+            }
+          },
+          ::releaseRunningAndCloseEmitter,
+        ),
+      )
+    } catch (e: IOException) {
+      primaryError?.addSuppressed(e)
+    } catch (e: IllegalStateException) {
+      if (primaryError != null) primaryError.addSuppressed(e) else if (!backend.isClosed) throw e
+    } catch (e: Throwable) {
+      if (primaryError != null) primaryError.addSuppressed(e) else throw e
+    }
+  }
+
   private fun exitModesSafely() {
-    if (!modesActive.compareAndSet(true, false)) return
     val modes = enteredModes ?: return
     enteredModes = null
     if (backend.isClosed) return
@@ -459,16 +535,17 @@ internal constructor(
     }
   }
 
-  private fun closeRouterSafely() {
-    val router = activeRouter ?: return
-    activeRouter = null
-    router.close()
-  }
-
-  private fun exitRawModeSafely() {
-    if (!enteredRawMode) return
-    enteredRawMode = false
-    backend.exitRawMode()
+  private fun releaseRunningAndCloseEmitter() {
+    val emitterToClose = stateLock.withLock {
+      running.set(false)
+      if (closed.get() && !emitterClosed) {
+        emitterClosed = true
+        emitter as? AutoCloseable
+      } else {
+        null
+      }
+    }
+    emitterToClose?.close()
   }
 
   companion object {
