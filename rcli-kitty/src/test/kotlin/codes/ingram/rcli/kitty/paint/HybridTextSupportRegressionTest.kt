@@ -1,0 +1,327 @@
+package codes.ingram.rcli.kitty.paint
+
+import androidx.compose.remote.core.operations.paint.PaintBundle
+import codes.ingram.rcli.ansi.text.TextLayoutOptions
+import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
+import codes.ingram.rcli.core.paint.Matrix2D
+import codes.ingram.rcli.core.paint.PaintState
+import codes.ingram.rcli.core.paint.TypefaceSpec
+import codes.ingram.rcli.core.surface.CellAttrs
+import codes.ingram.rcli.core.surface.CellGrid
+import codes.ingram.rcli.core.surface.CellRect
+import codes.ingram.rcli.core.surface.TerminalColor
+import codes.ingram.rcli.core.surface.TerminalMetrics
+import codes.ingram.rcli.core.surface.TextScale
+import codes.ingram.rcli.kitty.raster.SkikoCanvasBackend
+import codes.ingram.rcli.kitty.raster.drawText
+import com.google.common.truth.Truth.assertThat
+import kotlin.math.ceil
+import kotlin.math.floor
+import org.junit.jupiter.api.Test
+
+class HybridTextSupportRegressionTest {
+
+  private val metrics =
+    TerminalMetrics(columns = 30, rows = 15, cellPixelWidth = 8f, cellPixelHeight = 16f)
+
+  @Test
+  fun computeComplexTextDrawBounds_boldItalicOverhangingGlyphs_enclosesAllRenderedSkikoPixels() {
+    val largeMetrics =
+      TerminalMetrics(columns = 100, rows = 40, cellPixelWidth = 8f, cellPixelHeight = 16f)
+    val serifBoldItalic =
+      TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SERIF, weight = 700, italic = true)
+    val sansRegular =
+      TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SANS_SERIF, weight = 400, italic = false)
+    val cases =
+      listOf(
+        Triple("jjj", 160f, sansRegular),
+        Triple("jjj", 320f, serifBoldItalic),
+        Triple("jfgf", 48f, serifBoldItalic),
+        Triple("jfgf", 140f, serifBoldItalic),
+        Triple("WgQ", 160f, serifBoldItalic),
+        Triple("fff", 32f, serifBoldItalic),
+      )
+    val tx = 80f
+    val ty = 80f
+    val matrix = Matrix2D.IDENTITY.translate(tx, ty)
+    val canvasW = largeMetrics.viewportPixelWidth.toInt()
+    val canvasH = largeMetrics.viewportPixelHeight.toInt()
+
+    for ((text, textSize, typeface) in cases) {
+      val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = textSize, typeface = typeface)
+      val sizing = HybridTextSupport.resolveTextSizing(textSize, largeMetrics, true, true)
+      val scaled = HybridTextSupport.scaledMetrics(largeMetrics, sizing.layoutScale)
+      val term =
+        UnicodeTextMeasurer.layoutText(
+          text = text,
+          metrics = scaled,
+          options =
+            TextLayoutOptions(
+              maxWidthPx = scaled.viewportPixelWidth,
+              maxHeightPx = scaled.viewportPixelHeight,
+              maxLines = 1,
+            ),
+        )
+      val layout =
+        KittyTextLayout(
+          term,
+          sizing.textScale,
+          sizing.cellSpan,
+          sizing.forceSkiko,
+          sizing.layoutScale,
+        )
+      val bounds = computeComplexTextDrawBounds(layout, largeMetrics, paint, fontBytes = null)
+      assertThat(bounds.isValid).isTrue()
+
+      val cellBounds =
+        HybridTextSupport.mapLocalBoundsToCells(
+          matrix,
+          largeMetrics,
+          bounds.left,
+          bounds.top,
+          bounds.right,
+          bounds.bottom,
+        )
+
+      SkikoCanvasBackend(canvasW, canvasH).use { backend ->
+        backend.concatMatrix(matrix)
+        drawComplexTextLinesOnSkiko(backend, layout, largeMetrics, paint, fontBytes = null)
+        val px = findPixelBounds(backend.readRgbaRegion(), canvasW, canvasH)
+        assertThat(px).isNotNull()
+        val nonNullPx = px!!
+        // Zero pixels may leak outside local bounds translated to canvas space or mapped cell rect.
+        assertThat(nonNullPx.minX.toFloat()).isAtLeast(floor(tx + bounds.left))
+        assertThat((nonNullPx.maxX + 1).toFloat()).isAtMost(ceil(tx + bounds.right))
+        assertThat(nonNullPx.minY.toFloat()).isAtLeast(floor(ty + bounds.top))
+        assertThat((nonNullPx.maxY + 1).toFloat()).isAtMost(ceil(ty + bounds.bottom))
+
+        assertThat(nonNullPx.minX.toFloat())
+          .isAtLeast(cellBounds.left * largeMetrics.cellPixelWidth)
+        assertThat((nonNullPx.maxX + 1).toFloat())
+          .isAtMost(cellBounds.right * largeMetrics.cellPixelWidth)
+        assertThat(nonNullPx.minY.toFloat())
+          .isAtLeast(cellBounds.top * largeMetrics.cellPixelHeight)
+        assertThat((nonNullPx.maxY + 1).toFloat())
+          .isAtMost(cellBounds.bottom * largeMetrics.cellPixelHeight)
+      }
+    }
+  }
+
+  @Test
+  fun measureTextWithSkiko_italicOverhangingGlyphs_enclosesAllRenderedSkikoPixels() {
+    val cases =
+      listOf(
+        Triple(
+          "fff",
+          32f,
+          TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SANS_SERIF, weight = 400, italic = true),
+        ),
+        Triple(
+          "jjj",
+          48f,
+          TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SERIF, weight = 700, italic = true),
+        ),
+        Triple(
+          "jjj",
+          140f,
+          TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SERIF, weight = 700, italic = true),
+        ),
+      )
+    val bx = 60f
+    val by = 240f
+    val canvasW = 400
+    val canvasH = 360
+
+    for ((text, textSize, typeface) in cases) {
+      val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = textSize, typeface = typeface)
+      val outBounds = FloatArray(4)
+      measureTextWithSkiko(text, paint, fontBytes = null, outBounds = outBounds)
+
+      SkikoCanvasBackend(canvasW, canvasH).use { backend ->
+        backend.drawText(text, bx, by, paint, fontBytes = null)
+        val px = findPixelBounds(backend.readRgbaRegion(), canvasW, canvasH)
+        assertThat(px).isNotNull()
+        val nonNullPx = px!!
+        assertThat(nonNullPx.minX.toFloat()).isAtLeast(floor(bx + outBounds[0]))
+        assertThat((nonNullPx.maxX + 1).toFloat()).isAtMost(ceil(bx + outBounds[2]))
+        assertThat(nonNullPx.minY.toFloat()).isAtLeast(floor(by + outBounds[1]))
+        assertThat((nonNullPx.maxY + 1).toFloat()).isAtMost(ceil(by + outBounds[3]))
+      }
+    }
+  }
+
+  @Test
+  fun computeComplexTextDrawBounds_floatMaxTextSizeWideCells_remainsFiniteAndRendersPixels() {
+    val wideMetrics =
+      TerminalMetrics(columns = 20, rows = 10, cellPixelWidth = 20f, cellPixelHeight = 16f)
+    val maxSizing =
+      HybridTextSupport.resolveTextSizing(
+        Float.MAX_VALUE,
+        wideMetrics,
+        true,
+        allowFractional = true,
+      )
+    val maxPaint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = Float.MAX_VALUE)
+    val maxTerm =
+      UnicodeTextMeasurer.layoutText(
+        text = "X",
+        metrics = HybridTextSupport.scaledMetrics(wideMetrics, maxSizing.layoutScale),
+        options =
+          TextLayoutOptions(
+            maxWidthPx = Float.MAX_VALUE,
+            maxHeightPx = Float.MAX_VALUE,
+            maxLines = 1,
+          ),
+      )
+    val maxLayout =
+      KittyTextLayout(
+        terminalLayout = maxTerm,
+        textScale = maxSizing.textScale,
+        cellSpan = maxSizing.cellSpan,
+        forceSkiko = maxSizing.forceSkiko,
+        layoutScale = maxSizing.layoutScale,
+      )
+    val maxBounds = computeComplexTextDrawBounds(maxLayout, wideMetrics, maxPaint, fontBytes = null)
+    assertThat(maxBounds.isValid).isTrue()
+    assertThat(maxBounds.left.isFinite()).isTrue()
+    assertThat(maxBounds.top.isFinite()).isTrue()
+    assertThat(maxBounds.right.isFinite()).isTrue()
+    assertThat(maxBounds.bottom.isFinite()).isTrue()
+    assertThat(maxBounds.right).isGreaterThan(0f)
+    assertThat(maxBounds.bottom).isGreaterThan(0f)
+
+    // Drawing with downscaled CTM maps the clamped 16384px glyph into the viewport and renders
+    // pixels rather than silently dropping via 0 * Infinity = NaN.
+    SkikoCanvasBackend(256, 256).use { backend ->
+      backend.concatMatrix(Matrix2D.IDENTITY.scale(0.01f, 0.01f))
+      drawComplexTextLinesOnSkiko(backend, maxLayout, wideMetrics, maxPaint, fontBytes = null)
+      assertThat(backend.dirtyBounds).isNotNull()
+      assertThat(countNonTransparentPixels(backend.readRgbaRegion())).isGreaterThan(50)
+    }
+  }
+
+  @Test
+  fun scaledMetrics_tinySubnormalScale_returnsOriginalMetricsWithoutCrash() {
+    val halfPxMetrics =
+      TerminalMetrics(columns = 10, rows = 10, cellPixelWidth = 0.5f, cellPixelHeight = 0.5f)
+    assertThat(HybridTextSupport.scaledMetrics(halfPxMetrics, Float.MIN_VALUE))
+      .isEqualTo(halfPxMetrics)
+
+    val tinyMetrics =
+      TerminalMetrics(
+        columns = 10,
+        rows = 10,
+        cellPixelWidth = 1e-25f,
+        cellPixelHeight = 1e-25f,
+        density = 1f,
+      )
+    assertThat(HybridTextSupport.scaledMetrics(tinyMetrics, 1e-25f)).isEqualTo(tinyMetrics)
+  }
+
+  @Test
+  fun paintScaledGraphemeRow_intMaxValueRowWithMultiSpan_returnsEmptyWithoutOverflow() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    val style =
+      ScaledTextStyle(
+        fg = TerminalColor.Rgb(0xFFFFFFFF.toInt()),
+        attrs = CellAttrs(),
+        textScale = TextScale(2f),
+        cellSpan = 2,
+      )
+    val occupied =
+      HybridTextSupport.paintScaledGraphemeRow(
+        grid = grid,
+        startCol = 0,
+        row = Int.MAX_VALUE,
+        graphemes = UnicodeTextMeasurer.graphemes("AB"),
+        style = style,
+      )
+    assertThat(occupied).isEqualTo(CellRect.EMPTY)
+    assertThat(grid[0, 0].grapheme).isEqualTo(" ")
+  }
+
+  @Test
+  fun paintNativeTextRunIfEligible_forceSkikoTrue_returnsFalseWithoutPaintingGrid() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    HybridLayerCompositor(metrics).use { compositor ->
+      val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 140f)
+      val sizing = HybridTextSupport.resolveTextSizing(140f, metrics, true, allowFractional = true)
+      assertThat(sizing.forceSkiko).isTrue()
+      val painted =
+        paintNativeTextRunIfEligible(
+          run = TextRunRequest(text = "HI", x = 0f, y = 140f, rtl = false),
+          paint = paint,
+          sizing = sizing,
+          matrix = Matrix2D.IDENTITY,
+          grid = grid,
+          compositor = compositor,
+        )
+      assertThat(painted).isFalse()
+      assertThat(grid[0, 0].grapheme).isEqualTo(" ")
+    }
+  }
+
+  @Test
+  fun paintNativeComplexTextIfEligible_forceSkikoTrue_returnsFalseWithoutPaintingGrid() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    HybridLayerCompositor(metrics).use { compositor ->
+      val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 140f)
+      val sizing = HybridTextSupport.resolveTextSizing(140f, metrics, true, allowFractional = true)
+      assertThat(sizing.forceSkiko).isTrue()
+      val term =
+        UnicodeTextMeasurer.layoutText(
+          text = "HI",
+          metrics = HybridTextSupport.scaledMetrics(metrics, sizing.layoutScale),
+          options = TextLayoutOptions(maxWidthPx = 400f, maxHeightPx = 240f, maxLines = 1),
+        )
+      val layout =
+        KittyTextLayout(
+          terminalLayout = term,
+          textScale = sizing.textScale,
+          cellSpan = sizing.cellSpan,
+          forceSkiko = true,
+          layoutScale = sizing.layoutScale,
+        )
+      val painted =
+        paintNativeComplexTextIfEligible(
+          layout = layout,
+          paint = paint,
+          matrix = Matrix2D.IDENTITY,
+          grid = grid,
+          compositor = compositor,
+        )
+      assertThat(painted).isFalse()
+      assertThat(grid[0, 0].grapheme).isEqualTo(" ")
+    }
+  }
+}
+
+private data class PixelBounds(val minX: Int, val minY: Int, val maxX: Int, val maxY: Int)
+
+private fun countNonTransparentPixels(rgba: ByteArray): Int {
+  var count = 0
+  var i = 3
+  while (i < rgba.size) {
+    if ((rgba[i].toInt() and 0xFF) > 0) count++
+    i += 4
+  }
+  return count
+}
+
+private fun findPixelBounds(rgba: ByteArray, width: Int, height: Int): PixelBounds? {
+  var minX = width
+  var minY = height
+  var maxX = -1
+  var maxY = -1
+  for (y in 0 until height) {
+    val rowStart = y * width * 4
+    for (x in 0 until width) {
+      if ((rgba[rowStart + x * 4 + 3].toInt() and 0xFF) == 0) continue
+      minX = minOf(minX, x)
+      maxX = maxOf(maxX, x)
+      minY = minOf(minY, y)
+      maxY = maxOf(maxY, y)
+    }
+  }
+  return if (maxX >= minX && maxY >= minY) PixelBounds(minX, minY, maxX, maxY) else null
+}

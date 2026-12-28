@@ -44,7 +44,7 @@ import org.jetbrains.skia.Path
  * Computed text layout carrying OSC 66 scaling metadata and proportional Skiko layout scale
  * alongside the underlying [TerminalTextLayout].
  */
-class KittyTextLayout(
+internal class KittyTextLayout(
   val terminalLayout: TerminalTextLayout,
   val textScale: TextScale,
   val cellSpan: Int,
@@ -129,11 +129,20 @@ internal object HybridTextSupport {
     val maxHScale = Float.MAX_VALUE / (metrics.rows.toDouble() * metrics.cellPixelHeight)
     val safeScale = min(scale.toDouble(), min(maxWScale, maxHScale) * 0.5).toFloat()
     if (!safeScale.isFinite() || safeScale <= 0f || safeScale == 1f) return metrics
+    val scaledW = metrics.cellPixelWidth * safeScale
+    val scaledH = metrics.cellPixelHeight * safeScale
+    if (
+      !allFinite(scaledW, scaledH, metrics.columns * scaledW, metrics.rows * scaledH) ||
+        scaledW <= 0f ||
+        scaledH <= 0f
+    ) {
+      return metrics
+    }
     return TerminalMetrics(
       columns = metrics.columns,
       rows = metrics.rows,
-      cellPixelWidth = metrics.cellPixelWidth * safeScale,
-      cellPixelHeight = metrics.cellPixelHeight * safeScale,
+      cellPixelWidth = scaledW,
+      cellPixelHeight = scaledH,
       density = metrics.density,
     )
   }
@@ -245,7 +254,13 @@ internal object HybridTextSupport {
     style: ScaledTextStyle,
   ): CellRect {
     val clip = grid.currentClip
-    if (clip.isEmpty || row < clip.top || row + style.cellSpan > clip.bottom) return CellRect.EMPTY
+    if (
+      clip.isEmpty ||
+        row < clip.top ||
+        row.toLong() + style.cellSpan.toLong() > clip.bottom.toLong()
+    ) {
+      return CellRect.EMPTY
+    }
     var col = startCol.toLong()
     var minCol = Int.MAX_VALUE
     var maxCol = Int.MIN_VALUE
@@ -292,6 +307,44 @@ private data class SkikoLineMetrics(
   val descentExtentPx: Float,
 )
 
+private fun positiveFiniteOr(value: Float, fallback: Float): Float =
+  if (value.isFinite() && value > 0f) value else fallback
+
+private fun resolveEffectiveSkikoScale(
+  rawLayoutScale: Float,
+  fontSize: Float,
+  metrics: TerminalMetrics,
+): Float {
+  val maxSurfaceScale =
+    positiveFiniteOr(
+      SkikoCanvasBackend.MAX_SURFACE_DIMENSION.toFloat() / metrics.cellPixelHeight,
+      Float.MAX_VALUE,
+    )
+  val fontScale = positiveFiniteOr(fontSize / metrics.cellPixelHeight, 1f)
+  val maxFiniteWidthScale =
+    (Float.MAX_VALUE.toDouble() * 0.5 / metrics.cellPixelWidth.toDouble()).toFloat()
+  val clampedLayoutScale = rawLayoutScale.coerceAtMost(maxSurfaceScale)
+  return max(clampedLayoutScale, fontScale).coerceAtMost(maxFiniteWidthScale)
+}
+
+private fun resolveScaledLineHeight(
+  termLineHeightPx: Float,
+  rawLayoutScale: Float,
+  effectiveScale: Float,
+  minLineHeight: Float,
+): Float {
+  val scaledTerm =
+    if (!termLineHeightPx.isFinite()) {
+      0f
+    } else if (rawLayoutScale > effectiveScale) {
+      val ratio = effectiveScale.toDouble() / rawLayoutScale.toDouble()
+      positiveFiniteOr((termLineHeightPx.toDouble() * ratio).toFloat(), 0f)
+    } else {
+      termLineHeightPx
+    }
+  return max(scaledTerm, minLineHeight)
+}
+
 private fun resolveSkikoLineMetrics(
   layout: KittyTextLayout,
   metrics: TerminalMetrics,
@@ -299,15 +352,22 @@ private fun resolveSkikoLineMetrics(
 ): SkikoLineMetrics {
   val term = layout.terminalLayout
   val fontSize = font.size
-  val effectiveScale = max(layout.layoutScale.coerceAtLeast(1f), fontSize / metrics.cellPixelHeight)
-  val cellW = metrics.cellPixelWidth * effectiveScale
+  val rawLayoutScale =
+    if (layout.layoutScale.isFinite()) layout.layoutScale.coerceAtLeast(1f) else 1f
+  val effectiveScale = resolveEffectiveSkikoScale(rawLayoutScale, fontSize, metrics)
+  val cellW = positiveFiniteOr(metrics.cellPixelWidth * effectiveScale, metrics.cellPixelWidth)
   val fm = font.metrics
-  val ascent = if (fm.ascent.isFinite() && fm.ascent < 0f) -fm.ascent else fontSize * 0.8f
-  val descent = if (fm.descent.isFinite() && fm.descent > 0f) fm.descent else fontSize * 0.2f
-  val ascentExtent = if (fm.top.isFinite() && fm.top < 0f) max(ascent, -fm.top) else ascent
-  val descentExtent =
-    if (fm.bottom.isFinite() && fm.bottom > 0f) max(descent, fm.bottom) else descent
-  val lineHeight = max(term.lineHeightPx, max(fontSize, ascent + descent))
+  val ascent = positiveFiniteOr(-fm.ascent, fontSize * 0.8f)
+  val descent = positiveFiniteOr(fm.descent, fontSize * 0.2f)
+  val ascentExtent = max(ascent, positiveFiniteOr(-fm.top, 0f))
+  val descentExtent = max(descent, positiveFiniteOr(fm.bottom, 0f))
+  val lineHeight =
+    resolveScaledLineHeight(
+      term.lineHeightPx,
+      rawLayoutScale,
+      effectiveScale,
+      max(fontSize, ascent + descent),
+    )
   val leading = (lineHeight - (ascent + descent)).coerceAtLeast(0f)
   return SkikoLineMetrics(
     cellWidthPx = cellW,
@@ -431,11 +491,14 @@ internal fun measureTextWithSkiko(
   var measured = false
   withResolvedFont(paint, fontBytes) { font ->
     val width = font.measureTextWidth(safe).coerceAtLeast(0f)
+    val ink = font.measureText(safe)
     val fm = font.metrics
-    outBounds[0] = 0f
-    outBounds[1] = if (fm.ascent.isFinite()) fm.ascent else -font.size
-    outBounds[2] = width
-    outBounds[3] = if (fm.descent.isFinite()) fm.descent else 0f
+    val ascent = if (fm.ascent.isFinite()) fm.ascent else -font.size
+    val descent = if (fm.descent.isFinite()) fm.descent else 0f
+    outBounds[0] = if (ink.left.isFinite()) min(0f, ink.left) else 0f
+    outBounds[1] = min(ascent, if (ink.top.isFinite()) ink.top else 0f)
+    outBounds[2] = max(width, if (ink.right.isFinite()) ink.right else 0f)
+    outBounds[3] = max(descent, if (ink.bottom.isFinite()) ink.bottom else 0f)
     measured = true
   }
   if (!measured) outBounds.fill(0f, 0, 4)
@@ -517,6 +580,7 @@ internal fun paintNativeTextRunIfEligible(
   grid: CellGrid,
   compositor: HybridLayerCompositor,
 ): Boolean {
+  if (sizing.forceSkiko) return false
   val fg = HybridTextSupport.resolveEffectiveColor(paint) ?: return true
   val metrics = compositor.metrics
   val topY = run.y - metrics.cellPixelHeight * sizing.cellSpan
@@ -568,12 +632,20 @@ internal fun computeComplexTextDrawBounds(
       if (line.graphemes.isEmpty()) continue
       val x = line.xOffsetCells * lm.cellWidthPx
       val baselineY = lineIndex * lm.lineHeightPx + lm.baselineOffsetPx
-      val measuredW = font.measureTextWidth(sanitizeUtf16(line.text)).coerceAtLeast(0f)
+      val safe = sanitizeUtf16(line.text)
+      val measuredW = font.measureTextWidth(safe).coerceAtLeast(0f)
       val lineW = max(measuredW, line.cellWidth * lm.cellWidthPx)
-      minX = min(minX, x)
-      maxX = max(maxX, x + lineW)
-      minY = min(minY, baselineY - max(lm.ascentExtentPx, font.size))
-      maxY = max(maxY, baselineY + lm.descentExtentPx)
+      val ink = font.measureText(safe)
+      val lineLeft = x + if (ink.left.isFinite()) min(0f, ink.left) else 0f
+      val lineRight = x + max(lineW, if (ink.right.isFinite()) ink.right else 0f)
+      val lineTop =
+        baselineY + min(-max(lm.ascentExtentPx, font.size), if (ink.top.isFinite()) ink.top else 0f)
+      val lineBottom =
+        baselineY + max(lm.descentExtentPx, if (ink.bottom.isFinite()) ink.bottom else 0f)
+      minX = min(minX, lineLeft)
+      maxX = max(maxX, lineRight)
+      minY = min(minY, lineTop)
+      maxY = max(maxY, lineBottom)
     }
     if (allFinite(minX, minY, maxX, maxY)) {
       result =
@@ -616,6 +688,7 @@ internal fun paintNativeComplexTextIfEligible(
   grid: CellGrid,
   compositor: HybridLayerCompositor,
 ): Boolean {
+  if (layout.forceSkiko) return false
   val fg = HybridTextSupport.resolveEffectiveColor(paint) ?: return true
   val metrics = compositor.metrics
   val term = layout.terminalLayout
