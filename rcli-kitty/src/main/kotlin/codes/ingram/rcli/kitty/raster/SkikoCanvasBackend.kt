@@ -566,9 +566,15 @@ private fun computeSaveLayerBlurEntry(
   val rawX: Double
   val rawY: Double
   if (shearedOrSingular) {
-    val maxLocalPad = max(localPadX, localPadY)
-    rawX = (abs(m0) + abs(m1)) * maxLocalPad + 3.0
-    rawY = (abs(m3) + abs(m4)) * maxLocalPad + 3.0
+    if (!det.isFinite() || det <= 0.0 || det < 0.05 * normSq) {
+      rawX = MAX_DIRTY_PAD
+      rawY = MAX_DIRTY_PAD
+    } else {
+      val maxLocalPad = max(localPadX, localPadY)
+      val amp = (normSq / det).coerceAtLeast(1.0)
+      rawX = ((abs(m0) + abs(m1)) * maxLocalPad + 3.0) * amp
+      rawY = ((abs(m3) + abs(m4)) * maxLocalPad + 3.0) * amp
+    }
   } else {
     rawX = abs(m0) * localPadX + abs(m1) * localPadY + 3.0
     rawY = abs(m3) * localPadX + abs(m4) * localPadY + 3.0

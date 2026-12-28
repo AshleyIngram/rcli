@@ -853,6 +853,112 @@ class SkikoCanvasBackendHardeningTest {
   }
 
   @Test
+  fun saveLayer_nearSingularShearedBlur_enclosesAllPixelsWithTightNegativeControl() {
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    SkikoCanvasBackend(256, 256).use { backend ->
+      // Reproducer 1: pure near-singular skew with isotropic 1f blur.
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.skew(1.0f, 0.995f)
+      backend.translate(-128f, -128f)
+      val s1 = backend.saveLayer(bounds = null, blurRadiusX = 1.0f, blurRadiusY = 1.0f)
+      backend.drawRect(108f, 108f, 148f, 148f, red)
+      backend.restoreToCount(s1)
+      backend.restore()
+      assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Reproducer 2: rotated + scaled near-singular skew with isotropic 1f blur.
+      backend.clear(0)
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.rotate(30f)
+      backend.skew(1.0f, 0.99f)
+      backend.scale(0.5f, 0.5f)
+      backend.translate(-128f, -128f)
+      val s2 = backend.saveLayer(bounds = null, blurRadiusX = 1.0f, blurRadiusY = 1.0f)
+      backend.drawRect(108f, 108f, 148f, 148f, red)
+      backend.restoreToCount(s2)
+      backend.restore()
+      assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Reproducer 3: rotated + downscaled near-singular skew with anisotropic blur.
+      backend.clear(0)
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.rotate(21.590624f)
+      backend.skew(1.7083881f, 0.58959186f)
+      backend.scale(0.17116356f, 0.19750327f)
+      backend.translate(-128f, -128f)
+      val s3 = backend.saveLayer(bounds = null, blurRadiusX = 1.2157595f, blurRadiusY = 0.17734757f)
+      backend.drawRect(108f, 108f, 148f, 148f, red)
+      backend.restoreToCount(s3)
+      backend.restore()
+      assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Negative control: non-blurred saveLayer under skew(1.0f, 0.995f) does not inflate to full.
+      backend.clear(0)
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.skew(1.0f, 0.995f)
+      backend.translate(-128f, -128f)
+      val sNoBlur = backend.saveLayer(bounds = null)
+      backend.drawRect(108f, 108f, 148f, 148f, red)
+      backend.restoreToCount(sNoBlur)
+      backend.restore()
+      val nonBlurredDirty = backend.dirtyBounds!!
+      assertThat(nonBlurredDirty).isNotEqualTo(PixelRect(0, 0, 256, 256))
+      assertThat(nonBlurredDirty.left).isGreaterThan(50)
+      assertThat(nonBlurredDirty.right).isLessThan(206)
+      assertAllNonTransparentInsideDirtyBounds(backend)
+    }
+  }
+
+  @Test
+  fun saveLayer_generalShearedAnisotropicBlur_enclosesAllPixels() {
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    val rng = kotlin.random.Random(20261228)
+    SkikoCanvasBackend(256, 256).use { backend ->
+      // Mild well-conditioned shear stays tighter than full surface while enclosing all blur.
+      backend.save()
+      backend.translate(128f, 128f)
+      backend.rotate(35f)
+      backend.skew(0.6f, -0.4f)
+      backend.scale(0.8f, 1.2f)
+      backend.translate(-128f, -128f)
+      val sMild = backend.saveLayer(bounds = null, blurRadiusX = 2.0f, blurRadiusY = 0.5f)
+      backend.drawRect(118f, 118f, 138f, 138f, red)
+      backend.restoreToCount(sMild)
+      backend.restore()
+      assertThat(backend.readRgbaRegion().any { it != 0.toByte() }).isTrue()
+      assertThat(backend.dirtyBounds).isNotEqualTo(PixelRect(0, 0, 256, 256))
+      assertAllNonTransparentInsideDirtyBounds(backend)
+
+      // Deterministic sweep across general sheared CTMs (skew in -2..2, rotation, scale, blur).
+      repeat(60) {
+        backend.clear(0)
+        backend.save()
+        backend.translate(128f, 128f)
+        backend.rotate(rng.nextFloat() * 360f)
+        backend.skew(rng.nextFloat() * 4f - 2f, rng.nextFloat() * 4f - 2f)
+        val sx = (0.15f + rng.nextFloat() * 1.85f) * if (rng.nextBoolean()) 1f else -1f
+        val sy = (0.15f + rng.nextFloat() * 1.85f) * if (rng.nextBoolean()) 1f else -1f
+        backend.scale(sx, sy)
+        backend.translate(-128f, -128f)
+        val rx = 0.2f + rng.nextFloat() * 15f
+        val ry = 0.2f + rng.nextFloat() * 15f
+        val s = backend.saveLayer(bounds = null, blurRadiusX = rx, blurRadiusY = ry)
+        backend.drawRect(108f, 108f, 148f, 148f, red)
+        backend.restoreToCount(s)
+        backend.restore()
+        assertAllNonTransparentInsideDirtyBounds(backend)
+      }
+    }
+  }
+
+  @Test
   fun pathEffects_composePathDashOverContourSplitting_rejectsPromptlyWithValidNegativeControls() {
     val stroke =
       PaintState(
