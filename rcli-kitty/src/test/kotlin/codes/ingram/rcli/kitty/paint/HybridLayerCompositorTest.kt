@@ -1,11 +1,18 @@
 package codes.ingram.rcli.kitty.paint
 
+import androidx.compose.remote.core.operations.ClipPath
+import androidx.compose.remote.core.operations.PathData
+import androidx.compose.remote.core.operations.Utils
+import androidx.compose.remote.core.operations.layout.modifiers.GraphicsLayerModifierOperation
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
 import codes.ingram.rcli.core.surface.CellRect
+import codes.ingram.rcli.core.surface.GraphicsLayer
 import codes.ingram.rcli.core.surface.MutableTerminalSurface
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.kitty.protocol.KittyGraphicsEncoder
+import codes.ingram.rcli.kitty.raster.FloatRect
+import codes.ingram.rcli.kitty.raster.drawArc
 import codes.ingram.rcli.kitty.raster.drawRect
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -266,4 +273,205 @@ class HybridLayerCompositorTest {
     assertFailsWith<IllegalStateException> { compositor.flushTo(surface) }
     assertFailsWith<IllegalStateException> { compositor.reset() }
   }
+
+  @Test
+  fun recordClip_pathMutatedBeforeLazyAllocation_replaysSnapshotIdenticallyToEager() {
+    val paint = PaintState(color = 0xFFFF0000.toInt())
+    val smallClip = rectPathData(0f, 0f, 40f, 40f)
+    val largePath = rectPathData(0f, 0f, 160f, 160f)
+
+    val lazySurface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    HybridLayerCompositor(metrics).use { lazy ->
+      assertTrue(lazy.paths.put(1, smallClip))
+      lazy.recordClip(RecordedClip.Path(1, ClipPath.INTERSECT), Matrix2D.IDENTITY, isNonRect = true)
+      assertTrue(lazy.paths.put(1, largePath))
+      lazy.draw(CellRect(0, 0, 20, 10), Matrix2D.IDENTITY) {
+        it.drawRect(0f, 0f, 160f, 160f, paint)
+      }
+      lazy.flushTo(lazySurface)
+    }
+
+    val eagerSurface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    HybridLayerCompositor(metrics).use { eager ->
+      eager.draw(CellRect(19, 9, 20, 10), Matrix2D.IDENTITY) {
+        it.drawRect(152f, 144f, 160f, 160f, PaintState(color = 0xFF0000FF.toInt()))
+      }
+      assertTrue(eager.paths.put(1, smallClip))
+      eager.recordClip(
+        RecordedClip.Path(1, ClipPath.INTERSECT),
+        Matrix2D.IDENTITY,
+        isNonRect = true,
+      )
+      assertTrue(eager.paths.put(1, largePath))
+      eager.draw(CellRect(0, 0, 20, 10), Matrix2D.IDENTITY) {
+        it.drawRect(0f, 0f, 160f, 160f, paint)
+      }
+      eager.flushTo(eagerSurface)
+    }
+
+    val lazyLayer = lazySurface.buildFrame().graphicsLayers.single()
+    val eagerLayer = eagerSurface.buildFrame().graphicsLayers.single()
+    assertEquals(0xFF, alphaAtDevicePx(lazyLayer, 20, 20))
+    assertEquals(0xFF, alphaAtDevicePx(eagerLayer, 20, 20))
+    assertEquals(0, alphaAtDevicePx(lazyLayer, 100, 100))
+    assertEquals(0, alphaAtDevicePx(eagerLayer, 100, 100))
+  }
+
+  @Test
+  fun draw_noOpOverTextMask_doesNotPolluteForegroundMaskOrAllocateBackend() {
+    val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    val paint = PaintState(color = 0xFFFF0000.toInt())
+    HybridLayerCompositor(metrics).use { compositor ->
+      compositor.markTextCells(CellRect(0, 0, 4, 1))
+      compositor.draw(CellRect(0, 0, 4, 1), Matrix2D.IDENTITY) { backend ->
+        backend.drawArc(FloatRect(0f, 0f, 32f, 16f), 0f, 0f, false, paint)
+      }
+      assertFalse(compositor.hasForegroundBackend)
+      assertFalse(compositor.overlapsForeground(CellRect(0, 0, 4, 1)))
+
+      // Real foreground draw at [0..2, 0..1), followed by no-op over text at [10..14, 5..6)
+      compositor.draw(CellRect(0, 0, 2, 1), Matrix2D.IDENTITY) { backend ->
+        backend.drawRect(0f, 0f, 16f, 16f, paint)
+      }
+      compositor.markTextCells(CellRect(10, 5, 14, 6))
+      compositor.draw(CellRect(10, 5, 14, 6), Matrix2D.IDENTITY) { backend ->
+        backend.drawArc(FloatRect(80f, 80f, 112f, 96f), 0f, 0f, false, paint)
+      }
+      assertTrue(compositor.overlapsForeground(CellRect(0, 0, 2, 1)))
+      assertFalse(compositor.overlapsForeground(CellRect(10, 5, 14, 6)))
+      compositor.flushTo(surface)
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    assertEquals(HybridLayerCompositor.FOREGROUND_LAYER_ID, layer.id)
+  }
+
+  @Test
+  fun endGraphicsLayer_translatedOverNativeText_routesToForegroundAndMarksTranslatedMask() {
+    val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    HybridLayerCompositor(metrics).use { compositor ->
+      compositor.markTextCells(CellRect(10, 0, 16, 1))
+      compositor.startGraphicsLayer(48, 16, Matrix2D.IDENTITY)
+      compositor.setGraphicsLayer(mapOf(GraphicsLayerModifierOperation.TRANSLATION_X to 80f))
+      compositor.draw(CellRect(0, 0, 6, 1), Matrix2D.IDENTITY) {
+        it.drawRect(0f, 0f, 48f, 16f, red)
+      }
+      compositor.endGraphicsLayer(Matrix2D.IDENTITY)
+
+      assertFalse(compositor.hasBackgroundBackend)
+      assertTrue(compositor.hasForegroundBackend)
+      assertTrue(compositor.overlapsForeground(CellRect(10, 0, 16, 1)))
+      assertFalse(compositor.overlapsForeground(CellRect(0, 0, 6, 1)))
+      compositor.flushTo(surface)
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    assertEquals(HybridLayerCompositor.FOREGROUND_LAYER_ID, layer.id)
+    assertEquals(HybridLayerCompositor.FOREGROUND_Z_INDEX, layer.zIndex)
+    assertEquals(0xFF, alphaAtDevicePx(layer, 100, 8))
+  }
+
+  @Test
+  fun endGraphicsLayer_blurredIntoNativeText_routesToForeground() {
+    val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    HybridLayerCompositor(metrics).use { compositor ->
+      // Text at cols 7..9 (px 56..72); layer is [0..40, 0..16) but blurX=8 extends +25px to x=65.
+      compositor.markTextCells(CellRect(7, 0, 9, 1))
+      compositor.startGraphicsLayer(40, 16, Matrix2D.IDENTITY)
+      compositor.setGraphicsLayer(
+        mapOf(
+          GraphicsLayerModifierOperation.HAS_BLUR to true,
+          GraphicsLayerModifierOperation.BLUR_RADIUS_X to 8f,
+          GraphicsLayerModifierOperation.BLUR_RADIUS_Y to 0f,
+        ),
+      )
+      compositor.draw(CellRect(0, 0, 5, 1), Matrix2D.IDENTITY) {
+        it.drawRect(0f, 0f, 40f, 16f, red)
+      }
+      compositor.endGraphicsLayer(Matrix2D.IDENTITY)
+
+      assertFalse(compositor.hasBackgroundBackend)
+      assertTrue(compositor.hasForegroundBackend)
+      compositor.flushTo(surface)
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    assertEquals(HybridLayerCompositor.FOREGROUND_LAYER_ID, layer.id)
+    assertEquals(HybridLayerCompositor.FOREGROUND_Z_INDEX, layer.zIndex)
+  }
+
+  @Test
+  fun endGraphicsLayer_untranslatedDisjointFromText_remainsOnBackground() {
+    val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    val green = PaintState(color = 0xFF00AA00.toInt())
+    HybridLayerCompositor(metrics).use { compositor ->
+      compositor.markTextCells(CellRect(10, 0, 16, 1))
+      compositor.startGraphicsLayer(48, 16, Matrix2D.IDENTITY)
+      compositor.draw(CellRect(0, 0, 6, 1), Matrix2D.IDENTITY) {
+        it.drawRect(0f, 0f, 48f, 16f, green)
+      }
+      compositor.endGraphicsLayer(Matrix2D.IDENTITY)
+
+      assertTrue(compositor.hasBackgroundBackend)
+      assertFalse(compositor.hasForegroundBackend)
+      assertFalse(compositor.overlapsForeground(CellRect(0, 0, 6, 1)))
+      compositor.flushTo(surface)
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    assertEquals(HybridLayerCompositor.BACKGROUND_LAYER_ID, layer.id)
+    assertEquals(HybridLayerCompositor.BACKGROUND_Z_INDEX, layer.zIndex)
+  }
+
+  @Test
+  fun endGraphicsLayer_nestedLayersWithParentTransform_compositesOntoCorrectPlane() {
+    val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    val blue = PaintState(color = 0xFF0000FF.toInt())
+    val outerMatrix = Matrix2D.IDENTITY.translate(64f, 32f)
+    val innerMatrix = Matrix2D.IDENTITY.translate(8f, 8f)
+    HybridLayerCompositor(metrics).use { compositor ->
+      compositor.markTextCells(CellRect(8, 2, 12, 4))
+      compositor.startGraphicsLayer(48, 32, outerMatrix)
+      compositor.startGraphicsLayer(32, 16, innerMatrix)
+      compositor.draw(CellRect(0, 0, 4, 1), Matrix2D.IDENTITY) {
+        it.drawRect(0f, 0f, 32f, 16f, blue)
+      }
+      compositor.endGraphicsLayer(outerMatrix)
+      compositor.endGraphicsLayer(Matrix2D.IDENTITY)
+      compositor.flushTo(surface)
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    assertEquals(HybridLayerCompositor.FOREGROUND_LAYER_ID, layer.id)
+    assertEquals(0xFF, alphaAtDevicePx(layer, 80, 44))
+  }
+
+  private fun alphaAtDevicePx(layer: GraphicsLayer, devX: Int, devY: Int): Int {
+    val lx = devX - layer.bounds.left * metrics.cellPixelWidth.toInt()
+    val ly = devY - layer.bounds.top * metrics.cellPixelHeight.toInt()
+    if (lx !in 0 until layer.pixelWidth || ly !in 0 until layer.pixelHeight) return 0
+    val pixels = layer.copyRgbaPixels()
+    return pixels[(ly * layer.pixelWidth + lx) * 4 + 3].toInt() and 0xFF
+  }
+
+  private fun rectPathData(l: Float, t: Float, r: Float, b: Float): FloatArray =
+    floatArrayOf(
+      Utils.asNan(PathData.MOVE),
+      l,
+      t,
+      Utils.asNan(PathData.LINE),
+      l,
+      t,
+      r,
+      t,
+      Utils.asNan(PathData.LINE),
+      r,
+      t,
+      r,
+      b,
+      Utils.asNan(PathData.LINE),
+      r,
+      b,
+      l,
+      b,
+      Utils.asNan(PathData.CLOSE),
+      Utils.asNan(PathData.DONE),
+    )
 }
