@@ -703,7 +703,7 @@ class TerminalSessionMutationTest {
   }
 
   @Test
-  fun run_concurrentRunOrClosedSession_throwsIllegalState() = runBlocking {
+  fun run_concurrentRunOrClosedSession_throwsIllegalState(): Unit = runBlocking {
     val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4))
     val emitterClosed = AtomicInteger(0)
     val emitter = CloseableStandardEmitter(onClose = { emitterClosed.incrementAndGet() })
