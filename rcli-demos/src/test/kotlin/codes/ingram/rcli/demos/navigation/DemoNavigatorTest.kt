@@ -297,6 +297,66 @@ class DemoNavigatorTest {
     assertFailsWith<IllegalArgumentException> { NavFrame.Demo("") }
   }
 
+  @Test
+  fun navigationState_mutatingCallerList_doesNotViolateInvariants() {
+    val callerFrames = mutableListOf<NavFrame>(NavFrame.Menu("root", 0))
+    val state = NavigationState(callerFrames)
+
+    callerFrames.clear()
+    callerFrames.add(NavFrame.Demo("beta-demo"))
+    callerFrames.add(NavFrame.Menu("alpha", 0))
+
+    assertThat(state.frames).containsExactly(NavFrame.Menu("root", 0)).inOrder()
+    assertThat(state.current).isEqualTo(NavFrame.Menu("root", 0))
+    assertThat((navigator.screenOf(state) as DemoScreen.Menu).category.id).isEqualTo("root")
+
+    val copiedFrames = mutableListOf<NavFrame>(NavFrame.Menu("root", 1), NavFrame.Demo("beta-demo"))
+    val copied = state.copy(frames = copiedFrames)
+    copiedFrames.clear()
+    assertThat(copied.frames)
+      .containsExactly(NavFrame.Menu("root", 1), NavFrame.Demo("beta-demo"))
+      .inOrder()
+
+    @Suppress("UNCHECKED_CAST")
+    assertFailsWith<UnsupportedOperationException> {
+      (state.frames as MutableList<NavFrame>).clear()
+    }
+  }
+
+  @Test
+  fun demoScreen_mutatingCallerBreadcrumb_doesNotAffectBreadcrumb() {
+    val menuBreadcrumb = mutableListOf<DemoNode>(catalog.root)
+    val menuScreen = DemoScreen.Menu(catalog.root, selectedIndex = 0, breadcrumb = menuBreadcrumb)
+    menuBreadcrumb.clear()
+    assertThat(menuScreen.breadcrumb).containsExactly(catalog.root).inOrder()
+
+    val copiedMenuBreadcrumb = mutableListOf<DemoNode>(catalog.root)
+    val copiedMenu = menuScreen.copy(breadcrumb = copiedMenuBreadcrumb)
+    copiedMenuBreadcrumb.clear()
+    assertThat(copiedMenu.breadcrumb).containsExactly(catalog.root).inOrder()
+
+    @Suppress("UNCHECKED_CAST")
+    assertFailsWith<UnsupportedOperationException> {
+      (menuScreen.breadcrumb as MutableList<DemoNode>).clear()
+    }
+
+    val betaDemo = catalog.findDemoById("beta-demo")!!
+    val demoBreadcrumb = mutableListOf<DemoNode>(catalog.root, betaDemo)
+    val demoScreen = DemoScreen.Demo(betaDemo, breadcrumb = demoBreadcrumb)
+    demoBreadcrumb.clear()
+    assertThat(demoScreen.breadcrumb).containsExactly(catalog.root, betaDemo).inOrder()
+
+    val copiedDemoBreadcrumb = mutableListOf<DemoNode>(catalog.root, betaDemo)
+    val copiedDemo = demoScreen.copy(breadcrumb = copiedDemoBreadcrumb)
+    copiedDemoBreadcrumb.clear()
+    assertThat(copiedDemo.breadcrumb).containsExactly(catalog.root, betaDemo).inOrder()
+
+    @Suppress("UNCHECKED_CAST")
+    assertFailsWith<UnsupportedOperationException> {
+      (demoScreen.breadcrumb as MutableList<DemoNode>).clear()
+    }
+  }
+
   private fun syntheticCatalog(): DemoCatalog {
     val deepOne = leaf("deep-one")
     val alphaDeep = DemoNode.Category("alpha-deep", "Alpha Deep", "Deep category", listOf(deepOne))
