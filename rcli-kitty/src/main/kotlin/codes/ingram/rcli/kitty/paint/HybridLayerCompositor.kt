@@ -15,7 +15,10 @@ import codes.ingram.rcli.kitty.raster.SkikoCanvasBackend
 import codes.ingram.rcli.kitty.raster.SkikoPathRegistry
 import codes.ingram.rcli.kitty.raster.mapLocalBoundsToDevice
 import codes.ingram.rcli.kitty.raster.toMatrix33
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
+import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.ClipMode
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
@@ -23,7 +26,9 @@ import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.Matrix33
 import org.jetbrains.skia.Path
+import org.jetbrains.skia.RRect
 import org.jetbrains.skia.Rect
+import org.jetbrains.skia.Surface
 
 /** Dual z-order compositing planes relative to native terminal text cells. */
 internal enum class LayerPlane {
@@ -158,19 +163,7 @@ class HybridLayerCompositor(
       return
     }
     val plane = forcePlane ?: selectPlane(cellBounds)
-    val hadBackend =
-      if (plane == LayerPlane.BACKGROUND) backgroundBackend != null else foregroundBackend != null
-    val backend = requireBackend(plane, currentMatrix)
-    val dirtyBefore = backend.dirtyBounds
-    block(backend)
-    val dirtyAfter = backend.dirtyBounds
-    if (dirtyAfter == null) {
-      if (!hadBackend) releaseBackend(plane)
-    } else if (plane == LayerPlane.FOREGROUND && !cellBounds.isEmpty) {
-      val touched =
-        dirtyAfter != dirtyBefore || cellBoundsHasVisiblePixels(backend, dirtyAfter, cellBounds)
-      if (touched) markMask(foregroundMask, cellBounds, metrics)
-    }
+    executeRootDraw(plane, cellBounds, currentMatrix, block)
   }
 
   /** Saves transform/clip state on the active root planes or active offscreen graphics layer. */
@@ -225,6 +218,7 @@ class HybridLayerCompositor(
     checkNotClosed()
     val offscreen = offscreenLayers.lastOrNull()?.backend
     if (offscreen != null) {
+      offscreen.setMatrix(matrix)
       applyClip(offscreen, clip)
       return
     }
@@ -236,8 +230,14 @@ class HybridLayerCompositor(
       }
     clipFrames.last().add(StampedClip(matrix, clip, snapshotBytes))
     if (isNonRect) nonRectClipCount++
-    backgroundBackend?.let { applyClip(it, clip) }
-    foregroundBackend?.let { applyClip(it, clip) }
+    backgroundBackend?.let {
+      it.setMatrix(matrix)
+      applyClip(it, clip)
+    }
+    foregroundBackend?.let {
+      it.setMatrix(matrix)
+      applyClip(it, clip)
+    }
   }
 
   /**
@@ -330,9 +330,19 @@ class HybridLayerCompositor(
     val existing = if (plane == LayerPlane.BACKGROUND) backgroundBackend else foregroundBackend
     if (existing != null) return existing
     val created = SkikoCanvasBackend(surfaceWidth, surfaceHeight, paths, bitmapResolver)
-    replayClips(created, clipFrames, currentMatrix)
-    if (plane == LayerPlane.BACKGROUND) backgroundBackend = created else foregroundBackend = created
-    return created
+    var committed = false
+    try {
+      replayClips(created, clipFrames, currentMatrix)
+      if (plane == LayerPlane.BACKGROUND) {
+        backgroundBackend = created
+      } else {
+        foregroundBackend = created
+      }
+      committed = true
+      return created
+    } finally {
+      if (!committed) created.close()
+    }
   }
 
   private fun releaseBackend(plane: LayerPlane) {
@@ -345,9 +355,105 @@ class HybridLayerCompositor(
     }
   }
 
+  private fun executeRootDraw(
+    plane: LayerPlane,
+    cellBounds: CellRect,
+    currentMatrix: Matrix2D,
+    block: (SkikoCanvasBackend) -> Unit,
+  ) {
+    val hadBackend =
+      (if (plane == LayerPlane.BACKGROUND) backgroundBackend else foregroundBackend) != null
+    val backend = requireBackend(plane, currentMatrix)
+    val clampedCells = cellBounds.intersect(CellRect(0, 0, metrics.columns, metrics.rows))
+    val region = if (clampedCells.isEmpty) null else cellRectToPixelRect(clampedCells)
+    val beforePixels =
+      if (hadBackend && plane == LayerPlane.FOREGROUND && region != null) {
+        backend.readRgbaRegion(region)
+      } else {
+        null
+      }
+    block(backend)
+    val dirtyAfter = backend.dirtyBounds
+    if (dirtyAfter == null) {
+      if (!hadBackend) releaseBackend(plane)
+      return
+    }
+    val markedAny =
+      plane == LayerPlane.FOREGROUND &&
+        region != null &&
+        markChangedVisibleCells(clampedCells, region, beforePixels, backend.readRgbaRegion(region))
+    if (!hadBackend && !markedAny && !hasVisibleAlpha(backend.readRgbaRegion(dirtyAfter))) {
+      releaseBackend(plane)
+    }
+  }
+
+  private fun markChangedVisibleCells(
+    clampedCells: CellRect,
+    region: PixelRect,
+    beforePixels: ByteArray?,
+    afterPixels: ByteArray,
+  ): Boolean {
+    var markedAny = false
+    for (row in clampedCells.top until clampedCells.bottom) {
+      val pyTop =
+        (row.toDouble() * metrics.cellPixelHeight).roundToInt().coerceIn(region.top, region.bottom)
+      val pyBottom =
+        ((row + 1).toDouble() * metrics.cellPixelHeight).roundToInt().coerceIn(pyTop, region.bottom)
+      val rowOffset = row * metrics.columns
+      for (col in clampedCells.left until clampedCells.right) {
+        val pxLeft =
+          (col.toDouble() * metrics.cellPixelWidth).roundToInt().coerceIn(region.left, region.right)
+        val pxRight =
+          ((col + 1).toDouble() * metrics.cellPixelWidth)
+            .roundToInt()
+            .coerceIn(pxLeft, region.right)
+        if (
+          cellHasChangedVisiblePixel(
+            region,
+            pxLeft,
+            pyTop,
+            pxRight,
+            pyBottom,
+            beforePixels,
+            afterPixels,
+          )
+        ) {
+          foregroundMask[rowOffset + col] = true
+          markedAny = true
+        }
+      }
+    }
+    return markedAny
+  }
+
+  private fun activeRootClipDeviceBounds(): PixelRect? {
+    if (clipFrames.all { it.isEmpty() }) {
+      return PixelRect(0, 0, surfaceWidth, surfaceHeight)
+    }
+    return Surface.makeNull(surfaceWidth, surfaceHeight).use { nullSurface ->
+      val canvas = nullSurface.canvas
+      replayClipsOnCanvas(canvas, clipFrames, paths)
+      canvas.resetMatrix()
+      val bounds = canvas.localClipBounds
+      if (bounds.isEmpty) {
+        null
+      } else {
+        // SkCanvas::getLocalClipBounds outsets device clip bounds by 1px on each side for AA.
+        val left = floor(bounds.left + 1f).toInt().coerceIn(0, surfaceWidth)
+        val top = floor(bounds.top + 1f).toInt().coerceIn(0, surfaceHeight)
+        val right = ceil(bounds.right - 1f).toInt().coerceIn(0, surfaceWidth)
+        val bottom = ceil(bounds.bottom - 1f).toInt().coerceIn(0, surfaceHeight)
+        if (left < right && top < bottom) PixelRect(left, top, right, bottom) else null
+      }
+    }
+  }
+
   private fun compositeCompletedLayer(entry: OffscreenLayerEntry) {
     val alpha = floatAttr(entry.attributes, GlOp.ALPHA, 1f).coerceIn(0f, 1f)
     if (alpha <= 0f) return
+    val scaleX = floatAttr(entry.attributes, GlOp.SCALE_X, 1f)
+    val scaleY = floatAttr(entry.attributes, GlOp.SCALE_Y, 1f)
+    if (scaleX == 0f || scaleY == 0f) return
     val rgba = entry.backend.readRgbaRegion()
     if (!hasVisibleAlpha(rgba)) return
     val parentOffscreen = offscreenLayers.lastOrNull()?.backend
@@ -359,13 +465,17 @@ class HybridLayerCompositor(
   }
 
   private fun compositeToRootPlane(entry: OffscreenLayerEntry, rgba: ByteArray) {
-    val deviceBounds =
+    val rawDeviceBounds =
       computeGraphicsLayerDeviceBounds(entry, surfaceWidth, surfaceHeight) ?: return
+    val clipBounds = activeRootClipDeviceBounds() ?: return
+    val deviceBounds = rawDeviceBounds.intersect(clipBounds)
+    if (deviceBounds.isEmpty) return
     val finalCellBounds = metrics.pixelRectToCellRect(deviceBounds)
     if (finalCellBounds.isEmpty) return
     val plane = selectPlane(finalCellBounds)
-    blitOffscreenLayer(requireBackend(plane, entry.parentMatrix), entry, rgba)
-    if (plane == LayerPlane.FOREGROUND) markMask(foregroundMask, finalCellBounds, metrics)
+    executeRootDraw(plane, finalCellBounds, entry.parentMatrix) { target ->
+      blitOffscreenLayer(target, entry, rgba)
+    }
   }
 
   private fun closeOffscreenLayers() {
@@ -417,6 +527,65 @@ private fun applyClip(backend: SkikoCanvasBackend, clip: RecordedClip) {
     is RecordedClip.Path -> backend.clipPath(clip.pathId, clip.regionOp)
   }
 }
+
+private fun replayClipsOnCanvas(
+  canvas: Canvas,
+  clipFrames: ArrayDeque<MutableList<StampedClip>>,
+  paths: SkikoPathRegistry,
+) {
+  for (idx in clipFrames.indices) {
+    if (idx > 0) canvas.save()
+    for (stamped in clipFrames[idx]) {
+      canvas.setMatrix(stamped.matrix.toMatrix33())
+      applyClipToCanvas(canvas, stamped, paths)
+    }
+  }
+}
+
+private fun applyClipToCanvas(canvas: Canvas, stamped: StampedClip, paths: SkikoPathRegistry) {
+  when (val clip = stamped.clip) {
+    is RecordedClip.Rect -> {
+      if (!allFinite(clip.left, clip.top, clip.right, clip.bottom)) return
+      val empty = clip.right <= clip.left || clip.bottom <= clip.top
+      val rect =
+        if (empty) Rect.makeLTRB(0f, 0f, 0f, 0f)
+        else Rect.makeLTRB(clip.left, clip.top, clip.right, clip.bottom)
+      canvas.clipRect(rect, ClipMode.INTERSECT, !empty)
+    }
+    is RecordedClip.RoundRect -> {
+      val r = clip.radii
+      if (!allFinite(clip.width, clip.height, r.topStart, r.topEnd, r.bottomEnd, r.bottomStart)) {
+        return
+      }
+      if (clip.width <= 0f || clip.height <= 0f) {
+        canvas.clipRect(Rect.makeLTRB(0f, 0f, 0f, 0f), ClipMode.INTERSECT, false)
+      } else {
+        val tl = r.topStart.coerceAtLeast(0f)
+        val tr = r.topEnd.coerceAtLeast(0f)
+        val br = r.bottomEnd.coerceAtLeast(0f)
+        val bl = r.bottomStart.coerceAtLeast(0f)
+        val radii = floatArrayOf(tl, tl, tr, tr, br, br, bl, bl)
+        canvas.clipRRect(
+          RRect.makeComplexLTRB(0f, 0f, clip.width, clip.height, radii),
+          ClipMode.INTERSECT,
+          true,
+        )
+      }
+    }
+    is RecordedClip.Path -> {
+      val mode =
+        if (clip.regionOp == ClipPath.DIFFERENCE) ClipMode.DIFFERENCE else ClipMode.INTERSECT
+      val bytes = stamped.pathSnapshotBytes
+      if (bytes != null) {
+        Path.makeFromBytes(bytes).use { snapshot -> canvas.clipPath(snapshot, mode, true) }
+      } else {
+        paths.get(clip.pathId)?.let { canvas.clipPath(it, mode, true) }
+      }
+    }
+  }
+}
+
+private fun allFinite(vararg values: Float): Boolean = values.all { it.isFinite() }
 
 private fun applyPathSnapshotClip(backend: SkikoCanvasBackend, bytes: ByteArray, regionOp: Int) {
   Path.makeFromBytes(bytes).use { snapshot ->
@@ -540,16 +709,32 @@ private fun HybridLayerCompositor.emitLayerIfVisible(
   )
 }
 
-private fun HybridLayerCompositor.cellBoundsHasVisiblePixels(
-  backend: SkikoCanvasBackend,
-  dirtyAfter: PixelRect,
-  cellBounds: CellRect,
+private fun cellHasChangedVisiblePixel(
+  region: PixelRect,
+  pxLeft: Int,
+  pyTop: Int,
+  pxRight: Int,
+  pyBottom: Int,
+  beforePixels: ByteArray?,
+  afterPixels: ByteArray,
 ): Boolean {
-  val clamped = cellBounds.intersect(CellRect(0, 0, metrics.columns, metrics.rows))
-  if (clamped.isEmpty) return false
-  val region = cellRectToPixelRect(clamped)
-  return !region.intersect(dirtyAfter).isEmpty && hasVisibleAlpha(backend.readRgbaRegion(region))
+  val width = region.width
+  for (y in pyTop until pyBottom) {
+    val rowStart = (y - region.top) * width
+    for (x in pxLeft until pxRight) {
+      val off = (rowStart + (x - region.left)) * 4
+      if (afterPixels[off + 3].toInt() == 0) continue
+      if (beforePixels == null || pixelChanged(beforePixels, afterPixels, off)) return true
+    }
+  }
+  return false
 }
+
+private fun pixelChanged(before: ByteArray, after: ByteArray, off: Int): Boolean =
+  before[off] != after[off] ||
+    before[off + 1] != after[off + 1] ||
+    before[off + 2] != after[off + 2] ||
+    before[off + 3] != after[off + 3]
 
 private fun HybridLayerCompositor.cellRectToPixelRect(cellRect: CellRect): PixelRect {
   val cropLeft =
