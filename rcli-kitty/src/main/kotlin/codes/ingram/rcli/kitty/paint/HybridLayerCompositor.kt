@@ -159,6 +159,7 @@ class HybridLayerCompositor(
     checkNotClosed()
     val offscreen = offscreenLayers.lastOrNull()?.backend
     if (offscreen != null) {
+      offscreen.setMatrix(currentMatrix)
       block(offscreen)
       return
     }
@@ -328,7 +329,10 @@ class HybridLayerCompositor(
 
   private fun requireBackend(plane: LayerPlane, currentMatrix: Matrix2D): SkikoCanvasBackend {
     val existing = if (plane == LayerPlane.BACKGROUND) backgroundBackend else foregroundBackend
-    if (existing != null) return existing
+    if (existing != null) {
+      existing.setMatrix(currentMatrix)
+      return existing
+    }
     val created = SkikoCanvasBackend(surfaceWidth, surfaceHeight, paths, bitmapResolver)
     var committed = false
     try {
@@ -364,61 +368,57 @@ class HybridLayerCompositor(
     val hadBackend =
       (if (plane == LayerPlane.BACKGROUND) backgroundBackend else foregroundBackend) != null
     val backend = requireBackend(plane, currentMatrix)
-    val clampedCells = cellBounds.intersect(CellRect(0, 0, metrics.columns, metrics.rows))
-    val region = if (clampedCells.isEmpty) null else cellRectToPixelRect(clampedCells)
-    val beforePixels =
-      if (hadBackend && plane == LayerPlane.FOREGROUND && region != null) {
-        backend.readRgbaRegion(region)
-      } else {
-        null
-      }
     block(backend)
     val dirtyAfter = backend.dirtyBounds
     if (dirtyAfter == null) {
       if (!hadBackend) releaseBackend(plane)
       return
     }
-    val markedAny =
-      plane == LayerPlane.FOREGROUND &&
-        region != null &&
-        markChangedVisibleCells(clampedCells, region, beforePixels, backend.readRgbaRegion(region))
-    if (!hadBackend && !markedAny && !hasVisibleAlpha(backend.readRgbaRegion(dirtyAfter))) {
+    if (plane == LayerPlane.FOREGROUND) {
+      val gridBounds = CellRect(0, 0, metrics.columns, metrics.rows)
+      val scanCells =
+        unionCellRects(
+          cellBounds.intersect(gridBounds),
+          metrics.pixelRectToCellRect(dirtyAfter).intersect(gridBounds),
+        )
+      val markedAny =
+        if (!scanCells.isEmpty) {
+          val region = cellRectToPixelRect(scanCells)
+          markNewlyVisibleForegroundCells(scanCells, region, backend.readRgbaRegion(region))
+        } else {
+          false
+        }
+      if (!hadBackend && !markedAny && !hasVisibleAlpha(backend.readRgbaRegion(dirtyAfter))) {
+        releaseBackend(plane)
+      }
+    } else if (!hadBackend && !hasVisibleAlpha(backend.readRgbaRegion(dirtyAfter))) {
       releaseBackend(plane)
     }
   }
 
-  private fun markChangedVisibleCells(
-    clampedCells: CellRect,
+  private fun markNewlyVisibleForegroundCells(
+    scanCells: CellRect,
     region: PixelRect,
-    beforePixels: ByteArray?,
-    afterPixels: ByteArray,
+    pixels: ByteArray,
   ): Boolean {
     var markedAny = false
-    for (row in clampedCells.top until clampedCells.bottom) {
+    for (row in scanCells.top until scanCells.bottom) {
       val pyTop =
         (row.toDouble() * metrics.cellPixelHeight).roundToInt().coerceIn(region.top, region.bottom)
       val pyBottom =
         ((row + 1).toDouble() * metrics.cellPixelHeight).roundToInt().coerceIn(pyTop, region.bottom)
       val rowOffset = row * metrics.columns
-      for (col in clampedCells.left until clampedCells.right) {
+      for (col in scanCells.left until scanCells.right) {
+        val index = rowOffset + col
+        if (foregroundMask[index]) continue
         val pxLeft =
           (col.toDouble() * metrics.cellPixelWidth).roundToInt().coerceIn(region.left, region.right)
         val pxRight =
           ((col + 1).toDouble() * metrics.cellPixelWidth)
             .roundToInt()
             .coerceIn(pxLeft, region.right)
-        if (
-          cellHasChangedVisiblePixel(
-            region,
-            pxLeft,
-            pyTop,
-            pxRight,
-            pyBottom,
-            beforePixels,
-            afterPixels,
-          )
-        ) {
-          foregroundMask[rowOffset + col] = true
+        if (cellHasVisiblePixel(region, pxLeft, pyTop, pxRight, pyBottom, pixels)) {
+          foregroundMask[index] = true
           markedAny = true
         }
       }
@@ -709,32 +709,37 @@ private fun HybridLayerCompositor.emitLayerIfVisible(
   )
 }
 
-private fun cellHasChangedVisiblePixel(
+private fun cellHasVisiblePixel(
   region: PixelRect,
   pxLeft: Int,
   pyTop: Int,
   pxRight: Int,
   pyBottom: Int,
-  beforePixels: ByteArray?,
-  afterPixels: ByteArray,
+  pixels: ByteArray,
 ): Boolean {
   val width = region.width
   for (y in pyTop until pyBottom) {
     val rowStart = (y - region.top) * width
     for (x in pxLeft until pxRight) {
-      val off = (rowStart + (x - region.left)) * 4
-      if (afterPixels[off + 3].toInt() == 0) continue
-      if (beforePixels == null || pixelChanged(beforePixels, afterPixels, off)) return true
+      val alphaOff = (rowStart + (x - region.left)) * 4 + 3
+      if (pixels[alphaOff].toInt() != 0) return true
     }
   }
   return false
 }
 
-private fun pixelChanged(before: ByteArray, after: ByteArray, off: Int): Boolean =
-  before[off] != after[off] ||
-    before[off + 1] != after[off + 1] ||
-    before[off + 2] != after[off + 2] ||
-    before[off + 3] != after[off + 3]
+private fun unionCellRects(a: CellRect, b: CellRect): CellRect =
+  when {
+    a.isEmpty -> b
+    b.isEmpty -> a
+    else ->
+      CellRect(
+        left = minOf(a.left, b.left),
+        top = minOf(a.top, b.top),
+        right = maxOf(a.right, b.right),
+        bottom = maxOf(a.bottom, b.bottom),
+      )
+  }
 
 private fun HybridLayerCompositor.cellRectToPixelRect(cellRect: CellRect): PixelRect {
   val cropLeft =

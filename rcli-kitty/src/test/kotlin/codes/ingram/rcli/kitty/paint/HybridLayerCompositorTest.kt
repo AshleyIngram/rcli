@@ -641,35 +641,139 @@ class HybridLayerCompositorTest {
     assertEquals(0, alphaAtDevicePx(eagerLayer, 8, 8))
   }
 
-  private fun alphaAtDevicePx(layer: GraphicsLayer, devX: Int, devY: Int): Int {
-    val lx = devX - layer.bounds.left * metrics.cellPixelWidth.toInt()
-    val ly = devY - layer.bounds.top * metrics.cellPixelHeight.toInt()
-    if (lx !in 0 until layer.pixelWidth || ly !in 0 until layer.pixelHeight) return 0
-    val pixels = layer.copyRgbaPixels()
-    return pixels[(ly * layer.pixelWidth + lx) * 4 + 3].toInt() and 0xFF
+  private fun alphaAtDevicePx(layer: GraphicsLayer, devX: Int, devY: Int): Int =
+    alphaAtDevicePx(layer, metrics, devX, devY)
+}
+
+class HybridLayerCompositorRegressionTest {
+  private val metrics =
+    TerminalMetrics(columns = 20, rows = 10, cellPixelWidth = 8f, cellPixelHeight = 16f)
+
+  @Test
+  fun recordClip_drawWithoutSetMatrix_preservesCurrentMatrixOnEagerAndOffscreen() {
+    val m1 = Matrix2D.IDENTITY.translate(16f, 0f)
+    val m2 = Matrix2D.IDENTITY.translate(64f, 0f)
+
+    // Eager root backend: recordClip(m2) must not clobber draw(m1); positive control with m2 hits.
+    assertEquals(0, runEagerClipDrawAlpha(metrics, m1, m2, drawMatrix = m1))
+    assertEquals(0xFF, runEagerClipDrawAlpha(metrics, m1, m2, drawMatrix = m2))
+
+    // Offscreen layer: recordClip(m2) must not clobber draw(m1); positive control with m2 hits.
+    assertEquals(0, runOffscreenClipDrawAlpha(metrics, m1, m2, drawMatrix = m1))
+    assertEquals(0xFF, runOffscreenClipDrawAlpha(metrics, m1, m2, drawMatrix = m2))
   }
 
-  private fun rectPathData(l: Float, t: Float, r: Float, b: Float): FloatArray =
-    floatArrayOf(
-      Utils.asNan(PathData.MOVE),
-      l,
-      t,
-      Utils.asNan(PathData.LINE),
-      l,
-      t,
-      r,
-      t,
-      Utils.asNan(PathData.LINE),
-      r,
-      t,
-      r,
-      b,
-      Utils.asNan(PathData.LINE),
-      r,
-      b,
-      l,
-      b,
-      Utils.asNan(PathData.CLOSE),
-      Utils.asNan(PathData.DONE),
-    )
+  @Test
+  fun draw_foregroundPixelsSpillingOutsideCellBounds_marksSpilledCellsInForegroundMask() {
+    val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+    val red = PaintState(color = 0xFFFF0000.toInt())
+    val blue = PaintState(color = 0xFF0000FF.toInt())
+    HybridLayerCompositor(metrics).use { compositor ->
+      compositor.markTextCells(CellRect(2, 2, 3, 3))
+      // Caller declares cellBounds (2, 2, 3, 3) but pixels spill into adjacent cell (3, 2).
+      compositor.draw(CellRect(2, 2, 3, 3), Matrix2D.IDENTITY) {
+        it.drawRect(16f, 32f, 32f, 48f, red)
+      }
+      assertTrue(compositor.overlapsForeground(CellRect(2, 2, 3, 3)))
+      assertTrue(compositor.overlapsForeground(CellRect(3, 2, 4, 3)))
+      assertFalse(compositor.overlapsForeground(CellRect(4, 2, 5, 3)))
+
+      // Subsequent draw at spilled cell (3, 2) must route to FOREGROUND to preserve painter's order
+      compositor.draw(CellRect(3, 2, 4, 3), Matrix2D.IDENTITY) {
+        it.drawRect(24f, 32f, 32f, 48f, blue)
+      }
+      assertFalse(compositor.hasBackgroundBackend)
+      assertTrue(compositor.hasForegroundBackend)
+      compositor.flushTo(surface)
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    assertEquals(HybridLayerCompositor.FOREGROUND_LAYER_ID, layer.id)
+    assertEquals(0xFF, alphaAtDevicePx(layer, metrics, 28, 40))
+    val lx = 28 - layer.bounds.left * metrics.cellPixelWidth.toInt()
+    val ly = 40 - layer.bounds.top * metrics.cellPixelHeight.toInt()
+    val pixels = layer.copyRgbaPixels()
+    val off = (ly * layer.pixelWidth + lx) * 4
+    assertEquals(0x00, pixels[off].toInt() and 0xFF)
+    assertEquals(0x00, pixels[off + 1].toInt() and 0xFF)
+    assertEquals(0xFF, pixels[off + 2].toInt() and 0xFF)
+  }
 }
+
+private fun runEagerClipDrawAlpha(
+  metrics: TerminalMetrics,
+  m1: Matrix2D,
+  m2: Matrix2D,
+  drawMatrix: Matrix2D,
+): Int {
+  val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+  HybridLayerCompositor(metrics).use { eager ->
+    eager.draw(CellRect(19, 9, 20, 10), Matrix2D.IDENTITY) {
+      it.drawRect(152f, 144f, 160f, 160f, PaintState(color = 0xFF0000FF.toInt()))
+    }
+    eager.setMatrix(m1)
+    eager.recordClip(RecordedClip.Rect(0f, 0f, 32f, 32f), m2, isNonRect = false)
+    eager.draw(CellRect(0, 0, 20, 10), drawMatrix) {
+      it.drawRect(0f, 0f, 16f, 16f, PaintState(color = 0xFFFF0000.toInt()))
+    }
+    eager.flushTo(surface)
+  }
+  return alphaAtDevicePx(surface.buildFrame().graphicsLayers.single(), metrics, 72, 8)
+}
+
+private fun runOffscreenClipDrawAlpha(
+  metrics: TerminalMetrics,
+  m1: Matrix2D,
+  m2: Matrix2D,
+  drawMatrix: Matrix2D,
+): Int {
+  val surface = MutableTerminalSurface(metrics.columns, metrics.rows)
+  HybridLayerCompositor(metrics).use { compositor ->
+    compositor.startGraphicsLayer(128, 32, Matrix2D.IDENTITY)
+    compositor.setMatrix(m1)
+    compositor.recordClip(RecordedClip.Rect(0f, 0f, 32f, 32f), m2, isNonRect = false)
+    compositor.draw(CellRect(0, 0, 16, 2), drawMatrix) {
+      it.drawRect(0f, 0f, 16f, 16f, PaintState(color = 0xFFFF0000.toInt()))
+    }
+    compositor.endGraphicsLayer(Matrix2D.IDENTITY)
+    compositor.flushTo(surface)
+  }
+  val layer = surface.buildFrame().graphicsLayers.singleOrNull() ?: return 0
+  return alphaAtDevicePx(layer, metrics, 72, 8)
+}
+
+private fun alphaAtDevicePx(
+  layer: GraphicsLayer,
+  metrics: TerminalMetrics,
+  devX: Int,
+  devY: Int,
+): Int {
+  val lx = devX - layer.bounds.left * metrics.cellPixelWidth.toInt()
+  val ly = devY - layer.bounds.top * metrics.cellPixelHeight.toInt()
+  if (lx !in 0 until layer.pixelWidth || ly !in 0 until layer.pixelHeight) return 0
+  val pixels = layer.copyRgbaPixels()
+  return pixels[(ly * layer.pixelWidth + lx) * 4 + 3].toInt() and 0xFF
+}
+
+private fun rectPathData(l: Float, t: Float, r: Float, b: Float): FloatArray =
+  floatArrayOf(
+    Utils.asNan(PathData.MOVE),
+    l,
+    t,
+    Utils.asNan(PathData.LINE),
+    l,
+    t,
+    r,
+    t,
+    Utils.asNan(PathData.LINE),
+    r,
+    t,
+    r,
+    b,
+    Utils.asNan(PathData.LINE),
+    r,
+    b,
+    l,
+    b,
+    Utils.asNan(PathData.CLOSE),
+    Utils.asNan(PathData.DONE),
+  )
