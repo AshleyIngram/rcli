@@ -349,6 +349,89 @@ class KittyFrameEmitterTest {
     assertThat(diff).contains("\u001b]66;s=2;A\u001b\\")
   }
 
+  @Test
+  fun emitDiff_afterFullWithEmptyPrevious_retransmitsCurrentGraphicsLayers() {
+    val grid = CellGrid(6, 3).apply { this[0, 0] = Cell("G") }
+    val snapshot = grid.snapshot()
+    val layer = solidLayer(id = 1, colorByte = 0x66, contentHash = 66L, left = 1, top = 1)
+    val frameA = TerminalFrame(snapshot, listOf(layer))
+    val emptyFrame = TerminalFrame(snapshot, emptyList())
+
+    // Fullscreen: emitFull(frameA) -> emitDiff(emptyFrame, frameA) detects divergence and resyncs.
+    val fullscreenEmitter = KittyFrameEmitter(synchronizedOutput = false)
+    assertThat(fullscreenEmitter.emitFull(frameA)).contains("\u001b_Ga=T,f=32")
+    val fullscreenResync = fullscreenEmitter.emitDiff(emptyFrame, frameA)
+    assertThat(fullscreenResync).contains("\u001b_Ga=d,d=a")
+    assertThat(fullscreenResync).contains("\u001b_Ga=p,i=")
+    // Negative control: matching previous frame emits nothing.
+    assertThat(fullscreenEmitter.emitDiff(frameA, frameA)).isEmpty()
+
+    // Inline: emitFull(frameA) -> emitDiff(emptyFrame, frameA) resyncs with relative positioning.
+    val inlineEmitter = KittyFrameEmitter(inlineMode = true, synchronizedOutput = false)
+    assertThat(inlineEmitter.emitFull(frameA)).contains("\u001b_Ga=T,f=32")
+    val inlineResync = inlineEmitter.emitDiff(emptyFrame, frameA)
+    assertThat(inlineResync).contains("a=d,d=i")
+    assertThat(inlineResync).contains("\u001b_Ga=p,i=")
+    assertThat(inlineResync).doesNotContain("a=d,d=a")
+    assertThat(inlineResync).doesNotContainMatch(CUP_REGEX.toPattern())
+    // Negative control: fresh inline emitter with empty previous/current emits nothing.
+    val freshInline = KittyFrameEmitter(inlineMode = true, synchronizedOutput = false)
+    assertThat(freshInline.emitDiff(emptyFrame, emptyFrame)).isEmpty()
+  }
+
+  @Test
+  fun reset_whenCursorHidden_emitsCursorShowAndClearsHiddenState() {
+    val grid = CellGrid(4, 2).apply { this[0, 0] = Cell("R") }
+    val hiddenFrame = TerminalFrame(grid.snapshot(), cursor = CursorState(0, 0, visible = false))
+    val nullCursorFrame = TerminalFrame(grid.snapshot(), cursor = null)
+
+    val emitter = KittyFrameEmitter(synchronizedOutput = false)
+    assertThat(emitter.emitFull(hiddenFrame)).endsWith("\u001b[?25l")
+
+    val resetOut = emitter.reset()
+    assertThat(resetOut).contains("\u001b_Ga=d,d=A")
+    assertThat(resetOut).endsWith("\u001b[?25h")
+
+    // Subsequent emitFull(null) must not double-emit CURSOR_SHOW.
+    val afterResetOut = emitter.emitFull(nullCursorFrame)
+    assertThat(afterResetOut).doesNotContain("\u001b[?25h")
+
+    // Negative control: reset when cursor is not hidden does not emit CURSOR_SHOW.
+    val cleanResetOut = emitter.reset()
+    assertThat(cleanResetOut).contains("\u001b_Ga=d,d=A")
+    assertThat(cleanResetOut).doesNotContain("\u001b[?25h")
+  }
+
+  @Test
+  fun emitFull_zeroSizedGridWithHiddenCursor_emitsCursorHideWithoutCup() {
+    val nonEmptyGrid = CellGrid(4, 2).apply { this[0, 0] = Cell("Z") }
+    val hiddenNonEmpty =
+      TerminalFrame(nonEmptyGrid.snapshot(), cursor = CursorState(0, 0, visible = false))
+    val zeroHidden =
+      TerminalFrame(CellGrid(0, 0).snapshot(), cursor = CursorState(0, 0, visible = false))
+    val zeroNull = TerminalFrame(CellGrid(0, 0).snapshot(), cursor = null)
+
+    val emitter = KittyFrameEmitter(synchronizedOutput = false)
+    val zeroHiddenOut = emitter.emitFull(zeroHidden)
+    assertThat(zeroHiddenOut).contains("\u001b[?25l")
+    assertThat(zeroHiddenOut).doesNotContain("\u001b[?25h")
+    assertThat(zeroHiddenOut).doesNotContainMatch(CUP_REGEX.toPattern())
+
+    // After a hidden non-empty frame, transitioning to 0x0 with visible = false keeps cursor
+    // hidden.
+    emitter.emitFull(hiddenNonEmpty)
+    val afterHiddenOut = emitter.emitFull(zeroHidden)
+    assertThat(afterHiddenOut).contains("\u001b[?25l")
+    assertThat(afterHiddenOut).doesNotContain("\u001b[?25h")
+    assertThat(afterHiddenOut).doesNotContainMatch(CUP_REGEX.toPattern())
+
+    // Negative control: 0x0 with cursor == null restores CURSOR_SHOW without CUP.
+    val restoreOut = emitter.emitFull(zeroNull)
+    assertThat(restoreOut).contains("\u001b[?25h")
+    assertThat(restoreOut).doesNotContain("\u001b[?25l")
+    assertThat(restoreOut).doesNotContainMatch(CUP_REGEX.toPattern())
+  }
+
   private fun solidLayer(
     id: Int,
     colorByte: Int,

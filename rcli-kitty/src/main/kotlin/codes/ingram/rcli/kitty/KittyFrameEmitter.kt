@@ -115,10 +115,11 @@ class KittyFrameEmitter(
 
   /** Clears cached and active Kitty image placements and returns the wire cleanup sequence. */
   fun reset(): String {
+    val cursorSeq = if (cursorHidden && !config.inlineMode) CURSOR_SHOW else ""
     lastEmittedLayerKeys = null
     wasReset = true
     cursorHidden = false
-    return graphicsEncoder.reset()
+    return graphicsEncoder.reset() + cursorSeq
   }
 
   private fun emitFullGraphics(frame: TerminalFrame): String {
@@ -156,10 +157,13 @@ class KittyFrameEmitter(
   }
 
   private fun emitDiffGraphics(previous: TerminalFrame, current: TerminalFrame): String {
+    val prevKeys = layerKeys(previous.graphicsLayers)
     val diverged =
       !wasReset &&
-        previous.graphicsLayers.isNotEmpty() &&
-        lastEmittedLayerKeys != layerKeys(previous.graphicsLayers)
+        when (val last = lastEmittedLayerKeys) {
+          null -> prevKeys.isNotEmpty()
+          else -> last != prevKeys
+        }
     if (!config.inlineMode) {
       return if (diverged) {
         graphicsEncoder.encodeFullLayers(
@@ -245,7 +249,7 @@ class KittyFrameEmitter(
     if (config.inlineMode) return ""
     val wasHidden = cursorHidden || previous?.cursor?.visible == false
     val cursor = current.cursor
-    if (cursor == null || current.grid.isZeroSized()) {
+    if (cursor == null) {
       cursorHidden = false
       return if (wasHidden) CURSOR_SHOW else ""
     }
@@ -265,6 +269,10 @@ class KittyFrameEmitter(
       !cursor.visible -> {
         cursorHidden = true
         if (canSkipDiff && wasHidden) "" else CURSOR_HIDE
+      }
+      grid.isZeroSized() -> {
+        cursorHidden = false
+        if (wasHidden) CURSOR_SHOW else ""
       }
       canSkipDiff && !cursorHidden && previousCursor == cursor -> ""
       else -> {
