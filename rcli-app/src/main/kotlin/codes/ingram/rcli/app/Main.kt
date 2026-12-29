@@ -12,7 +12,7 @@ public fun createRcliCommand(): CliktCommand =
       override fun help(context: Context): String =
         "Render and inspect Android RemoteCompose (.rc) documents in the terminal."
     }
-    .subcommands(InspectCommand(), RenderCommand())
+    .subcommands(InspectCommand(), RenderCommand(), PlayCommand(), StreamCommand(), DemoCommand())
 
 /** JVM application entry point for the `rcli` CLI. */
 public fun main(args: Array<String>) {

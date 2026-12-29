@@ -16,6 +16,7 @@ dependencies {
   implementation(project(":rcli-tty"))
   implementation(project(":rcli-kitty"))
   implementation(libs.clikt)
+  implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.androidx.remote.creation.core)
   implementation(libs.androidx.remote.creation.compose)
