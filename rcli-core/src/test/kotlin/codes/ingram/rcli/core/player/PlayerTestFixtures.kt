@@ -180,8 +180,15 @@ internal class RecordingPaintContext(
   var lastPaintAnimationEnabled: Boolean? = null
     private set
 
+  var lastDrawRect: FloatArray? = null
+    private set
+
+  var lastMatrixScale: FloatArray? = null
+    private set
+
   override fun drawRect(left: Float, top: Float, right: Float, bottom: Float) {
     lastPaintAnimationEnabled = mContext.isAnimationEnabled
+    lastDrawRect = floatArrayOf(left, top, right, bottom)
     val col = metrics.pxToCol(left)
     val row = metrics.pxToRow(top)
     surface.grid[col, row] = Cell("R")
@@ -313,7 +320,9 @@ internal class RecordingPaintContext(
 
   override fun applyPaint(mPaintData: PaintBundle) = Unit
 
-  override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) = Unit
+  override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) {
+    lastMatrixScale = floatArrayOf(scaleX, scaleY, centerX, centerY)
+  }
 
   override fun matrixTranslate(translateX: Float, translateY: Float) = Unit
 
@@ -340,6 +349,8 @@ internal class RecordingPaintContext(
 
   override fun reset() {
     resetCalls++
+    lastDrawRect = null
+    lastMatrixScale = null
   }
 
   override fun startGraphicsLayer(w: Int, h: Int) = Unit
