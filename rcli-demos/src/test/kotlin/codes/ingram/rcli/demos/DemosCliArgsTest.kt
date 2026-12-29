@@ -43,11 +43,35 @@ class DemosCliArgsTest {
   }
 
   @Test
+  fun parse_profileFlagCaseInsensitive_setsAutoStandardOrKitty() {
+    assertThat(DemosCliArgs.parse(arrayOf("--profile", "auto")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(profile = DemosProfileMode.AUTO)))
+    assertThat(DemosCliArgs.parse(arrayOf("--profile=AUTO")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(profile = DemosProfileMode.AUTO)))
+    assertThat(DemosCliArgs.parse(arrayOf("--profile", "standard")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(profile = DemosProfileMode.STANDARD)))
+    assertThat(DemosCliArgs.parse(arrayOf("--profile=STANDARD")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(profile = DemosProfileMode.STANDARD)))
+    assertThat(DemosCliArgs.parse(arrayOf("--profile", "Kitty")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(profile = DemosProfileMode.KITTY)))
+    assertThat(DemosCliArgs.parse(arrayOf("--profile=KITTY")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(profile = DemosProfileMode.KITTY)))
+  }
+
+  @Test
   fun parse_combinedFlags_setsAllOptions() {
-    assertThat(DemosCliArgs.parse(arrayOf("--demo", "themes-adaptive", "--theme=light")))
+    assertThat(
+        DemosCliArgs.parse(
+          arrayOf("--demo", "themes-adaptive", "--theme=light", "--profile=kitty"),
+        ),
+      )
       .isEqualTo(
         DemosParseResult.Success(
-          DemosOptions(demoId = "themes-adaptive", theme = TerminalTheme.LIGHT),
+          DemosOptions(
+            demoId = "themes-adaptive",
+            theme = TerminalTheme.LIGHT,
+            profile = DemosProfileMode.KITTY,
+          ),
         ),
       )
   }
@@ -64,6 +88,10 @@ class DemosCliArgsTest {
         arrayOf("--theme="),
         arrayOf("--theme", "   "),
         arrayOf("--theme", "--demo", "layouts"),
+        arrayOf("--profile"),
+        arrayOf("--profile="),
+        arrayOf("--profile", "   "),
+        arrayOf("--profile", "--theme", "dark"),
       )
     for (args in cases) {
       val result = DemosCliArgs.parse(args)
@@ -73,7 +101,7 @@ class DemosCliArgsTest {
   }
 
   @Test
-  fun parse_invalidThemeUnknownFlagAndPositional_returnsError() {
+  fun parse_invalidThemeProfileUnknownFlagAndPositional_returnsError() {
     val invalidTheme = DemosCliArgs.parse(arrayOf("--theme", "solarized"))
     assertThat(invalidTheme).isInstanceOf(DemosParseResult.Error::class.java)
     assertThat((invalidTheme as DemosParseResult.Error).message).contains("Invalid value")
@@ -81,6 +109,14 @@ class DemosCliArgsTest {
     val invalidThemeEq = DemosCliArgs.parse(arrayOf("--theme=sepia"))
     assertThat(invalidThemeEq).isInstanceOf(DemosParseResult.Error::class.java)
     assertThat((invalidThemeEq as DemosParseResult.Error).message).contains("Invalid value")
+
+    val invalidProfile = DemosCliArgs.parse(arrayOf("--profile", "sixel"))
+    assertThat(invalidProfile).isInstanceOf(DemosParseResult.Error::class.java)
+    assertThat((invalidProfile as DemosParseResult.Error).message).contains("Invalid value")
+
+    val invalidProfileEq = DemosCliArgs.parse(arrayOf("--profile=vt100"))
+    assertThat(invalidProfileEq).isInstanceOf(DemosParseResult.Error::class.java)
+    assertThat((invalidProfileEq as DemosParseResult.Error).message).contains("Invalid value")
 
     val unknownLong = DemosCliArgs.parse(arrayOf("--unknown"))
     assertThat(unknownLong).isInstanceOf(DemosParseResult.Error::class.java)

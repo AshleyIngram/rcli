@@ -31,7 +31,8 @@ internal object DemoMenuDocumentBuilder {
   const val DARK_SELECTED_BG: Int = 0xFF1D4ED8.toInt()
   const val LIGHT_SELECTED_BG: Int = 0xFFDBEAFE.toInt()
 
-  private const val KEYBIND_HINT: String = "↑↓/jk Move  Enter Open  Esc Back  q Quit"
+  private const val KEYBIND_HINT: String =
+    "↑↓ Move  Enter Open  Esc Back  t Theme  p Profile  q Quit"
   private const val CELL_WIDTH_PX: Int = 8
   private const val CELL_HEIGHT_PX: Int = 16
   private const val DESCRIPTION_HEIGHT_PX: Int = 32

@@ -7,6 +7,7 @@ import java.util.Locale
 internal data class DemosOptions(
   val demoId: String? = null,
   val theme: TerminalTheme? = null,
+  val profile: DemosProfileMode = DemosProfileMode.AUTO,
   val showHelp: Boolean = false,
 )
 
@@ -41,15 +42,17 @@ internal object DemosCliArgs {
     Interactive RemoteCompose terminal demo browser.
 
     Options:
-      --demo <id>           Launch directly into a demo or category ID
-      --theme <light|dark>  Force initial theme (default: auto-detect)
-      -h, --help            Show this help message and exit
+      --demo <id>                        Launch directly into a demo or category ID
+      --theme <light|dark>               Force initial theme (default: auto-detect)
+      --profile <auto|standard|kitty>    Select terminal profile (default: auto)
+      -h, --help                         Show this help message and exit
 
     Keybindings:
       Up/Down, j/k, Tab     Move menu selection
       Enter, Space, Right   Open selected category or demo
       Esc, Backspace, Left  Navigate back (Esc exits fullscreen demo)
       t                     Toggle Light/Dark theme live
+      p                     Toggle Standard/Kitty profile live
       q (menu), Ctrl+Q/C    Quit
     """
       .trimIndent()
@@ -66,6 +69,7 @@ internal object DemosCliArgs {
       arg == "-h" || arg == "--help" -> ParseStep.Advance(current.copy(showHelp = true), index + 1)
       arg == "--demo" || arg.startsWith("--demo=") -> parseDemoFlag(args, index, current)
       arg == "--theme" || arg.startsWith("--theme=") -> parseThemeFlag(args, index, current)
+      arg == "--profile" || arg.startsWith("--profile=") -> parseProfileFlag(args, index, current)
       arg.startsWith("-") -> ParseStep.Fail("Unknown option: $arg")
       else -> ParseStep.Fail("Unexpected argument: $arg")
     }
@@ -91,6 +95,19 @@ internal object DemosCliArgs {
     return ParseStep.Advance(current.copy(theme = parsed), extracted.second)
   }
 
+  private fun parseProfileFlag(args: Array<String>, index: Int, current: DemosOptions): ParseStep {
+    val extracted =
+      extractFlagValue(args, index, "--profile")
+        ?: return ParseStep.Fail("Missing value for --profile")
+    val parsed =
+      parseProfile(extracted.first)
+        ?: return ParseStep.Fail(
+          "Invalid value for --profile: '${extracted.first}' " +
+            "(expected 'auto', 'standard', or 'kitty')",
+        )
+    return ParseStep.Advance(current.copy(profile = parsed), extracted.second)
+  }
+
   private fun extractFlagValue(args: Array<String>, index: Int, flag: String): Pair<String, Int>? {
     val arg = args[index]
     if (arg == flag) {
@@ -105,6 +122,14 @@ internal object DemosCliArgs {
     when (raw.lowercase(Locale.ROOT)) {
       "light" -> TerminalTheme.LIGHT
       "dark" -> TerminalTheme.DARK
+      else -> null
+    }
+
+  private fun parseProfile(raw: String): DemosProfileMode? =
+    when (raw.lowercase(Locale.ROOT)) {
+      "auto" -> DemosProfileMode.AUTO
+      "standard" -> DemosProfileMode.STANDARD
+      "kitty" -> DemosProfileMode.KITTY
       else -> null
     }
 }

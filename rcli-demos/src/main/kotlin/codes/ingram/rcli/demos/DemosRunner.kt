@@ -60,6 +60,7 @@ internal class DemosRunner(
     val appConfig =
       baseConfig.copy(
         mode = TerminalSessionMode.Fullscreen,
+        rendererFactory = DemosProfileSupport.rendererFactory(options.profile),
         initialTheme = options.theme ?: baseConfig.initialTheme,
       )
     val initialRows =
@@ -113,10 +114,20 @@ internal class DemosRunner(
         applyIntent(app, navIntent)
         return true
       }
-      if (!textInputActive && isThemeToggleKey(event)) {
+      if (!textInputActive && isUnmodifiedCharKey(event, KEY_T_LOWER, KEY_T_UPPER)) {
         val nextTheme =
           if (app.currentTheme == TerminalTheme.DARK) TerminalTheme.LIGHT else TerminalTheme.DARK
         app.setTheme(nextTheme)
+        return true
+      }
+      if (!textInputActive && isUnmodifiedCharKey(event, KEY_P_LOWER, KEY_P_UPPER)) {
+        val nextRenderer =
+          DemosProfileSupport.toggledRenderer(
+            currentProfile = app.currentProfile,
+            capabilities = app.currentCapabilities,
+            mode = TerminalSessionMode.Fullscreen,
+          )
+        app.swapProfile(nextRenderer.profile, nextRenderer.emitter, nextRenderer.targetFps)
         return true
       }
       return false
@@ -149,11 +160,17 @@ internal class DemosRunner(
 
     private val KEY_T_LOWER = KeyCode.Char('t'.code)
     private val KEY_T_UPPER = KeyCode.Char('T'.code)
+    private val KEY_P_LOWER = KeyCode.Char('p'.code)
+    private val KEY_P_UPPER = KeyCode.Char('P'.code)
 
-    private fun isThemeToggleKey(event: TerminalInputEvent.Key): Boolean {
+    private fun isUnmodifiedCharKey(
+      event: TerminalInputEvent.Key,
+      lower: KeyCode.Char,
+      upper: KeyCode.Char,
+    ): Boolean {
       if (event.type != KeyEventType.PRESS) return false
       if (event.modifiers.ctrl || event.modifiers.alt || event.modifiers.meta) return false
-      return event.code == KEY_T_LOWER || event.code == KEY_T_UPPER
+      return event.code == lower || event.code == upper
     }
 
     private fun buildDocument(
