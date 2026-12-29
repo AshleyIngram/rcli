@@ -309,6 +309,73 @@ class CorpusGalleryGeneratorTest {
   }
 
   @Test
+  fun renderHtml_dashboardHref_rendersEscapesAndOmitsWhenNull(@TempDir tmp: Path) {
+    val withRelativeLink =
+      CorpusGalleryResult(
+        outputDir = tmp,
+        corpusLabel = "upstream",
+        config = CorpusGalleryConfig(dashboardHref = "../index.html"),
+        entries = emptyList(),
+      )
+    val relativeHtml = CorpusGalleryGenerator.renderHtml(withRelativeLink)
+    assertThat(relativeHtml)
+      .contains("<a class=\"back-link\" href=\"../index.html\">← Back to Conformance Dashboard</a>")
+
+    val withHttpsAndSpecialChars =
+      CorpusGalleryResult(
+        outputDir = tmp,
+        corpusLabel = "upstream",
+        config =
+          CorpusGalleryConfig(
+            dashboardHref = "https://example.test/rcli/?a=1&b=\"x\"<y>",
+          ),
+        entries = emptyList(),
+      )
+    val escapedHtml = CorpusGalleryGenerator.renderHtml(withHttpsAndSpecialChars)
+    assertThat(escapedHtml)
+      .contains("href=\"https://example.test/rcli/?a=1&amp;b=&quot;x&quot;&lt;y&gt;\"")
+    assertThat(escapedHtml).doesNotContain("b=\"x\"<y>")
+
+    // Negative control: null dashboardHref omits the back-link completely.
+    val withoutLink =
+      CorpusGalleryResult(
+        outputDir = tmp,
+        corpusLabel = "curated",
+        config = CorpusGalleryConfig(dashboardHref = null),
+        entries = emptyList(),
+      )
+    val noLinkHtml = CorpusGalleryGenerator.renderHtml(withoutLink)
+    assertThat(noLinkHtml).doesNotContain("Back to Conformance Dashboard")
+    assertThat(noLinkHtml).doesNotContain("class=\"back-nav\"")
+  }
+
+  @Test
+  fun config_unsafeDashboardHref_throwsIllegalArgument() {
+    val unsafeHrefs =
+      listOf(
+        "",
+        "   ",
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "  javascript:alert(1)",
+        "java\nscript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "http://example.com/dashboard",
+        "https://",
+        "//evil.example/phish",
+        "\\\\evil.example/phish",
+        "/\\evil.example/phish",
+        "\\/evil.example/phish",
+        "vbscript:msgbox(1)",
+      )
+    for (href in unsafeHrefs) {
+      assertFailsWith<IllegalArgumentException>("Expected rejection for dashboardHref='$href'") {
+        CorpusGalleryConfig(dashboardHref = href)
+      }
+    }
+  }
+
+  @Test
   fun main_galleryCommand_supportsUpstreamDirectoryAndRejectsMissing(@TempDir tmp: Path) {
     val upstreamDir = tmp.resolve("upstream")
     Files.createDirectories(upstreamDir)
@@ -328,10 +395,12 @@ class CorpusGalleryGeneratorTest {
     )
 
     val outDir = tmp.resolve("gallery-out")
-    main(arrayOf("gallery", outDir.toString(), "true", upstreamDir.toString()))
+    main(arrayOf("gallery", outDir.toString(), "true", upstreamDir.toString(), "../index.html"))
 
     val html = Files.readString(outDir.resolve("index.html"))
     assertThat(html).contains("Corpus: <code>upstream</code>")
+    assertThat(html).contains("href=\"../index.html\"")
+    assertThat(html).contains("← Back to Conformance Dashboard")
     assertThat(html).contains("c_text")
     assertThat(Files.isRegularFile(outDir.resolve("images/c_text-standard.png"))).isTrue()
     assertThat(Files.isRegularFile(outDir.resolve("images/c_text-diff.png"))).isTrue()
@@ -339,6 +408,17 @@ class CorpusGalleryGeneratorTest {
     val missingDir = tmp.resolve("does-not-exist")
     assertFailsWith<IllegalStateException> {
       main(arrayOf("gallery", tmp.resolve("missing-out").toString(), "true", missingDir.toString()))
+    }
+    assertFailsWith<IllegalArgumentException> {
+      main(
+        arrayOf(
+          "gallery",
+          tmp.resolve("unsafe-out").toString(),
+          "true",
+          upstreamDir.toString(),
+          "javascript:alert(1)",
+        ),
+      )
     }
   }
 }

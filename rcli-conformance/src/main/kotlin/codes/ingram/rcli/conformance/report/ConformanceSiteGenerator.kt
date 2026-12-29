@@ -82,6 +82,24 @@ object ConformanceSiteGenerator {
       color: #8b949e;
       font-size: 0.9rem;
     }
+    .gallery-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-left: 4px solid #388bfd;
+      border-radius: 8px;
+      padding: 0.9rem 1.1rem;
+      margin-bottom: 1.5rem;
+    }
+    .gallery-banner a {
+      color: #58a6ff;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .gallery-banner a:hover { text-decoration: underline; }
     code { font-family: ui-monospace, SFMono-Regular, monospace; }
   """
 
@@ -127,6 +145,13 @@ object ConformanceSiteGenerator {
       appendLine("<body>")
       appendLine("  <h1>rcli — RemoteCompose Conformance Dashboard</h1>")
       appendHeaderMeta(report)
+      appendLine("  <nav class=\"gallery-banner\" aria-label=\"Visual comparison gallery\">")
+      appendLine(
+        "    <a href=\"gallery/index.html\">" +
+          "3-Player Visual Comparison Gallery " +
+          "(CMP Reference vs Kitty Hybrid vs Standard ANSI) →</a>",
+      )
+      appendLine("  </nav>")
       appendProfileCards(report)
       appendTierTable(report)
       appendPreviewGallery("Visual Previews (Standard Profile)", previews)

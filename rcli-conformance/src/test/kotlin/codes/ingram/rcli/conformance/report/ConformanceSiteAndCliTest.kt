@@ -88,12 +88,19 @@ class ConformanceSiteAndCliTest {
     assertThat(xssHtml).contains("<span class=\"badge FAIL\">FAIL (1 failed)</span>")
     assertThat(xssHtml).contains("<span class=\"badge UNSUPPORTED\">PENDING</span>")
 
+    assertThat(xssHtml).contains("href=\"gallery/index.html\"")
+    assertThat(xssHtml)
+      .contains(
+        "3-Player Visual Comparison Gallery (CMP Reference vs Kitty Hybrid vs Standard ANSI)",
+      )
+
     val emptyPreviewHtml =
       ConformanceSiteGenerator.renderHtml(
         report = report,
         previews = emptyList(),
         kittyPreviews = emptyList(),
       )
+    assertThat(emptyPreviewHtml).contains("href=\"gallery/index.html\"")
     assertThat(emptyPreviewHtml).doesNotContain("class=\"previews\"")
     assertThat(emptyPreviewHtml).doesNotContain("<img ")
 

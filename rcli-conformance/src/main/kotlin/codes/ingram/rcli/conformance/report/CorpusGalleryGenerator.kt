@@ -24,12 +24,22 @@ data class CorpusGalleryConfig(
   val theme: TerminalTheme = TerminalTheme.DARK,
   val initialEpochMillis: Long = FakeRemoteClock.DEFAULT_EPOCH_MILLIS,
   val minSsim: Double = KittyTier3Result.DEFAULT_MIN_SSIM,
+  val dashboardHref: String? = null,
 ) {
   init {
     require(minSsim in -1.0..1.0) { "minSsim must be in [-1.0, 1.0], was $minSsim" }
+    if (dashboardHref != null) {
+      require(isSafeDashboardHref(dashboardHref)) {
+        "dashboardHref must be a safe relative path or https:// URL, was: $dashboardHref"
+      }
+    }
   }
 
   companion object {
+    private const val HTTPS_SCHEME = "https://"
+    private const val MIN_PRINTABLE_ASCII = 0x20
+    private const val ASCII_DEL = 0x7F
+
     /**
      * Default terminal viewport (`60x24` at `10x20` px cells = `600x480` px) matching
      * [AnsiToPngRenderer]'s default cell raster so Standard ANSI, Kitty Hybrid, and external CMP
@@ -43,6 +53,25 @@ data class CorpusGalleryConfig(
         cellPixelHeight = 20f,
         density = 1f,
       )
+
+    /**
+     * Returns `true` only for safe relative paths or `https://` URLs without control characters,
+     * backslashes, leading/trailing whitespace, protocol-relative prefixes (`//`), or unsafe
+     * schemes (such as `javascript:`, `data:`, `http:`, etc.).
+     */
+    internal fun isSafeDashboardHref(href: String): Boolean {
+      if (href.isBlank() || href != href.trim()) return false
+      if (href.any { it.code < MIN_PRINTABLE_ASCII || it.code == ASCII_DEL || it == '\\' }) {
+        return false
+      }
+      if (href.startsWith(HTTPS_SCHEME, ignoreCase = true)) {
+        return href.length > HTTPS_SCHEME.length
+      }
+      if (href.startsWith("//")) return false
+      val firstDelimiter = href.indexOfAny(charArrayOf('/', '?', '#'))
+      val firstSegment = if (firstDelimiter == -1) href else href.substring(0, firstDelimiter)
+      return ':' !in firstSegment
+    }
   }
 }
 
@@ -195,6 +224,15 @@ object CorpusGalleryGenerator {
     appendLine("  <style>${GALLERY_CSS.trimIndent()}</style>")
     appendLine("</head>")
     appendLine("<body>")
+    val dashboardHref = result.config.dashboardHref
+    if (dashboardHref != null) {
+      appendLine("  <nav class=\"back-nav\" aria-label=\"Conformance dashboard\">")
+      appendLine(
+        "    <a class=\"back-link\" href=\"${escapeHtml(dashboardHref)}\">" +
+          "← Back to Conformance Dashboard</a>",
+      )
+      appendLine("  </nav>")
+    }
     appendLine("  <h1>rcli — Corpus Visual Gallery</h1>")
     appendLine(
       "  <p class=\"meta\">Corpus: <code>${escapeHtml(result.corpusLabel)}</code> | " +
@@ -457,6 +495,14 @@ object CorpusGalleryGenerator {
       padding: 0 1rem;
     }
     h1, h2 { color: #f0f6fc; margin: 0 0 0.5rem 0; }
+    .back-nav { margin-bottom: 0.75rem; }
+    .back-link {
+      color: #58a6ff;
+      font-size: 0.9rem;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .back-link:hover { text-decoration: underline; }
     .meta { color: #8b949e; margin-bottom: 1rem; }
     .controls { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.5rem; }
     .controls input {
