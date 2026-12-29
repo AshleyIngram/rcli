@@ -195,26 +195,26 @@ class UnixDomainSocketSupportTest {
   }
 
   @Test
-  fun openServer_utf8PathLengthBoundary_accepts104AndRejectsOverLimitAndBlank() {
+  fun openServer_utf8PathLengthBoundary_accepts103AndRejectsOverLimitAndBlank() {
     assumeTrue(UnixDomainSocketSupport.isSupported())
     withTempDir { dir ->
       val prefixBytes = (dir.toString() + "/").toByteArray(Charsets.UTF_8).size
-      val remainingFor104 = UnixDomainSocketSupport.MAX_UNIX_SOCKET_PATH_BYTES - prefixBytes
-      assumeTrue(remainingFor104 >= 10)
+      val remainingFor103 = UnixDomainSocketSupport.MAX_UNIX_SOCKET_PATH_BYTES - prefixBytes
+      assumeTrue(remainingFor103 >= 10)
 
-      val exact104 = dir.resolve("a".repeat(remainingFor104))
-      assertThat(exact104.toString().toByteArray(Charsets.UTF_8).size)
+      val exact103 = dir.resolve("a".repeat(remainingFor103))
+      assertThat(exact103.toString().toByteArray(Charsets.UTF_8).size)
         .isEqualTo(UnixDomainSocketSupport.MAX_UNIX_SOCKET_PATH_BYTES)
-      UnixSocketStreamServer.bind(exact104).use { server ->
+      UnixSocketStreamServer.bind(exact103).use { server ->
         assertThat(Files.exists(server.socketPath, LinkOption.NOFOLLOW_LINKS)).isTrue()
       }
-      assertThat(Files.exists(exact104, LinkOption.NOFOLLOW_LINKS)).isFalse()
+      assertThat(Files.exists(exact103, LinkOption.NOFOLLOW_LINKS)).isFalse()
 
-      val over105Ascii = dir.resolve("a".repeat(remainingFor104 + 1))
-      assertFailsWith<IllegalArgumentException> { UnixDomainSocketSupport.openServer(over105Ascii) }
+      val over104Ascii = dir.resolve("a".repeat(remainingFor103 + 1))
+      assertFailsWith<IllegalArgumentException> { UnixDomainSocketSupport.openServer(over104Ascii) }
 
       // Each 'é' is 1 UTF-16 char but 2 UTF-8 bytes; verify UTF-8 byte count is enforced.
-      val multiByteCount = (remainingFor104 / 2) + 1
+      val multiByteCount = (remainingFor103 / 2) + 1
       val overUtf8MultiByte = dir.resolve("é".repeat(multiByteCount))
       assertThat(overUtf8MultiByte.toString().length)
         .isLessThan(UnixDomainSocketSupport.MAX_UNIX_SOCKET_PATH_BYTES)
