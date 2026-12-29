@@ -1,14 +1,18 @@
 package codes.ingram.rcli.core.player
 
 import androidx.compose.remote.core.CoreDocument
+import androidx.compose.remote.core.Operation
 import androidx.compose.remote.core.Operations
 import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.RemoteClock
 import androidx.compose.remote.core.RemoteComposeBuffer
 import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.VariableSupport
+import androidx.compose.remote.core.operations.ConditionalOperations
 import androidx.compose.remote.core.operations.Header
 import androidx.compose.remote.core.operations.RootContentBehavior
 import androidx.compose.remote.core.operations.Theme
+import androidx.compose.remote.core.operations.layout.Container
 import codes.ingram.rcli.core.context.BitmapLoader
 import codes.ingram.rcli.core.context.DefaultBitmapLoader
 import codes.ingram.rcli.core.context.TerminalRemoteContext
@@ -23,6 +27,8 @@ import codes.ingram.rcli.core.surface.MutableTerminalSurface
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
  * Protocol-agnostic RemoteCompose playback engine driving [CoreDocument] decoding, layout
@@ -275,7 +281,8 @@ public class TerminalDocumentPlayer(
     if (viewportChanged) {
       activeContext.isAnimationEnabled = false
     }
-    val rootNeedsRepaintAfterPaint: Boolean
+    var rootNeedsRepaintAfterPaint: Boolean
+    val remoteTheme = theme.toRemoteTheme()
     try {
       if (root != null && forcedMeasure) {
         root.invalidateMeasure()
@@ -283,17 +290,20 @@ public class TerminalDocumentPlayer(
 
       activeSurface.reset()
       activePaintContext.reset()
-      activeDocument.paint(activeContext, theme.toRemoteTheme())
-      rootNeedsRepaintAfterPaint = root?.doesNeedsRepaint() == true
-
-      if (root != null && viewportChanged && root.needsMeasure()) {
-        // DimensionModifierOperation.updateVariables() calls root.invalidateMeasure() when a
-        // responsive expression changes mOutValue during paint()'s layout pass. Settle the
-        // trailing dirty flag while animations are still disabled so Frame 1 reflects final
-        // bounds and subsequent frames do not leak a post-resize animation.
-        root.layout(activeContext)
-        root.mNeedsRepaint = rootNeedsRepaintAfterPaint
-      }
+      activeDocument.paint(activeContext, remoteTheme)
+      rootNeedsRepaintAfterPaint =
+        if (viewportChanged) {
+          settleViewportChangedFrame(
+            document = activeDocument,
+            context = activeContext,
+            surface = activeSurface,
+            paintContext = activePaintContext,
+            remoteTheme = remoteTheme,
+            initialRootNeedsRepaint = root?.doesNeedsRepaint() == true,
+          )
+        } else {
+          root?.doesNeedsRepaint() == true
+        }
 
       lastMeasuredWidth = widthPx
       lastMeasuredHeight = heightPx
@@ -428,6 +438,94 @@ public class TerminalDocumentPlayer(
 
   private companion object {
     private const val MILLIS_PER_SECOND: Float = 1000f
+  }
+}
+
+private const val MAX_INITIAL_SETTLE_PASSES: Int = 4
+
+@Suppress("LongParameterList") // Internal helper grouping active renderFrame state cleanly.
+private fun settleViewportChangedFrame(
+  document: CoreDocument,
+  context: TerminalRemoteContext,
+  surface: MutableTerminalSurface,
+  paintContext: PaintContext,
+  remoteTheme: Int,
+  initialRootNeedsRepaint: Boolean,
+): Boolean {
+  // ConditionalOperations.paint() evaluates updateVariables() for all children in a pre-pass
+  // before calling apply() on each child. When initial layout or viewport geometry updates
+  // (e.g., ComponentValue) feed a multi-hop variable chain inside ConditionalOperations,
+  // downstream VariableSupport ops remain dirty after Pass 1. Re-paint while animations are
+  // still disabled until those conditional variable chains converge (capped at
+  // MAX_INITIAL_SETTLE_PASSES) so Frame 1 reflects settled transforms and bounds.
+  val root = document.rootLayoutComponent
+  var rootNeedsRepaint = initialRootNeedsRepaint
+  var previousDirtyOps: Set<Operation>? = null
+  var settlePass = 0
+  while (settlePass < MAX_INITIAL_SETTLE_PASSES) {
+    val currentDirtyOps = collectDirtyConditionalVariableOps(document.operations)
+    if (currentDirtyOps.isEmpty() || currentDirtyOps == previousDirtyOps) {
+      break
+    }
+    previousDirtyOps = currentDirtyOps
+    surface.reset()
+    paintContext.reset()
+    paintContext.clearNeedsRepaint()
+    document.paint(context, remoteTheme)
+    rootNeedsRepaint = root?.doesNeedsRepaint() == true
+    settlePass++
+  }
+  if (root != null && root.needsMeasure()) {
+    // DimensionModifierOperation.updateVariables() calls root.invalidateMeasure() when a
+    // responsive expression changes mOutValue during paint()'s layout pass. Settle the
+    // trailing dirty flag while animations are still disabled so Frame 1 reflects final
+    // bounds and subsequent frames do not leak a post-resize animation.
+    root.layout(context)
+    root.mNeedsRepaint = rootNeedsRepaint
+  }
+  return rootNeedsRepaint
+}
+
+private fun collectDirtyConditionalVariableOps(operations: List<Operation?>?): Set<Operation> {
+  if (!hasDirtyConditionalVariableOp(operations, insideConditional = false)) return emptySet()
+  val dirty = Collections.newSetFromMap(IdentityHashMap<Operation, Boolean>())
+  collectDirtyConditionalVariableOpsInto(operations, insideConditional = false, output = dirty)
+  return dirty
+}
+
+private fun hasDirtyConditionalVariableOp(
+  operations: List<Operation?>?,
+  insideConditional: Boolean,
+): Boolean {
+  if (operations == null) return false
+  for (i in operations.indices) {
+    val op = operations[i] ?: continue
+    if (insideConditional && op is VariableSupport && op.isDirty) {
+      return true
+    }
+    val nextInside = insideConditional || op is ConditionalOperations
+    if (op is Container && hasDirtyConditionalVariableOp(op.list, nextInside)) {
+      return true
+    }
+  }
+  return false
+}
+
+private fun collectDirtyConditionalVariableOpsInto(
+  operations: List<Operation?>?,
+  insideConditional: Boolean,
+  output: MutableSet<Operation>,
+) {
+  if (operations == null) return
+  for (i in operations.indices) {
+    val op = operations[i] ?: continue
+    if (insideConditional && op is VariableSupport && op.isDirty) {
+      output.add(op)
+    }
+    val nextInside = insideConditional || op is ConditionalOperations
+    if (op is Container) {
+      collectDirtyConditionalVariableOpsInto(op.list, nextInside, output)
+    }
   }
 }
 
