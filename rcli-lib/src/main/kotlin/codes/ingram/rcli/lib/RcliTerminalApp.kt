@@ -142,27 +142,24 @@ internal constructor(
     val exit: Boolean = false,
   )
 
-  private inner class ManagedEmitter(val delegate: TerminalFrameEmitter) :
-    TerminalFrameEmitter by delegate, AutoCloseable {
-    val closed = AtomicBoolean(false)
-    var pins = 0
-    var closePending = false
-    var closeEpoch = 0
+  private class RefEntry(val d: TerminalFrameEmitter, var refs: Int = 0, var seen: Boolean = false)
 
-    fun closeDelegate() = (delegate as? AutoCloseable)?.close()
+  private inner class EmitterHandle(val entry: RefEntry) :
+    TerminalFrameEmitter by entry.d, AutoCloseable {
+    var closed = false
 
-    fun finalizeCloseLocked(): Boolean =
-      managedEmitters.remove(delegate, this).let { closed.compareAndSet(false, true) }
+    fun releaseLocked(seen: Boolean): AutoCloseable? {
+      if (closed) return null
+      closed = true
+      if (seen) entry.seen = true
+      return if (--entry.refs == 0) {
+        managedEmitters.remove(entry.d, entry)
+        if (entry.seen) entry.d as? AutoCloseable else null
+      } else null
+    }
 
     override fun close() {
-      val now = swapLock.withLock {
-        if (pins > 0) {
-          closePending = true
-          closeEpoch++
-          false
-        } else finalizeCloseLocked()
-      }
-      if (now) deferredClose.get()?.add(this) ?: closeDelegate()
+      swapLock.withLock { releaseLocked(true) }?.let { deferredClose.get()?.add(it) ?: it.close() }
     }
   }
 
@@ -174,9 +171,9 @@ internal constructor(
   private val closed = AtomicBoolean(false)
 
   private var activeSession: TerminalSession? = null
-  private val managedEmitters = IdentityHashMap<TerminalFrameEmitter, ManagedEmitter>()
+  private val managedEmitters = IdentityHashMap<TerminalFrameEmitter, RefEntry>()
   private var activeExplicitRenderer: TerminalRenderer? = null
-  private val deferredClose = ThreadLocal<MutableList<ManagedEmitter>?>()
+  private val deferredClose = ThreadLocal<MutableList<AutoCloseable>?>()
   private var inFlightEmitter: TerminalFrameEmitter? = null
   private var last: Snapshot? = null
 
@@ -238,7 +235,7 @@ internal constructor(
     }
     val swap = PendingSwap(profile, emitter, targetFps)
     var replaced: TerminalFrameEmitter? = null
-    val old = ArrayList<ManagedEmitter>(1)
+    val old = ArrayList<AutoCloseable>(1)
     val report =
       mutate({ c ->
         if (c == null) {
@@ -299,7 +296,7 @@ internal constructor(
         .use {
           var initialEmitter: TerminalFrameEmitter? = null
           staged.swap?.let { s ->
-            val r = toRenderer(s.p, swapLock.withLock { acquire(s.e, false) }, s.fps)
+            val r = toRenderer(s.p, swapLock.withLock { acquire(s.e, true) }, s.fps)
             swapLock.withLock { activeExplicitRenderer = r }
           }
           val cfg =
@@ -374,7 +371,7 @@ internal constructor(
     try {
       AutoCloseable { (unusedSwap as? AutoCloseable)?.close() }
         .use {
-          val deferredOld = ArrayList<ManagedEmitter>(1)
+          val deferredOld = ArrayList<AutoCloseable>(1)
           val drained =
             sessionUseLock.writeLock().withLock {
               val late = stateLock.withLock {
@@ -383,7 +380,7 @@ internal constructor(
                 drainPendingLocked()
               }
               unusedSwap =
-                late.swap?.e?.takeIf { it !== e0 && it !== (e0 as? ManagedEmitter)?.delegate }
+                late.swap?.e?.takeIf { it !== e0 && it !== (e0 as? EmitterHandle)?.entry?.d }
               if (late.exit) s.requestExit()
               else {
                 (init.vars.keys - late.vars.keys).forEach(s::clearVariableOverride)
@@ -435,9 +432,9 @@ internal constructor(
               swapLock.withLock {
                 val exp = activeExplicitRenderer
                 if (exp != null) {
-                  val del = (exp.emitter as? ManagedEmitter)?.delegate
+                  val del = (exp.emitter as? EmitterHandle)?.entry?.d
                   exp to r.emitter.takeIf { it !== exp.emitter && it !== del }
-                } else TerminalRenderer(r.profile, acquire(r.emitter, false), r.targetFps) to null
+                } else TerminalRenderer(r.profile, acquire(r.emitter, true), r.targetFps) to null
               }
             (discard as? AutoCloseable)?.close()
             res
@@ -448,28 +445,25 @@ internal constructor(
   private fun installLiveSwap(
     s: TerminalSession,
     swap: PendingSwap,
-    out: MutableList<ManagedEmitter>,
+    out: MutableList<AutoCloseable>,
   ): ProfileCompatibilityReport? {
-    val live = swapLock.withLock { acquire(swap.e, true) }
+    val handle = swapLock.withLock { acquire(swap.e, false) }
     var renderer: TerminalRenderer? = null
-    var epoch = 0
     var ok = false
     try {
-      renderer = toRenderer(swap.p, live, swap.fps)
-      epoch = swapLock.withLock { live.closeEpoch }
+      renderer = toRenderer(swap.p, handle, swap.fps)
       val prev = deferredClose.get().also { deferredClose.set(out) }
       return try {
-        s.swapProfile(swap.p, live, swap.fps).also { ok = true }
+        s.swapProfile(swap.p, handle, swap.fps).also { ok = true }
       } finally {
         if (prev == null) deferredClose.remove() else deferredClose.set(prev)
       }
     } finally {
       swapLock.withLock {
-        live.pins--
-        if (ok && live.closeEpoch == epoch) {
-          live.closePending = false
-          activeExplicitRenderer = renderer
-        } else if (live.pins == 0 && live.closePending && live.finalizeCloseLocked()) out.add(live)
+        if (ok) {
+          handle.entry.seen = true
+          if (!handle.closed) activeExplicitRenderer = renderer
+        } else handle.releaseLocked(false)?.let(out::add)
       }
       if (!ok) closeAll(out)
     }
@@ -485,13 +479,16 @@ internal constructor(
     return TerminalRenderer(p, e, f)
   }
 
-  private fun acquire(e: TerminalFrameEmitter, pin: Boolean): ManagedEmitter {
-    val key = (e as? ManagedEmitter)?.delegate ?: e
-    return managedEmitters.getOrPut(key) { ManagedEmitter(key) }.also { if (pin) it.pins++ }
+  private fun acquire(raw: TerminalFrameEmitter, seen: Boolean): EmitterHandle {
+    val key = (raw as? EmitterHandle)?.entry?.d ?: raw
+    val entry = managedEmitters.getOrPut(key) { RefEntry(key) }
+    entry.refs++
+    if (seen) entry.seen = true
+    return EmitterHandle(entry)
   }
 
-  private fun closeAll(emitters: List<ManagedEmitter>, i: Int = emitters.lastIndex) {
-    if (i >= 0) AutoCloseable { emitters[i].closeDelegate() }.use { closeAll(emitters, i - 1) }
+  private fun closeAll(items: List<AutoCloseable>, i: Int = items.lastIndex) {
+    if (i >= 0) items[i].use { closeAll(items, i - 1) }
   }
 
   private suspend inline fun withOwnedBackend(b: TerminalBackend, own: Boolean, f: () -> Unit) =
