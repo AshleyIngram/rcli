@@ -98,18 +98,19 @@ internal object HybridTextSupport {
     if (!variableTextSizing || !textSize.isFinite() || textSize <= 0f) {
       return TextSizingChoice(TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
     }
-    val raw = textSize / metrics.cellPixelHeight
-    if (!raw.isFinite() || raw <= 0f) {
+    val rawDouble = textSize.toDouble() / metrics.cellPixelHeight.toDouble()
+    if (!rawDouble.isFinite() || rawDouble <= 0.0 || rawDouble.toFloat() <= 0f) {
       return TextSizingChoice(TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
     }
-    if (raw > MAX_NATIVE_TEXT_SCALE) {
+    if (rawDouble > MAX_NATIVE_TEXT_SCALE.toDouble()) {
       return TextSizingChoice(
         textScale = TextScale.NORMAL,
         cellSpan = 1,
         forceSkiko = true,
-        layoutScale = raw,
+        layoutScale = rawDouble.coerceAtMost(Float.MAX_VALUE.toDouble()).toFloat(),
       )
     }
+    val raw = rawDouble.toFloat()
     val spec = KittyTextSizingEncoder.quantize(TextScale(raw), allowFractional = allowFractional)
     return TextSizingChoice(
       textScale = TextScale(spec.effectiveScale),
@@ -314,6 +315,7 @@ private fun resolveEffectiveSkikoScale(
   rawLayoutScale: Float,
   fontSize: Float,
   metrics: TerminalMetrics,
+  widthSpanCols: Double,
 ): Float {
   val maxSurfaceScale =
     positiveFiniteOr(
@@ -322,7 +324,11 @@ private fun resolveEffectiveSkikoScale(
     )
   val fontScale = positiveFiniteOr(fontSize / metrics.cellPixelHeight, 1f)
   val maxFiniteWidthScale =
-    (Float.MAX_VALUE.toDouble() * 0.5 / metrics.cellPixelWidth.toDouble()).toFloat()
+    positiveFiniteOr(
+      (Float.MAX_VALUE.toDouble() * 0.25 / (widthSpanCols * metrics.cellPixelWidth.toDouble()))
+        .toFloat(),
+      1f,
+    )
   val clampedLayoutScale = rawLayoutScale.coerceAtMost(maxSurfaceScale)
   return max(clampedLayoutScale, fontScale).coerceAtMost(maxFiniteWidthScale)
 }
@@ -354,7 +360,12 @@ private fun resolveSkikoLineMetrics(
   val fontSize = font.size
   val rawLayoutScale =
     if (layout.layoutScale.isFinite()) layout.layoutScale.coerceAtLeast(1f) else 1f
-  val effectiveScale = resolveEffectiveSkikoScale(rawLayoutScale, fontSize, metrics)
+  val maxLineCols =
+    term.lines.maxOfOrNull { line ->
+      max(line.cellWidth.toLong(), line.xOffsetCells.toLong() + line.cellWidth.toLong())
+    } ?: 1L
+  val widthSpanCols = max(1L, max(metrics.columns.toLong(), maxLineCols)).toDouble()
+  val effectiveScale = resolveEffectiveSkikoScale(rawLayoutScale, fontSize, metrics, widthSpanCols)
   val cellW = positiveFiniteOr(metrics.cellPixelWidth * effectiveScale, metrics.cellPixelWidth)
   val fm = font.metrics
   val ascent = positiveFiniteOr(-fm.ascent, fontSize * 0.8f)
@@ -580,7 +591,18 @@ internal fun paintNativeTextRunIfEligible(
   grid: CellGrid,
   compositor: HybridLayerCompositor,
 ): Boolean {
-  if (sizing.forceSkiko) return false
+  if (
+    sizing.forceSkiko ||
+      !HybridTextSupport.canUseNativeText(
+        matrix = matrix,
+        paint = paint,
+        hasNonRectClip = false,
+        insideGraphicsLayer = false,
+        hasCustomFont = false,
+      )
+  ) {
+    return false
+  }
   val fg = HybridTextSupport.resolveEffectiveColor(paint) ?: return true
   val metrics = compositor.metrics
   val topY = run.y - metrics.cellPixelHeight * sizing.cellSpan
@@ -648,12 +670,14 @@ internal fun computeComplexTextDrawBounds(
       maxY = max(maxY, lineBottom)
     }
     if (allFinite(minX, minY, maxX, maxY)) {
+      val termW = if (term.getWidth().isFinite()) term.getWidth() else 0f
+      val termH = if (term.getHeight().isFinite()) term.getHeight() else 0f
       result =
         FloatRect(
           left = min(0f, minX),
           top = min(0f, minY),
-          right = max(term.getWidth(), maxX),
-          bottom = max(term.getHeight(), maxY),
+          right = max(termW, maxX),
+          bottom = max(termH, maxY),
         )
     }
   }
@@ -688,7 +712,18 @@ internal fun paintNativeComplexTextIfEligible(
   grid: CellGrid,
   compositor: HybridLayerCompositor,
 ): Boolean {
-  if (layout.forceSkiko) return false
+  if (
+    layout.forceSkiko ||
+      !HybridTextSupport.canUseNativeText(
+        matrix = matrix,
+        paint = paint,
+        hasNonRectClip = false,
+        insideGraphicsLayer = false,
+        hasCustomFont = false,
+      )
+  ) {
+    return false
+  }
   val fg = HybridTextSupport.resolveEffectiveColor(paint) ?: return true
   val metrics = compositor.metrics
   val term = layout.terminalLayout

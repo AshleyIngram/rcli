@@ -1,10 +1,15 @@
 package codes.ingram.rcli.kitty.paint
 
+import androidx.compose.remote.core.operations.layout.managers.CoreText
 import androidx.compose.remote.core.operations.paint.PaintBundle
+import androidx.compose.remote.core.operations.paint.PaintPathEffects
 import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
+import codes.ingram.rcli.core.paint.ColorFilterSpec
+import codes.ingram.rcli.core.paint.GradientSpec
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
+import codes.ingram.rcli.core.paint.TextureShaderSpec
 import codes.ingram.rcli.core.paint.TypefaceSpec
 import codes.ingram.rcli.core.surface.CellAttrs
 import codes.ingram.rcli.core.surface.CellGrid
@@ -292,6 +297,213 @@ class HybridTextSupportRegressionTest {
         )
       assertThat(painted).isFalse()
       assertThat(grid[0, 0].grapheme).isEqualTo(" ")
+    }
+  }
+
+  @Test
+  fun resolveTextSizing_subUnitCellHeightWithFloatMaxTextSize_forcesSkikoMonotonically() {
+    val subUnit =
+      TerminalMetrics(columns = 10, rows = 10, cellPixelWidth = 0.5f, cellPixelHeight = 0.5f)
+    for (allowFractional in listOf(false, true)) {
+      val huge =
+        HybridTextSupport.resolveTextSizing(1e38f, subUnit, true, allowFractional = allowFractional)
+      val overflow =
+        HybridTextSupport.resolveTextSizing(2e38f, subUnit, true, allowFractional = allowFractional)
+      val maxFloat =
+        HybridTextSupport.resolveTextSizing(
+          Float.MAX_VALUE,
+          subUnit,
+          true,
+          allowFractional = allowFractional,
+        )
+      assertThat(huge.forceSkiko).isTrue()
+      assertThat(overflow.forceSkiko).isTrue()
+      assertThat(overflow.layoutScale).isEqualTo(Float.MAX_VALUE)
+      assertThat(maxFloat.forceSkiko).isTrue()
+      assertThat(maxFloat.layoutScale).isEqualTo(Float.MAX_VALUE)
+      assertThat(maxFloat.cellSpan).isEqualTo(1)
+      assertThat(maxFloat.textScale).isEqualTo(TextScale.NORMAL)
+    }
+
+    // Negative control: subnormal underflow ratio stays 1x native without throwing.
+    val underflow =
+      HybridTextSupport.resolveTextSizing(Float.MIN_VALUE, metrics, true, allowFractional = true)
+    assertThat(underflow.forceSkiko).isFalse()
+    assertThat(underflow.cellSpan).isEqualTo(1)
+    assertThat(underflow.layoutScale).isEqualTo(1f)
+  }
+
+  @Test
+  fun paintNativeTextRunIfEligible_ineligibleMatrixOrPaint_returnsFalseWithoutMutatingGrid() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    val sizing = TextSizingChoice(TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
+    val plainPaint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 16f)
+    val gradient =
+      GradientSpec.Linear(listOf(0xFFFF0000.toInt(), 0xFF0000FF.toInt()), null, 0f, 0f, 10f, 0f, 0)
+    val ineligibleCases =
+      listOf(
+        Matrix2D.IDENTITY.rotate(30f) to plainPaint,
+        Matrix2D.IDENTITY.scale(2f, 2f) to plainPaint,
+        Matrix2D.IDENTITY.skew(0.2f, 0f) to plainPaint,
+        Matrix2D(0f, 0f, 0f, 0f, 0f, 0f) to plainPaint,
+        Matrix2D.IDENTITY to plainPaint.copy(style = PaintBundle.STYLE_STROKE, strokeWidth = 2f),
+        Matrix2D.IDENTITY to
+          plainPaint.copy(style = PaintBundle.STYLE_FILL_AND_STROKE, strokeWidth = 2f),
+        Matrix2D.IDENTITY to plainPaint.copy(gradient = gradient),
+        Matrix2D.IDENTITY to plainPaint.copy(shaderId = 7),
+        Matrix2D.IDENTITY to plainPaint.copy(textureShader = TextureShaderSpec(1, 0, 0, 0, 1)),
+        Matrix2D.IDENTITY to
+          plainPaint.copy(pathEffect = PaintPathEffects.discrete(8f, 4f).toList()),
+        Matrix2D.IDENTITY to
+          plainPaint.copy(
+            colorFilter = ColorFilterSpec(0xFFFF0000.toInt(), PaintBundle.BLEND_MODE_SRC_IN),
+          ),
+        Matrix2D.IDENTITY to plainPaint.copy(blendMode = PaintBundle.BLEND_MODE_MULTIPLY),
+        Matrix2D.IDENTITY to PaintState(color = 0x00FFFFFF, gradient = gradient),
+        Matrix2D.IDENTITY to
+          PaintState(color = 0x00FFFFFF, blendMode = PaintBundle.BLEND_MODE_CLEAR),
+        Matrix2D.IDENTITY to PaintState(color = 0x00FFFFFF, blendMode = PaintBundle.BLEND_MODE_SRC),
+      )
+
+    HybridLayerCompositor(metrics).use { compositor ->
+      for ((matrix, paint) in ineligibleCases) {
+        val painted =
+          paintNativeTextRunIfEligible(
+            run = TextRunRequest(text = "HELLO", x = 8f, y = 16f, rtl = false),
+            paint = paint,
+            sizing = sizing,
+            matrix = matrix,
+            grid = grid,
+            compositor = compositor,
+          )
+        assertThat(painted).isFalse()
+        assertThat(grid[1, 0].grapheme).isEqualTo(" ")
+        assertThat(compositor.overlapsText(CellRect(0, 0, metrics.columns, metrics.rows))).isFalse()
+      }
+
+      // Negative control: plain transparent fill is a native no-op; plain opaque fill paints grid.
+      val transparentPlain =
+        paintNativeTextRunIfEligible(
+          run = TextRunRequest(text = "HELLO", x = 8f, y = 16f, rtl = false),
+          paint = PaintState(color = 0x00FFFFFF, textSize = 16f),
+          sizing = sizing,
+          matrix = Matrix2D.IDENTITY,
+          grid = grid,
+          compositor = compositor,
+        )
+      assertThat(transparentPlain).isTrue()
+      assertThat(grid[1, 0].grapheme).isEqualTo(" ")
+
+      val eligible =
+        paintNativeTextRunIfEligible(
+          run = TextRunRequest(text = "HELLO", x = 8f, y = 16f, rtl = false),
+          paint = plainPaint,
+          sizing = sizing,
+          matrix = Matrix2D.IDENTITY,
+          grid = grid,
+          compositor = compositor,
+        )
+      assertThat(eligible).isTrue()
+      assertThat(grid[1, 0].grapheme).isEqualTo("H")
+    }
+  }
+
+  @Test
+  fun paintNativeComplexTextIfEligible_ineligibleMatrixOrPaint_returnsFalseWithoutMutatingGrid() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    val term =
+      UnicodeTextMeasurer.layoutText(
+        text = "AB",
+        metrics = metrics,
+        options = TextLayoutOptions(alignment = CoreText.TEXT_ALIGN_START),
+      )
+    val layout = KittyTextLayout(term, TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
+    val plainPaint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 16f)
+    val gradient =
+      GradientSpec.Linear(listOf(0xFFFF0000.toInt(), 0xFF0000FF.toInt()), null, 0f, 0f, 10f, 0f, 0)
+    val ineligibleCases =
+      listOf(
+        Matrix2D.IDENTITY.rotate(45f) to plainPaint,
+        Matrix2D(0f, 0f, 0f, 0f, 0f, 0f) to plainPaint,
+        Matrix2D.IDENTITY to plainPaint.copy(style = PaintBundle.STYLE_STROKE, strokeWidth = 2f),
+        Matrix2D.IDENTITY to PaintState(color = 0x00FFFFFF, gradient = gradient),
+        Matrix2D.IDENTITY to
+          PaintState(color = 0x00FFFFFF, blendMode = PaintBundle.BLEND_MODE_CLEAR),
+      )
+
+    HybridLayerCompositor(metrics).use { compositor ->
+      for ((matrix, paint) in ineligibleCases) {
+        val painted =
+          paintNativeComplexTextIfEligible(
+            layout = layout,
+            paint = paint,
+            matrix = matrix,
+            grid = grid,
+            compositor = compositor,
+          )
+        assertThat(painted).isFalse()
+        assertThat(grid[0, 0].grapheme).isEqualTo(" ")
+        assertThat(compositor.overlapsText(CellRect(0, 0, metrics.columns, metrics.rows))).isFalse()
+      }
+
+      // Negative control: eligible identity matrix + plain fill paints cleanly.
+      val eligible =
+        paintNativeComplexTextIfEligible(
+          layout = layout,
+          paint = plainPaint,
+          matrix = Matrix2D.IDENTITY,
+          grid = grid,
+          compositor = compositor,
+        )
+      assertThat(eligible).isTrue()
+      assertThat(grid[0, 0].grapheme).isEqualTo("A")
+    }
+  }
+
+  @Test
+  fun computeComplexTextDrawBounds_tinyCellHeightWideCells_remainsFiniteAcrossAlignments() {
+    val ultraWide =
+      TerminalMetrics(columns = 40, rows = 20, cellPixelWidth = 100f, cellPixelHeight = 1e-35f)
+    val alignments =
+      listOf(CoreText.TEXT_ALIGN_START, CoreText.TEXT_ALIGN_CENTER, CoreText.TEXT_ALIGN_END)
+
+    for (textSize in listOf(16f, 100f)) {
+      val sizing =
+        HybridTextSupport.resolveTextSizing(textSize, ultraWide, true, allowFractional = true)
+      assertThat(sizing.forceSkiko).isTrue()
+      val scaled = HybridTextSupport.scaledMetrics(ultraWide, sizing.layoutScale)
+      val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = textSize)
+
+      for (alignment in alignments) {
+        val term =
+          UnicodeTextMeasurer.layoutText(
+            text = "ABCDEFGHIJ",
+            metrics = scaled,
+            options =
+              TextLayoutOptions(
+                maxWidthPx = scaled.viewportPixelWidth,
+                maxHeightPx = scaled.viewportPixelHeight,
+                maxLines = 2,
+                alignment = alignment,
+              ),
+          )
+        val layout =
+          KittyTextLayout(
+            terminalLayout = term,
+            textScale = sizing.textScale,
+            cellSpan = sizing.cellSpan,
+            forceSkiko = sizing.forceSkiko,
+            layoutScale = sizing.layoutScale,
+          )
+        val bounds = computeComplexTextDrawBounds(layout, ultraWide, paint, fontBytes = null)
+        assertThat(bounds.isValid).isTrue()
+        assertThat(bounds.left.isFinite()).isTrue()
+        assertThat(bounds.top.isFinite()).isTrue()
+        assertThat(bounds.right.isFinite()).isTrue()
+        assertThat(bounds.bottom.isFinite()).isTrue()
+        assertThat(bounds.right).isGreaterThan(0f)
+        assertThat(bounds.bottom).isGreaterThan(0f)
+      }
     }
   }
 }
