@@ -153,7 +153,18 @@ class LayoutBoundsConformanceTest {
     assertThat(spaciousResult.candidateDump).contains("vis=VISIBLE")
     assertThat(spaciousResult.candidateDump).contains("type=CoreText")
     assertThat(spaciousResult.candidateDump).contains("w=48.0 h=16.0")
-    assertThat(spaciousResult.referenceDump).contains("w=540.0 h=174.6")
+    val coreTextMatch =
+      checkNotNull(
+        Regex("""type=CoreText\b[^\n]*\bw=(\d+(?:\.\d+)?) h=(\d+(?:\.\d+)?)""")
+          .find(spaciousResult.referenceDump),
+      ) {
+        "Expected CoreText bounds in referenceDump:\n${spaciousResult.referenceDump}"
+      }
+    val refWidth = coreTextMatch.groupValues[1].toFloat()
+    val refHeight = coreTextMatch.groupValues[2].toFloat()
+    // FreeType (Linux) and CoreText (macOS) round DejaVuSansMono metrics slightly differently.
+    assertThat(refWidth).isIn(com.google.common.collect.Range.closed(520f, 560f))
+    assertThat(refHeight).isIn(com.google.common.collect.Range.closed(160f, 190f))
     assertThat(spaciousResult.skikoDiffs).isNotEmpty()
     assertThat(spaciousResult.fixedCellDiffs).isEmpty()
     assertThat(spaciousResult.zeroSizedVisibleTextPaths).isEmpty()
