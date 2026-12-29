@@ -2,12 +2,19 @@ package codes.ingram.rcli.demos
 
 import androidx.compose.remote.core.RemoteClock
 import codes.ingram.rcli.ansi.StandardTerminalProfile
+import codes.ingram.rcli.core.events.HostActionEvent
+import codes.ingram.rcli.core.events.KeyCode
+import codes.ingram.rcli.core.events.KeyEventType
+import codes.ingram.rcli.core.events.KeyModifiers
+import codes.ingram.rcli.core.events.PointerKind
 import codes.ingram.rcli.core.events.RenderResult
+import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.profile.ProfileCompatibilityReport
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellGridSnapshot
+import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import java.time.Instant
@@ -19,6 +26,11 @@ internal class DemoTestClock(private var currentMillis: Long = DEFAULT_EPOCH_MIL
   private val zone: ZoneId = ZoneOffset.UTC
 
   override fun millis(): Long = currentMillis
+
+  fun advanceByMillis(deltaMs: Long) {
+    require(deltaMs >= 0L) { "deltaMs must be non-negative: $deltaMs" }
+    currentMillis += deltaMs
+  }
 
   override fun nanoTime(): Long = currentMillis * 1_000_000L
 
@@ -80,8 +92,14 @@ internal fun renderDemo(
   metrics: TerminalMetrics = TerminalMetrics(columns = 80, rows = 24),
   theme: TerminalTheme = TerminalTheme.DARK,
   clock: DemoTestClock = DemoTestClock(),
+  onHostAction: (HostActionEvent) -> Unit = {},
 ): RenderedDemoFrame {
-  val player = TerminalDocumentPlayer(profile = StandardTerminalProfile(), clock = clock)
+  val player =
+    TerminalDocumentPlayer(
+      profile = StandardTerminalProfile(),
+      clock = clock,
+      onHostAction = onHostAction,
+    )
   player.setViewport(metrics)
   player.setTheme(theme)
   val report = player.load(bytes)
@@ -94,6 +112,30 @@ internal fun renderDemo(
     report = report,
   )
 }
+
+internal fun argbToRgb(argb: Int): TerminalColor.Rgb = TerminalColor.Rgb(argb)
+
+internal fun CellGridSnapshot.brailleCells(): List<Triple<Int, Int, Cell>> =
+  allCells()
+    .filter { (_, _, cell) -> cell.grapheme.length == 1 && cell.grapheme[0] in '\u2801'..'\u28FF' }
+    .toList()
+
+internal fun TerminalDocumentPlayer.clickCell(column: Int, row: Int): Boolean {
+  val down = dispatchPointer(TerminalInputEvent.Pointer(PointerKind.DOWN, column, row))
+  val up = dispatchPointer(TerminalInputEvent.Pointer(PointerKind.UP, column, row))
+  return down || up
+}
+
+internal fun TerminalDocumentPlayer.clickText(grid: CellGridSnapshot, needle: String): Boolean {
+  val (col, row) = checkNotNull(grid.findTextPosition(needle)) { "Text not found: '$needle'" }
+  return clickCell(col + needle.length / 2, row)
+}
+
+internal fun TerminalDocumentPlayer.pressKey(
+  code: KeyCode,
+  modifiers: KeyModifiers = KeyModifiers.NONE,
+  type: KeyEventType = KeyEventType.PRESS,
+): Boolean = dispatchKey(TerminalInputEvent.Key(code, modifiers, type))
 
 internal fun CellGridSnapshot.rowText(
   row: Int,
@@ -129,6 +171,28 @@ internal fun CellGridSnapshot.allCells(): Sequence<Triple<Int, Int, Cell>> = seq
   for (row in 0 until rows) {
     for (col in 0 until columns) {
       yield(Triple(col, row, this@allCells[col, row]))
+    }
+  }
+}
+
+internal fun CellGridSnapshot.halfBlockCells(): List<Triple<Int, Int, Cell>> =
+  allCells()
+    .filter { (_, _, cell) -> cell.grapheme == "\u2580" || cell.grapheme == "\u2584" }
+    .toList()
+
+internal fun CellGridSnapshot.cellsInRect(
+  leftCol: Int,
+  topRow: Int,
+  rightCol: Int,
+  bottomRow: Int,
+): List<Triple<Int, Int, Cell>> {
+  val startCol = leftCol.coerceIn(0, columns)
+  val endCol = rightCol.coerceIn(0, columns)
+  val startRow = topRow.coerceIn(0, rows)
+  val endRow = bottomRow.coerceIn(0, rows)
+  return buildList {
+    for (row in startRow until endRow) {
+      for (col in startCol until endCol) add(Triple(col, row, this@cellsInRect[col, row]))
     }
   }
 }

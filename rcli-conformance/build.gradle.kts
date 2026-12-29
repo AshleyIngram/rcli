@@ -7,6 +7,11 @@ plugins {
 
 val skikoRuntimeCoordinate: String by rootProject.extra
 
+val cmpRefRuntime by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+}
+
 dependencies {
   implementation(project(":rcli-core"))
   implementation(project(":rcli-ansi"))
@@ -19,6 +24,7 @@ dependencies {
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.skiko.awt)
   runtimeOnly(skikoRuntimeCoordinate)
+  cmpRefRuntime(project(":rcli-conformance-ref"))
 
   testImplementation(libs.kotlinx.coroutines.test)
 }
@@ -41,13 +47,40 @@ val generateConformanceMetadata =
 
 sourceSets.named("main") { resources.srcDir(generateConformanceMetadata) }
 
+val fullCorpusProvider = providers.gradleProperty("fullCorpus").orElse("false")
+val upstreamCorpusCommitProvider = providers.gradleProperty("upstreamCorpusCommit").orElse("")
+val upstreamCorpusDir = layout.buildDirectory.dir("upstream-corpus")
+
 tasks.withType<Test>().configureEach {
+  inputs.files(cmpRefRuntime)
   jvmArgumentProviders.add(
     CommandLineArgumentProvider {
-      listOf("-Drcli.expectedRemoteComposeVersion=${remoteComposeVersionProvider.get()}")
+      listOf(
+        "-Drcli.expectedRemoteComposeVersion=${remoteComposeVersionProvider.get()}",
+        "-Drcli.fullCorpus=${fullCorpusProvider.get()}",
+        "-Drcli.upstreamCorpusDir=${upstreamCorpusDir.get().asFile.absolutePath}",
+        "-Drcli.cmpRefClasspath=${cmpRefRuntime.asPath}",
+      )
     },
   )
 }
+
+val fetchUpstreamCorpus =
+  tasks.register<JavaExec>("fetchUpstreamCorpus") {
+    group = "verification"
+    description =
+      "Fetches pinned AndroidX player-view-demos/res/raw/*.rc fixtures into build/upstream-corpus/ with SHA-256 verification."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("codes.ingram.rcli.conformance.corpus.UpstreamCorpusFetcherKt")
+    outputs.dir(upstreamCorpusDir)
+    argumentProviders.add(
+      CommandLineArgumentProvider {
+        val commit = upstreamCorpusCommitProvider.get()
+        if (commit.isBlank()) listOf(upstreamCorpusDir.get().asFile.absolutePath)
+        else listOf(upstreamCorpusDir.get().asFile.absolutePath, commit)
+      },
+    )
+  }
 
 val conformanceGitShaProvider =
   providers
@@ -112,6 +145,8 @@ tasks.register<JavaExec>("diffConformanceReport") {
   )
 }
 
+val corpusGalleryDir = layout.buildDirectory.dir("reports/corpus-gallery")
+
 tasks.register<JavaExec>("generateConformanceSite") {
   group = "verification"
   description = "Generates the static HTML GitHub Pages conformance dashboard."
@@ -126,6 +161,40 @@ tasks.register<JavaExec>("generateConformanceSite") {
         "site",
         conformanceSiteDir.get().asFile.absolutePath,
         conformanceGitShaProvider.get(),
+      )
+    },
+  )
+}
+
+tasks.register<JavaExec>("generateCorpusGallery") {
+  group = "verification"
+  description =
+    "Renders every curated (or fetched upstream with -PfullCorpus=true) .rc fixture " +
+      "side-by-side across CMP Reference, Kitty Hybrid, Standard ANSI, and 3-panel diff PNGs."
+  mustRunAfter(fetchUpstreamCorpus)
+  classpath = sourceSets.main.get().runtimeClasspath
+  mainClass.set("codes.ingram.rcli.conformance.report.ConformanceMainKt")
+  inputs.property("fullCorpus", fullCorpusProvider)
+  inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
+  inputs.files(cmpRefRuntime)
+  inputs
+    .files(
+      fullCorpusProvider.map { enabled ->
+        if (enabled.equals("true", ignoreCase = true)) listOf(upstreamCorpusDir) else emptyList()
+      },
+    )
+    .optional()
+  outputs.dir(corpusGalleryDir)
+  jvmArgumentProviders.add(
+    CommandLineArgumentProvider { listOf("-Drcli.cmpRefClasspath=${cmpRefRuntime.asPath}") },
+  )
+  argumentProviders.add(
+    CommandLineArgumentProvider {
+      listOf(
+        "gallery",
+        corpusGalleryDir.get().asFile.absolutePath,
+        fullCorpusProvider.get(),
+        upstreamCorpusDir.get().asFile.absolutePath,
       )
     },
   )

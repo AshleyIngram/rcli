@@ -1,152 +1,185 @@
 package codes.ingram.rcli.app
 
-import androidx.compose.remote.core.RemoteClock
-import codes.ingram.rcli.core.profile.AnsiLevel
+import androidx.compose.remote.core.SystemClock
 import codes.ingram.rcli.core.profile.TerminalTheme
-import codes.ingram.rcli.core.surface.TerminalMetrics
-import codes.ingram.rcli.lib.DocumentException
-import codes.ingram.rcli.lib.DocumentRenderer
-import codes.ingram.rcli.lib.InlinePlayer
+import codes.ingram.rcli.lib.EmbeddedViewport
+import codes.ingram.rcli.lib.RcliPlayer
+import codes.ingram.rcli.lib.RcliTerminalApp
+import codes.ingram.rcli.lib.RcliTerminalAppConfig
+import codes.ingram.rcli.tty.FrameScheduler
+import codes.ingram.rcli.tty.TerminalBackend
+import codes.ingram.rcli.tty.TerminalCapabilities
 import com.github.ajalt.clikt.core.CliktCommand
-import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.core.Context
+import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
-import com.github.ajalt.clikt.parameters.arguments.help
 import com.github.ajalt.clikt.parameters.options.default
-import com.github.ajalt.clikt.parameters.options.help
+import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
+import com.github.ajalt.clikt.parameters.options.validate
 import com.github.ajalt.clikt.parameters.types.choice
-import com.github.ajalt.clikt.parameters.types.inputStream
 import com.github.ajalt.clikt.parameters.types.int
+import com.github.ajalt.clikt.parameters.types.path
 import com.github.ajalt.clikt.parameters.types.restrictTo
 import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
-import java.util.concurrent.TimeUnit
+import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.runBlocking
 
 /**
- * `rcli play card.rc`: prints a document to standard output, and with `--animate` plays it there by
- * redrawing only the cells that change.
+ * Interactive terminal player subcommand (`rcli play <file.rc>`) backed by [RcliTerminalApp],
+ * supporting auto/standard/kitty profiles, fullscreen or inline modes, FPS/theme overrides, a live
+ * `Ctrl+D` debug HUD toggle, and clean exit via `Esc`, `Ctrl+Q`, or `Ctrl+C`.
+ *
+ * With `--pipe` it needs no terminal: it writes inline frames to standard output and reads no
+ * input, so the output can go through a pipe, a file, or a network response.
  */
-internal class PlayCommand(
-  private val stream: OutputStream = FileOutputStream(FileDescriptor.out),
-  private val clock: RemoteClock = RemoteClock.SYSTEM,
-  private val sleepNanos: (Long) -> Unit = TimeUnit.NANOSECONDS::sleep,
+public class PlayCommand(
+  private val backendProvider: () -> TerminalBackend? = { null },
+  private val capabilitiesOverride: TerminalCapabilities? = null,
+  private val pipeOutput: () -> OutputStream = { FileOutputStream(FileDescriptor.out) },
 ) : CliktCommand(name = "play") {
-  private val document by
-    argument().inputStream().help("RemoteCompose document to draw, or - for standard input")
+  private val file: Path by
+    argument(name = "file", help = "Path to a RemoteCompose .rc document")
+      .path(mustExist = true, canBeDir = false, mustBeReadable = true)
 
-  private val columns by
-    option()
-      .int()
-      .restrictTo(1..MAX_CELLS)
-      .default(80)
-      .help("Width in character cells; must fit in the window")
-
-  private val rows by
-    option()
-      .int()
-      .restrictTo(1..MAX_CELLS)
-      .default(23)
-      .help("Height in character cells; must fit in the window")
-
-  private val color by
-    option()
-      .choice(
-        "truecolor" to AnsiLevel.TRUECOLOR,
-        "256" to AnsiLevel.ANSI256,
-        "16" to AnsiLevel.ANSI16,
-        "none" to AnsiLevel.NONE,
+  private val profileName: String by
+    option(
+        "--profile",
+        help = "Terminal profile (auto, standard, or kitty); auto is standard with --pipe",
       )
-      .default(AnsiLevel.TRUECOLOR, defaultForHelp = "truecolor")
-      .help("Colors the terminal supports")
+      .choice("auto", "standard", "kitty", ignoreCase = true)
+      .default("auto")
 
-  private val theme by
-    option()
-      .choice("light" to TerminalTheme.LIGHT, "dark" to TerminalTheme.DARK)
-      .default(TerminalTheme.UNKNOWN, defaultForHelp = "")
-      .help("Theme for documents that define both")
+  private val inline: Boolean by
+    option("--inline", help = "Render inline at the current cursor instead of alternate screen")
+      .flag()
 
-  private val animate by
-    option().int().restrictTo(0..MAX_SECONDS).default(0).help("Play for this many seconds")
+  private val pipe: Boolean by
+    option("--pipe", help = "Write inline frames to stdout without a terminal, reading no input")
+      .flag()
 
-  private val fps by
-    option().int().restrictTo(1..60).default(10).help("Most frames drawn each second")
+  private val animateSeconds: Int? by
+    option("--animate", help = "With --pipe, play for this many seconds, not a single frame")
+      .int()
+      .restrictTo(1..MAX_ANIMATE_SECONDS)
 
-  override fun help(context: Context): String = "Draw a RemoteCompose document in the terminal."
+  private val cols: Int? by
+    option("--cols", help = "With --pipe, picture width in terminal columns (default: 80)")
+      .int()
+      .restrictTo(1..MAX_PIPE_CELLS)
+
+  private val rows: Int? by
+    option("--rows", help = "Viewport height in terminal rows with --inline or --pipe")
+      .int()
+      .validate {
+        require(it > 0) { "--rows must be > 0, was $it" }
+      }
+
+  private val fps: Int? by
+    option("--fps", help = "Target frame rate cap (1..${FrameScheduler.MAX_TARGET_FPS})")
+      .int()
+      .validate {
+        require(it in 1..FrameScheduler.MAX_TARGET_FPS) {
+          "--fps must be in 1..${FrameScheduler.MAX_TARGET_FPS}, was $it"
+        }
+      }
+
+  private val themeName: String by
+    option("--theme", help = "Terminal color theme (auto, light, or dark)")
+      .choice("auto", "light", "dark", ignoreCase = true)
+      .default("auto")
+
+  private val debugHud: Boolean by
+    option("--debug-hud", help = "Start with the compact debug HUD overlay enabled").flag()
+
+  override fun help(context: Context): String =
+    "Play a RemoteCompose (.rc) document in the terminal, or with --pipe to any output."
 
   override fun run() {
-    try {
-      playDocument()
-    } catch (ignored: OutOfMemoryError) {
-      // Most likely an endless input: decoding checks the lengths in a corrupt document.
-      throw CliktError("the document needs more memory than there is")
-    }
+    checkPipeOptions()
+    val bytes = readDocumentBytes(file)
+    if (pipe) playToPipe(bytes) else playInTerminal(bytes)
   }
 
-  private fun playDocument() {
-    val bytes = readDocument()
-    val standardOutput = System.out
-    // Upstream prints a document's debug messages there, which would land in the picture.
-    System.setOut(System.err)
-    try {
-      InlineOutput(stream).use { draw(bytes, it) }
-    } catch (e: DocumentException) {
-      throw CliktError(e.message, cause = e)
-    } catch (e: IOException) {
-      // When the reader has gone, as when piped to head, there is nobody left to draw for.
-      if (!isClosedPipe(e)) throw CliktError("could not write: ${e.message}", cause = e)
-    } finally {
-      System.setOut(standardOutput)
-    }
-  }
-
-  private fun readDocument(): ByteArray =
-    try {
-      document.use { it.readBytes() }
-    } catch (e: IOException) {
-      throw CliktError("could not read the document: ${e.message}", cause = e)
-    }
-
-  private fun draw(bytes: ByteArray, output: InlineOutput) {
-    val renderer = DocumentRenderer(bytes, TerminalMetrics(columns, rows), clock, theme)
-    val player = InlinePlayer(renderer::renderFrame, output::write, color)
-    AutoCloseable(player::finish).use { play(player, output) }
-  }
-
-  /** Draws a frame whenever the document asks for one, at most [fps] times a second. */
-  private fun play(player: InlinePlayer, output: InlineOutput) {
-    val frameNanos = TimeUnit.SECONDS.toNanos(1) / fps
-    var now = clock.nanoTime()
-    val end = now + TimeUnit.SECONDS.toNanos(animate.toLong())
-    var nextFrame = now
-    var nextProbe = now + PROBE_NANOS
-    while (true) {
-      if (now >= nextFrame) {
-        val wakeMillis = player.advance()
-        nextFrame =
-          if (wakeMillis == null) Long.MAX_VALUE
-          else now + maxOf(frameNanos, TimeUnit.MILLISECONDS.toNanos(wakeMillis))
+  private fun checkPipeOptions() {
+    val problem =
+      when {
+        pipe && (inline || debugHud) -> "--pipe cannot be combined with --inline or --debug-hud"
+        pipe && (rows ?: 0) > MAX_PIPE_CELLS -> "--rows must be at most $MAX_PIPE_CELLS with --pipe"
+        !pipe && (animateSeconds != null || cols != null) -> "--animate and --cols need --pipe"
+        else -> null
       }
-      if (now >= end) return
-      if (now >= nextProbe) {
-        output.probe()
-        nextProbe = now + PROBE_NANOS
-      }
-      val next = minOf(nextFrame, nextProbe, end)
-      sleepNanos((next - clock.nanoTime()).coerceAtLeast(0))
-      now = clock.nanoTime()
+    if (problem != null) throw UsageError(problem)
+  }
+
+  private fun playToPipe(bytes: ByteArray) {
+    val clock = SystemClock()
+    val player =
+      if (profileName.equals("kitty", ignoreCase = true)) createKittyPlayer(clock)
+      else RcliPlayer.standard(clock = clock)
+    val playbackConfig =
+      PipedPlaybackConfig(
+        viewport =
+          EmbeddedViewport.of(
+            columns = cols ?: DEFAULT_PIPE_COLS,
+            rows = rows ?: DEFAULT_INLINE_ROWS,
+            inlineMode = true,
+          ),
+        theme = resolveOptionalTheme(themeName) ?: TerminalTheme.UNKNOWN,
+        seconds = animateSeconds ?: 0,
+        fps = fps ?: DEFAULT_PIPE_FPS,
+      )
+    try {
+      PipedPlayback(player, playbackConfig, pipeOutput(), clock).play(bytes)
+    } catch (e: IllegalArgumentException) {
+      throw cliError(message = "Failed to play '$file': ${e.message}", cause = e)
+    } catch (e: IOException) {
+      throw cliError(message = "Could not write '$file': ${e.message}", cause = e)
     }
   }
 
-  /** Java has no type for this; the text is the system's, "Broken pipe" on Linux and macOS. */
-  private fun isClosedPipe(e: IOException): Boolean =
-    e.message.orEmpty().contains("pipe", ignoreCase = true)
+  private fun playInTerminal(bytes: ByteArray) {
+    val hudEnabled = AtomicBoolean(debugHud)
+    val config =
+      RcliTerminalAppConfig(
+        mode = resolveSessionMode(inline = inline, rows = rows),
+        rendererFactory =
+          createInteractiveRendererFactory(
+            profileChoice = profileName,
+            hudEnabled = hudEnabled,
+            statusLabel = { file.fileName?.toString() ?: file.toString() },
+          ),
+        capabilities = capabilitiesOverride,
+        initialTheme = resolveOptionalTheme(themeName),
+        targetFpsOverride = fps,
+      )
+    try {
+      RcliTerminalApp(config = config, backend = backendProvider()).use { app ->
+        runBlocking {
+          app.run(
+            initialDocument = bytes,
+            onKeyIntercept = { key -> handleInteractiveKey(key, app, hudEnabled) },
+          )
+        }
+      }
+    } catch (e: IllegalArgumentException) {
+      throw cliError(message = "Failed to play '$file': ${e.message}", cause = e)
+    } catch (e: IOException) {
+      throw cliError(
+        message = "Terminal I/O error playing '$file': ${e.message ?: e.javaClass.simpleName}",
+        cause = e,
+      )
+    }
+  }
 
   private companion object {
-    val PROBE_NANOS = TimeUnit.SECONDS.toNanos(1)
-    const val MAX_CELLS = 1000
-    const val MAX_SECONDS = 3600
+    private const val DEFAULT_PIPE_COLS: Int = 80
+    private const val DEFAULT_PIPE_FPS: Int = 10
+    private const val MAX_PIPE_CELLS: Int = 1000
+    private const val MAX_ANIMATE_SECONDS: Int = 3600
   }
 }

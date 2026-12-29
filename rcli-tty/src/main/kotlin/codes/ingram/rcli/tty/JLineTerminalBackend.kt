@@ -51,6 +51,7 @@ internal constructor(
     if (registerShutdownHook) ShutdownHookRegistry.JvmRuntime else null,
   )
 
+  private val closing = AtomicBoolean(false)
   private val closed = AtomicBoolean(false)
   private val stateLock = Any()
   private val writeLock = Any()
@@ -60,6 +61,7 @@ internal constructor(
     }
   private val outputStream: OutputStream = terminal.output()
   private val signals = SignalRegistry()
+  private val beforeCloseHooks = LinkedHashMap<Any, () -> Unit>()
   private val previousHandlers =
     EnumMap<TerminalSignal, Terminal.SignalHandler>(TerminalSignal::class.java)
   private var originalAttributes: Attributes? = null
@@ -73,6 +75,16 @@ internal constructor(
         shutdownHook = hook
       } catch (_: IllegalStateException) {}
     }
+  }
+
+  internal fun addBeforeCloseHook(hook: () -> Unit): AutoCloseable {
+    val token = Any()
+    synchronized(stateLock) {
+      if (!closing.get() && !closed.get()) {
+        beforeCloseHooks[token] = hook
+      }
+    }
+    return AutoCloseable { synchronized(stateLock) { beforeCloseHooks.remove(token) } }
   }
 
   override val isRawMode: Boolean
@@ -157,7 +169,15 @@ internal constructor(
   override fun close() = closeInternal(fromShutdownHook = false)
 
   private fun closeInternal(fromShutdownHook: Boolean) {
-    if (!closed.compareAndSet(false, true)) return
+    if (!closing.compareAndSet(false, true)) return
+    val preClose =
+      synchronized(stateLock) {
+        beforeCloseHooks.values.toList().also { beforeCloseHooks.clear() }
+      }
+    for (callback in preClose) {
+      ignoreCleanupIoErrors(callback)
+    }
+    closed.set(true)
     val hook = synchronized(stateLock) { shutdownHook.also { shutdownHook = null } }
     runAll(
       listOf(

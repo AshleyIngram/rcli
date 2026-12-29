@@ -86,6 +86,17 @@ class KittyGraphicsEncoder(
     offsetCol: Int = 0,
     offsetRow: Int = 0,
     clearExisting: Boolean = true,
+  ): String =
+    encodeFullLayers(layers, offsetCol, offsetRow, clearExisting) { sb, row, col ->
+      appendCup(sb, row, col, offsetCol, offsetRow)
+    }
+
+  internal fun encodeFullLayers(
+    layers: List<GraphicsLayer>,
+    offsetCol: Int = 0,
+    offsetRow: Int = 0,
+    clearExisting: Boolean = true,
+    appendPosition: (StringBuilder, Int, Int) -> Unit,
   ): String {
     validateFrameInputs(layers, offsetCol, offsetRow)
     val sb = StringBuilder()
@@ -99,7 +110,7 @@ class KittyGraphicsEncoder(
     }
     activePlacements.clear()
     for (layer in layers.sortedBy { it.zIndex }) {
-      val placement = emitDirectLayer(sb, layer, offsetCol, offsetRow)
+      val placement = emitDirectLayer(sb, layer, offsetCol, offsetRow, appendPosition)
       activePlacements[layer.id] = placement
     }
     evictUnpinnedEntries(sb, activePinnedIds())
@@ -115,6 +126,16 @@ class KittyGraphicsEncoder(
     layers: List<GraphicsLayer>,
     offsetCol: Int = 0,
     offsetRow: Int = 0,
+  ): String =
+    encodeLayerDiff(layers, offsetCol, offsetRow) { sb, row, col ->
+      appendCup(sb, row, col, offsetCol, offsetRow)
+    }
+
+  internal fun encodeLayerDiff(
+    layers: List<GraphicsLayer>,
+    offsetCol: Int = 0,
+    offsetRow: Int = 0,
+    appendPosition: (StringBuilder, Int, Int) -> Unit,
   ): String {
     validateFrameInputs(layers, offsetCol, offsetRow)
     val sortedLayers = layers.sortedBy { it.zIndex }
@@ -145,7 +166,8 @@ class KittyGraphicsEncoder(
           cache[existing.cacheKey]
         }
       } else {
-        activePlacements[layer.id] = emitDirectLayer(sb, layer, offsetCol, offsetRow)
+        activePlacements[layer.id] =
+          emitDirectLayer(sb, layer, offsetCol, offsetRow, appendPosition)
       }
     }
 
@@ -259,7 +281,7 @@ class KittyGraphicsEncoder(
     require(offsetCol >= 0) { "offsetCol must be >= 0, was $offsetCol" }
     require(offsetRow >= 0) { "offsetRow must be >= 0, was $offsetRow" }
     val sb = StringBuilder()
-    appendCup(sb, bounds, offsetCol, offsetRow)
+    appendCup(sb, bounds.top, bounds.left, offsetCol, offsetRow)
     sb.append(
       "${APC_PREFIX}a=p,i=$imageId,p=$placementId," +
         "c=${bounds.width},r=${bounds.height},z=$zIndex,C=1${quietSuffix()}$ST",
@@ -304,13 +326,17 @@ class KittyGraphicsEncoder(
     layer: GraphicsLayer,
     offsetCol: Int,
     offsetRow: Int,
+    appendPosition: (StringBuilder, Int, Int) -> Unit,
   ): ActivePlacement {
     val key = CacheKey(layer.contentHash, layer.pixelWidth, layer.pixelHeight)
     val placementId = allocatePlacementId()
     val cached = cache[key]
     if (cached != null) {
+      appendPosition(sb, layer.bounds.top, layer.bounds.left)
       sb.append(
-        encodePlace(cached.imageId, placementId, layer.bounds, layer.zIndex, offsetCol, offsetRow),
+        "${APC_PREFIX}a=p,i=${cached.imageId},p=$placementId," +
+          "c=${layer.bounds.width},r=${layer.bounds.height}," +
+          "z=${layer.zIndex},C=1${quietSuffix()}$ST",
       )
       return ActivePlacement(
         cacheKey = key,
@@ -325,7 +351,7 @@ class KittyGraphicsEncoder(
     }
 
     val imageId = allocateImageId()
-    appendCup(sb, layer.bounds, offsetCol, offsetRow)
+    appendPosition(sb, layer.bounds.top, layer.bounds.left)
     val header =
       "a=T,f=32,s=${layer.pixelWidth},v=${layer.pixelHeight}," +
         "i=$imageId,p=$placementId,c=${layer.bounds.width},r=${layer.bounds.height}," +
@@ -489,9 +515,15 @@ class KittyGraphicsEncoder(
       }
     }
 
-    private fun appendCup(sb: StringBuilder, bounds: CellRect, offsetCol: Int, offsetRow: Int) {
-      val row1 = offsetRow.toLong() + bounds.top.toLong() + 1L
-      val col1 = offsetCol.toLong() + bounds.left.toLong() + 1L
+    private fun appendCup(
+      sb: StringBuilder,
+      row: Int,
+      col: Int,
+      offsetCol: Int,
+      offsetRow: Int,
+    ) {
+      val row1 = offsetRow.toLong() + row.toLong() + 1L
+      val col1 = offsetCol.toLong() + col.toLong() + 1L
       sb.append(CSI).append(row1).append(';').append(col1).append('H')
     }
 
