@@ -1042,4 +1042,67 @@ class KittyHybridPaintContextPathLifecycleTest {
     val ly = layer.bounds.top * 16
     assertEquals(0xFF, pixelAt(layer, 36 - lx, 8 - ly)[3])
   }
+
+  @Test
+  fun drawRoundRect_thinBorderBelowHeaderText_staysOnBackgroundPlane() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadText(1, "Header")
+    ctx.use {
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 16f)
+      it.drawTextRun(1, 0, -1, 0, 0, 0f, 16f, false)
+
+      val borderPaint = PaintBundle()
+      borderPaint.setColor(0xFF38BDF8.toInt())
+      borderPaint.setStyle(PaintBundle.STYLE_STROKE)
+      borderPaint.setStrokeWidth(1f)
+      it.replacePaint(borderPaint)
+      it.drawRoundRect(0f, 16f, 160f, 144f, 8f, 8f)
+      it.endFrame()
+    }
+    val layers = surface.buildFrame().graphicsLayers
+    assertEquals(1, layers.size)
+    assertEquals(HybridLayerCompositor.BACKGROUND_Z_INDEX, layers.single().zIndex)
+  }
+
+  @Test
+  fun drawRoundRect_thinBorderOverlappingText_promotesToForegroundPlane() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadText(1, "Header")
+    ctx.use {
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 16f)
+      it.drawTextRun(1, 0, -1, 0, 0, 0f, 16f, false)
+
+      val borderPaint = PaintBundle()
+      borderPaint.setColor(0xFF38BDF8.toInt())
+      borderPaint.setStyle(PaintBundle.STYLE_STROKE)
+      borderPaint.setStrokeWidth(1f)
+      it.replacePaint(borderPaint)
+      it.drawRoundRect(0f, 0f, 160f, 64f, 8f, 8f)
+      it.endFrame()
+    }
+    val layers = surface.buildFrame().graphicsLayers
+    assertEquals(1, layers.size)
+    assertEquals(HybridLayerCompositor.FOREGROUND_Z_INDEX, layers.single().zIndex)
+  }
+
+  @Test
+  fun drawRoundRect_thickStrokeIntrudingIntoHeaderText_promotesToForegroundPlane() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadText(1, "Header")
+    ctx.use {
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 16f)
+      it.drawTextRun(1, 0, -1, 0, 0, 0f, 16f, false)
+
+      val borderPaint = PaintBundle()
+      borderPaint.setColor(0xFF38BDF8.toInt())
+      borderPaint.setStyle(PaintBundle.STYLE_STROKE)
+      borderPaint.setStrokeWidth(10f)
+      it.replacePaint(borderPaint)
+      it.drawRoundRect(0f, 16f, 160f, 144f, 8f, 8f)
+      it.endFrame()
+    }
+    val layers = surface.buildFrame().graphicsLayers
+    assertEquals(1, layers.size)
+    assertEquals(HybridLayerCompositor.FOREGROUND_Z_INDEX, layers.single().zIndex)
+  }
 }

@@ -549,6 +549,38 @@ internal fun computeStrokePad(
   return (stroke + effect).coerceAtMost(MAX_DIRTY_PAD).toFloat()
 }
 
+private const val BORDER_STROKE_TOLERANCE: Float = 2f
+
+/**
+ * Computes conservative local-space padding for z-plane selection on closed shapes. Thin strokes
+ * (`<= 2px`, e.g. container borders sitting on a cell boundary) do not expand into adjacent sibling
+ * text rows, while thicker strokes and path effects still trigger foreground promotion when they
+ * intrude into neighboring text cells.
+ */
+internal fun computePlaneStrokePad(
+  paint: PaintState,
+  pathResolver: (Int) -> Path? = { null },
+  matrix: Matrix2D = Matrix2D.IDENTITY,
+): Float {
+  val stroke =
+    if (paint.style == PaintBundle.STYLE_FILL) {
+      0.0
+    } else {
+      val strokeW = if (paint.strokeWidth.isFinite()) max(0f, paint.strokeWidth) else 0f
+      if (strokeW <= BORDER_STROKE_TOLERANCE) {
+        0.0
+      } else {
+        val miter = if (paint.strokeMiter.isFinite()) max(1f, paint.strokeMiter) else 1f
+        val capFactor = if (paint.strokeCap == STROKE_CAP_SQUARE) SQRT_2 else 1f
+        (strokeW - BORDER_STROKE_TOLERANCE).toDouble() * max(miter, capFactor).toDouble() * 0.5
+      }
+    }
+  val effect =
+    pathEffectPad(paint.pathEffect, pathResolver, effectiveDeviceScale(matrix.toMatrix33()))
+      .toDouble()
+  return (stroke + effect).coerceAtMost(MAX_DIRTY_PAD).toFloat()
+}
+
 internal fun computeMeshBoundsCells(
   verts: FloatArray,
   matrix: Matrix2D,

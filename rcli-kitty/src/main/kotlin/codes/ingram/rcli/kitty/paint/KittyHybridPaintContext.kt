@@ -219,7 +219,7 @@ class KittyHybridPaintContext(
 
   override fun drawRect(x: Float, y: Float, w: Float, h: Float) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(x, y, w, h, strokePad(paint)), paint) {
+    drawVector(mapDrawBounds(x, y, w, h, planeStrokePad(paint)), paint) {
       it.drawRect(x, y, w, h, paint)
     }
   }
@@ -233,14 +233,14 @@ class KittyHybridPaintContext(
     radiusY: Float,
   ) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawVector(mapDrawBounds(left, top, right, bottom, planeStrokePad(paint)), paint) {
       it.drawRoundRect(left, top, right, bottom, radiusX, radiusY, paint)
     }
   }
 
   override fun drawOval(left: Float, top: Float, right: Float, bottom: Float) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawVector(mapDrawBounds(left, top, right, bottom, planeStrokePad(paint)), paint) {
       it.drawOval(left, top, right, bottom, paint)
     }
   }
@@ -253,7 +253,7 @@ class KittyHybridPaintContext(
         centerY - radius,
         centerX + radius,
         centerY + radius,
-        strokePad(paint),
+        planeStrokePad(paint),
       )
     drawVector(bounds, paint) { it.drawCircle(centerX, centerY, radius, paint) }
   }
@@ -267,7 +267,7 @@ class KittyHybridPaintContext(
     sweepAngle: Float,
   ) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawVector(mapDrawBounds(left, top, right, bottom, planeStrokePad(paint)), paint) {
       it.drawArc(FloatRect(left, top, right, bottom), startAngle, sweepAngle, false, paint)
     }
   }
@@ -281,7 +281,7 @@ class KittyHybridPaintContext(
     sweepAngle: Float,
   ) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawVector(mapDrawBounds(left, top, right, bottom, planeStrokePad(paint)), paint) {
       it.drawArc(FloatRect(left, top, right, bottom), startAngle, sweepAngle, true, paint)
     }
   }
@@ -629,6 +629,16 @@ class KittyHybridPaintContext(
     computeStrokePad(
       paint,
       forceStroke,
+      { id ->
+        ensurePathSynced(id)
+        compositor.paths.get(id)
+      },
+      currentMatrix,
+    )
+
+  private fun planeStrokePad(paint: PaintState): Float =
+    computePlaneStrokePad(
+      paint,
       { id ->
         ensurePathSynced(id)
         compositor.paths.get(id)
