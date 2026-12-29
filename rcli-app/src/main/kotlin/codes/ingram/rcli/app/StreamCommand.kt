@@ -47,10 +47,13 @@ public class StreamCommand(
     val protocol = player.createStreamProtocol(initialViewport = viewport)
     val socket = socketPath
     try {
-      if (socket != null) {
-        protocol.serveUnixSocket(socket, acceptSingleConnection = acceptSingleConnection)
-      } else {
-        protocol.serve(input, output)
+      // `output` was taken before the switch, so it still writes to standard output.
+      withDebugOutputOnStderr {
+        if (socket != null) {
+          protocol.serveUnixSocket(socket, acceptSingleConnection = acceptSingleConnection)
+        } else {
+          protocol.serve(input, output)
+        }
       }
     } catch (e: IOException) {
       throw cliError(

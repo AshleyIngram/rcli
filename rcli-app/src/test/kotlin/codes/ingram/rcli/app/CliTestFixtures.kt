@@ -5,6 +5,7 @@ import androidx.compose.remote.core.RcProfiles
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.WireBuffer
 import androidx.compose.remote.core.operations.ColorTheme
+import androidx.compose.remote.core.operations.DebugMessage
 import androidx.compose.remote.core.operations.DrawCircle
 import androidx.compose.remote.core.operations.DrawText
 import androidx.compose.remote.core.operations.FloatExpression
@@ -134,4 +135,11 @@ internal fun encodeTimedTextDocument(): ByteArray = encodeDocument { wb ->
   val paint = PaintBundle().apply { setTextSize(16f) }
   PaintData.apply(wb, paint)
   DrawText.apply(wb, 51, 0, -1, 0, -1, 0f, 16f, false)
+}
+
+/** Encodes a document that makes upstream print a debug message whenever it is applied. */
+internal fun encodeDebugMessageDocument(): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 160, height = 40)
+  TextData.apply(wb, 40, "noisy")
+  DebugMessage.apply(wb, 40, 1f, 0)
 }

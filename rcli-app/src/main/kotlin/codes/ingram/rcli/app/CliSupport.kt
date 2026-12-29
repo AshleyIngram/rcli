@@ -30,6 +30,20 @@ internal fun readDocumentBytes(file: Path): ByteArray =
     )
   }
 
+/**
+ * Runs [block] with `System.out` pointing at standard error. Upstream prints a document's debug
+ * messages there while loading and drawing, which would land in a command's own output.
+ */
+internal inline fun <T> withDebugOutputOnStderr(block: () -> T): T {
+  val standardOutput = System.out
+  System.setOut(System.err)
+  try {
+    return block()
+  } finally {
+    System.setOut(standardOutput)
+  }
+}
+
 internal fun createKittyPlayer(clock: RemoteClock): RcliPlayer {
   val kittyProfile = KittyTerminalProfile()
   return RcliPlayer.custom(
