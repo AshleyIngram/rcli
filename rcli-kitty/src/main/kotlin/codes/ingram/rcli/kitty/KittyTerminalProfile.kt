@@ -20,14 +20,13 @@ import java.util.Collections
  * Skiko-rasterized Kitty Graphics Protocol (`APC G`) layers via [KittyHybridPaintContext]. Declares
  * an explicit [SupportLevel] for all 184 wire operations registered in
  * `Operations.getAllKnownOperations(CoreDocument.getDocumentApiLevel())`:
- * - [SupportLevel.SUPPORTED] (163): All 113 baseline [StandardTerminalProfile] core/layout opcodes
- *   plus 50 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer opcodes.
+ * - [SupportLevel.SUPPORTED] (164): All 113 baseline [StandardTerminalProfile] core/layout opcodes
+ *   plus 51 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer/offscreen opcodes.
  * - [SupportLevel.APPROXIMATED] (3): `TEXT_MEASURE`, `ATTRIBUTE_TEXT`, and `DRAW_TEXT_ON_CIRCLE`
  *   (native monospace approximation unless Skiko fallback is forced or custom font bytes are bound;
  *   `DRAW_TEXT_ON_CIRCLE` currently ignores `alignment` and `placement`).
- * - [SupportLevel.UNSUPPORTED] (18): AGSL shaders, custom views, 2D mesh matrices, offscreen
- *   `DRAW_TO_BITMAP` targets, audio/sound, haptics, and experimental 3D / vector-expression
- *   opcodes.
+ * - [SupportLevel.UNSUPPORTED] (17): AGSL shaders, custom views, 2D mesh matrices, audio/sound,
+ *   haptics, and experimental 3D / vector-expression opcodes.
  */
 data class KittyTerminalProfile(
   val ansiLevel: AnsiLevel = AnsiLevel.TRUECOLOR,
@@ -130,7 +129,7 @@ data class KittyTerminalProfile(
         Operations.LAYOUT_TEXT,
         Operations.CORE_TEXT,
         Operations.TEXT_STYLE,
-        // 8 Skiko-exclusive upgrades (UNSUPPORTED -> SUPPORTED)
+        // 9 Skiko-exclusive upgrades (UNSUPPORTED -> SUPPORTED)
         Operations.CLIP_PATH,
         Operations.MODIFIER_CLIP_PATH,
         Operations.ADD_MESH_2D,
@@ -139,6 +138,7 @@ data class KittyTerminalProfile(
         Operations.DATA_FONT,
         Operations.MODIFIER_GRAPHICS_LAYER,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN_ON_PATH,
+        Operations.DRAW_TO_BITMAP,
       )
 
     private val CLASSIFIED_OPCODES: Map<Int, SupportLevel> = buildClassifiedOpcodes()
