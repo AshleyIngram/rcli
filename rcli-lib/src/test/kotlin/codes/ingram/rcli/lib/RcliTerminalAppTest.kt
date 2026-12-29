@@ -567,6 +567,41 @@ class RcliTerminalAppTest {
       System.setOut(originalOut)
     }
   }
+
+  @Test
+  fun run_ownedBackendThrowsDuringSession_restoresSystemOut() = runTimed {
+    val originalOut = System.out
+    val captured = ByteArrayOutputStream()
+    val testOut = PrintStream(captured, true, StandardCharsets.UTF_8)
+    System.setOut(testOut)
+    try {
+      val ownedBackend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+      val app =
+        RcliTerminalApp(
+          config = noProbeConfig(),
+          providedBackend = null,
+          backendFactory = { ownedBackend },
+          clock = FakeTestClock(1_000L),
+          bitmapLoader = codes.ingram.rcli.core.context.DefaultBitmapLoader,
+          pollDispatcher = Dispatchers.IO,
+        )
+      ownedBackend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("Hello")) {
+          error("simulated session failure")
+        }
+      }
+
+      assertFailsWith<IllegalStateException> {
+        app.use { it.run(initialDocument = encodeGreetingDocument("Hello")) }
+      }
+
+      assertThat(System.out).isSameInstanceAs(testOut)
+      System.out.println("restored-after-throw")
+      assertThat(captured.toString(StandardCharsets.UTF_8)).contains("restored-after-throw")
+    } finally {
+      System.setOut(originalOut)
+    }
+  }
 }
 
 internal fun runTimed(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) = runBlocking {

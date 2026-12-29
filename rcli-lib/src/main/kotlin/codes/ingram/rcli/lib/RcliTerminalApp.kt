@@ -534,10 +534,12 @@ private object SystemOutSuppressor {
 
   fun acquire() =
     synchronized(lock) {
-      if (depth++ == 0) {
-        savedOut = System.out
+      if (depth == 0) {
+        val prev = System.out
         System.setOut(PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8))
+        savedOut = prev
       }
+      depth++
     }
 
   fun release() =
