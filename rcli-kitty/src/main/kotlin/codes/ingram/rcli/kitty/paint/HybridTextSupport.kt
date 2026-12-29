@@ -99,7 +99,7 @@ internal object HybridTextSupport {
       return TextSizingChoice(TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
     }
     val rawDouble = textSize.toDouble() / metrics.cellPixelHeight.toDouble()
-    if (!rawDouble.isFinite() || rawDouble <= 0.0 || rawDouble.toFloat() <= 0f) {
+    if (!rawDouble.isFinite() || rawDouble <= 0.0) {
       return TextSizingChoice(TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
     }
     if (rawDouble > MAX_NATIVE_TEXT_SCALE.toDouble()) {
@@ -110,7 +110,7 @@ internal object HybridTextSupport {
         layoutScale = rawDouble.coerceAtMost(Float.MAX_VALUE.toDouble()).toFloat(),
       )
     }
-    val raw = rawDouble.toFloat()
+    val raw = rawDouble.coerceAtLeast(Float.MIN_VALUE.toDouble()).toFloat()
     val spec = KittyTextSizingEncoder.quantize(TextScale(raw), allowFractional = allowFractional)
     return TextSizingChoice(
       textScale = TextScale(spec.effectiveScale),
@@ -255,11 +255,8 @@ internal object HybridTextSupport {
     style: ScaledTextStyle,
   ): CellRect {
     val clip = grid.currentClip
-    if (
-      clip.isEmpty ||
-        row < clip.top ||
-        row.toLong() + style.cellSpan.toLong() > clip.bottom.toLong()
-    ) {
+    if (style.cellSpan <= 0 || clip.isEmpty) return CellRect.EMPTY
+    if (row < clip.top || row.toLong() + style.cellSpan.toLong() > clip.bottom.toLong()) {
       return CellRect.EMPTY
     }
     var col = startCol.toLong()
@@ -395,6 +392,7 @@ internal fun computeScaledRowBounds(
   graphemes: List<GraphemeCluster>,
   cellSpan: Int,
 ): CellRect {
+  if (cellSpan <= 0) return CellRect.EMPTY
   var totalCols = 0L
   for (cluster in graphemes) totalCols += cluster.displayWidth.toLong() * cellSpan.toLong()
   if (totalCols <= 0L) return CellRect.EMPTY
@@ -596,8 +594,8 @@ internal fun paintNativeTextRunIfEligible(
       !HybridTextSupport.canUseNativeText(
         matrix = matrix,
         paint = paint,
-        hasNonRectClip = false,
-        insideGraphicsLayer = false,
+        hasNonRectClip = compositor.hasNonRectClip,
+        insideGraphicsLayer = compositor.isInsideGraphicsLayer,
         hasCustomFont = false,
       )
   ) {
@@ -717,8 +715,8 @@ internal fun paintNativeComplexTextIfEligible(
       !HybridTextSupport.canUseNativeText(
         matrix = matrix,
         paint = paint,
-        hasNonRectClip = false,
-        insideGraphicsLayer = false,
+        hasNonRectClip = compositor.hasNonRectClip,
+        insideGraphicsLayer = compositor.isInsideGraphicsLayer,
         hasCustomFont = false,
       )
   ) {

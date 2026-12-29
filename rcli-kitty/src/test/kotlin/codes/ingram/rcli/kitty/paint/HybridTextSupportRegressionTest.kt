@@ -17,6 +17,7 @@ import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TextScale
+import codes.ingram.rcli.kitty.raster.CornerRadii
 import codes.ingram.rcli.kitty.raster.SkikoCanvasBackend
 import codes.ingram.rcli.kitty.raster.drawText
 import com.google.common.truth.Truth.assertThat
@@ -505,6 +506,171 @@ class HybridTextSupportRegressionTest {
         assertThat(bounds.bottom).isGreaterThan(0f)
       }
     }
+  }
+
+  @Test
+  fun paintNativeTextRunIfEligible_nonRectClipOrLayerActive_returnsFalseNoMutation() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    val sizing = TextSizingChoice(TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
+    val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 16f)
+    val run = TextRunRequest(text = "HELLO", x = 8f, y = 16f, rtl = false)
+    val fullRect = CellRect(0, 0, metrics.columns, metrics.rows)
+
+    HybridLayerCompositor(metrics).use { compositor ->
+      compositor.save()
+      compositor.recordClip(
+        RecordedClip.RoundRect(80f, 40f, CornerRadii(8f, 8f, 8f, 8f)),
+        Matrix2D.IDENTITY,
+        isNonRect = true,
+      )
+      assertThat(compositor.hasNonRectClip).isTrue()
+      assertThat(
+          paintNativeTextRunIfEligible(run, paint, sizing, Matrix2D.IDENTITY, grid, compositor),
+        )
+        .isFalse()
+      assertThat(grid[1, 0].grapheme).isEqualTo(" ")
+      assertThat(compositor.overlapsText(fullRect)).isFalse()
+      compositor.restore(Matrix2D.IDENTITY)
+
+      compositor.startGraphicsLayer(80, 40, Matrix2D.IDENTITY)
+      assertThat(compositor.isInsideGraphicsLayer).isTrue()
+      assertThat(
+          paintNativeTextRunIfEligible(run, paint, sizing, Matrix2D.IDENTITY, grid, compositor),
+        )
+        .isFalse()
+      assertThat(grid[1, 0].grapheme).isEqualTo(" ")
+      assertThat(compositor.overlapsText(fullRect)).isFalse()
+      compositor.endGraphicsLayer(Matrix2D.IDENTITY)
+
+      // Negative control: once clip is restored and layer ends, native text paints normally.
+      assertThat(compositor.hasNonRectClip).isFalse()
+      assertThat(compositor.isInsideGraphicsLayer).isFalse()
+      assertThat(
+          paintNativeTextRunIfEligible(run, paint, sizing, Matrix2D.IDENTITY, grid, compositor),
+        )
+        .isTrue()
+      assertThat(grid[1, 0].grapheme).isEqualTo("H")
+      assertThat(compositor.overlapsText(CellRect(1, 0, 2, 1))).isTrue()
+    }
+  }
+
+  @Test
+  fun paintNativeComplexTextIfEligible_nonRectClipOrLayerActive_returnsFalseNoMutation() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    val term =
+      UnicodeTextMeasurer.layoutText(
+        text = "AB",
+        metrics = metrics,
+        options = TextLayoutOptions(alignment = CoreText.TEXT_ALIGN_START),
+      )
+    val layout = KittyTextLayout(term, TextScale.NORMAL, cellSpan = 1, forceSkiko = false)
+    val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 16f)
+    val fullRect = CellRect(0, 0, metrics.columns, metrics.rows)
+
+    HybridLayerCompositor(metrics).use { compositor ->
+      compositor.save()
+      compositor.recordClip(
+        RecordedClip.RoundRect(80f, 40f, CornerRadii(8f, 8f, 8f, 8f)),
+        Matrix2D.IDENTITY,
+        isNonRect = true,
+      )
+      assertThat(compositor.hasNonRectClip).isTrue()
+      assertThat(
+          paintNativeComplexTextIfEligible(layout, paint, Matrix2D.IDENTITY, grid, compositor),
+        )
+        .isFalse()
+      assertThat(grid[0, 0].grapheme).isEqualTo(" ")
+      assertThat(compositor.overlapsText(fullRect)).isFalse()
+      compositor.restore(Matrix2D.IDENTITY)
+
+      compositor.startGraphicsLayer(80, 40, Matrix2D.IDENTITY)
+      assertThat(compositor.isInsideGraphicsLayer).isTrue()
+      assertThat(
+          paintNativeComplexTextIfEligible(layout, paint, Matrix2D.IDENTITY, grid, compositor),
+        )
+        .isFalse()
+      assertThat(grid[0, 0].grapheme).isEqualTo(" ")
+      assertThat(compositor.overlapsText(fullRect)).isFalse()
+      compositor.endGraphicsLayer(Matrix2D.IDENTITY)
+
+      // Negative control: once clip is restored and layer ends, native complex text paints.
+      assertThat(compositor.hasNonRectClip).isFalse()
+      assertThat(compositor.isInsideGraphicsLayer).isFalse()
+      assertThat(
+          paintNativeComplexTextIfEligible(layout, paint, Matrix2D.IDENTITY, grid, compositor),
+        )
+        .isTrue()
+      assertThat(grid[0, 0].grapheme).isEqualTo("A")
+      assertThat(compositor.overlapsText(CellRect(0, 0, 1, 1))).isTrue()
+    }
+  }
+
+  @Test
+  fun resolveTextSizing_subnormalUnderflowRatio_preservesMonotonicMinimumScale() {
+    val underflow =
+      HybridTextSupport.resolveTextSizing(9.8e-45f, metrics, true, allowFractional = true)
+    val larger =
+      HybridTextSupport.resolveTextSizing(9.9e-44f, metrics, true, allowFractional = true)
+    val normal = HybridTextSupport.resolveTextSizing(16f, metrics, true, allowFractional = true)
+
+    assertThat(underflow.forceSkiko).isFalse()
+    assertThat(underflow.cellSpan).isEqualTo(1)
+    assertThat(underflow.textScale.factor).isWithin(1e-6f).of(1f / 15f)
+    assertThat(underflow.textScale.factor).isAtMost(larger.textScale.factor)
+    assertThat(larger.textScale.factor).isAtMost(normal.textScale.factor)
+
+    val hugeCell =
+      TerminalMetrics(columns = 10, rows = 10, cellPixelWidth = 8f, cellPixelHeight = 1e35f)
+    val hugeUnderflow =
+      HybridTextSupport.resolveTextSizing(1e-20f, hugeCell, true, allowFractional = true)
+    val hugeLarger =
+      HybridTextSupport.resolveTextSizing(1e-10f, hugeCell, true, allowFractional = true)
+    assertThat(hugeUnderflow.textScale.factor).isWithin(1e-6f).of(1f / 15f)
+    assertThat(hugeUnderflow.textScale.factor).isAtMost(hugeLarger.textScale.factor)
+
+    // Negative control: integer-only mode clamps tiny positive ratios to 1.0x.
+    val integerMode =
+      HybridTextSupport.resolveTextSizing(9.8e-45f, metrics, true, allowFractional = false)
+    assertThat(integerMode.textScale).isEqualTo(TextScale.NORMAL)
+    assertThat(integerMode.cellSpan).isEqualTo(1)
+    assertThat(integerMode.forceSkiko).isFalse()
+  }
+
+  @Test
+  fun paintScaledGraphemeRow_nonPositiveCellSpan_returnsEmptyWithoutMutatingGrid() {
+    val grid = CellGrid(metrics.columns, metrics.rows)
+    val graphemes = UnicodeTextMeasurer.graphemes("Hello")
+
+    for (badSpan in listOf(0, -1, -2, Int.MIN_VALUE)) {
+      assertThat(computeScaledRowBounds(startCol = 2, row = 0, graphemes, cellSpan = badSpan))
+        .isEqualTo(CellRect.EMPTY)
+      val style =
+        ScaledTextStyle(
+          fg = TerminalColor.Rgb(0xFFFFFFFF.toInt()),
+          attrs = CellAttrs(),
+          textScale = TextScale.NORMAL,
+          cellSpan = badSpan,
+        )
+      val occupied =
+        HybridTextSupport.paintScaledGraphemeRow(grid, startCol = 2, row = 0, graphemes, style)
+      assertThat(occupied).isEqualTo(CellRect.EMPTY)
+      for (col in 0 until metrics.columns) {
+        assertThat(grid[col, 0].grapheme).isEqualTo(" ")
+      }
+    }
+
+    // Negative control: positive cellSpan paints cleanly and returns occupied bounds.
+    val validStyle =
+      ScaledTextStyle(
+        fg = TerminalColor.Rgb(0xFFFFFFFF.toInt()),
+        attrs = CellAttrs(),
+        textScale = TextScale.NORMAL,
+        cellSpan = 1,
+      )
+    val painted =
+      HybridTextSupport.paintScaledGraphemeRow(grid, startCol = 2, row = 0, graphemes, validStyle)
+    assertThat(painted).isEqualTo(CellRect(2, 0, 7, 1))
+    assertThat(grid[2, 0].grapheme).isEqualTo("H")
   }
 }
 
