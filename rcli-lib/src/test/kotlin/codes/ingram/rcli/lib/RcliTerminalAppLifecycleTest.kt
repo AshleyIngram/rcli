@@ -588,4 +588,46 @@ class RcliTerminalAppLifecycleTest {
       assertThat(oldEmitterCloseCount.get()).isEqualTo(1)
       assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
     }
+
+  @Test
+  fun run_lateSwapSameProfileThrowsBeforeInstall_closesBothEmittersOnce() = runTimed {
+    val delegate = StandardTerminalProfile()
+    val flakySameProfile =
+      object : TerminalProfile by delegate {
+        override val capabilities: ProfileCapabilities
+          get() = error("capabilities failed during late swap")
+      }
+    val initialEmitter = TrackingEmitter(marker = "[INIT]")
+    val lateEmitter = TrackingEmitter(marker = "[LATE_SAME_PROFILE]")
+    val ownedBackend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config = noProbeConfig(),
+        providedBackend = null,
+        backendFactory = {
+          app.swapProfile(flakySameProfile, lateEmitter, targetFps = 60)
+          ownedBackend
+        },
+        clock = FakeTestClock(1_000L),
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+      )
+    app.swapProfile(flakySameProfile, initialEmitter, targetFps = 60)
+
+    val thrown =
+      assertFailsWith<IllegalStateException> {
+        app.run(initialDocument = encodeGreetingDocument("LateSameProfileFail"))
+      }
+
+    assertThat(thrown).hasMessageThat().contains("capabilities failed during late swap")
+    assertThat(initialEmitter.closeCount.get()).isEqualTo(1)
+    assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
+    assertThat(ownedBackend.isClosed).isTrue()
+    assertThat(app.isRunning).isFalse()
+
+    app.close()
+    assertThat(initialEmitter.closeCount.get()).isEqualTo(1)
+    assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
+  }
 }

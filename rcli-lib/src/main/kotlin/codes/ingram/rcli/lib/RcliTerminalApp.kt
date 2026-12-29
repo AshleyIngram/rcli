@@ -58,15 +58,11 @@ public data class RcliTerminalAppConfig(
   public val densityOverride: Float? = null,
 ) {
   init {
-    if (targetFpsOverride != null) {
-      require(targetFpsOverride in 1..FrameScheduler.MAX_TARGET_FPS) {
-        "targetFpsOverride must be in 1..${FrameScheduler.MAX_TARGET_FPS}, was $targetFpsOverride"
-      }
+    require(targetFpsOverride == null || targetFpsOverride in 1..FrameScheduler.MAX_TARGET_FPS) {
+      "targetFpsOverride must be in 1..${FrameScheduler.MAX_TARGET_FPS}, was $targetFpsOverride"
     }
-    if (densityOverride != null) {
-      require(densityOverride.isFinite() && densityOverride > 0f) {
-        "densityOverride must be finite and > 0, was $densityOverride"
-      }
+    require(densityOverride == null || (densityOverride.isFinite() && densityOverride > 0f)) {
+      "densityOverride must be finite and > 0, was $densityOverride"
     }
   }
 
@@ -98,11 +94,7 @@ public data class RcliTerminalAppConfig(
       val profile = profileProvider(capabilities)
       val emitter = emitterProvider(capabilities, profile, mode)
       var committed = false
-      AutoCloseable {
-        if (!committed) {
-          (emitter as? AutoCloseable)?.close()
-        }
-      }
+      AutoCloseable { if (!committed) (emitter as? AutoCloseable)?.close() }
         .use {
           val targetFps = targetFpsProvider(capabilities, profile)
           TerminalRenderer(profile = profile, emitter = emitter, targetFps = targetFps).also {
@@ -139,14 +131,7 @@ internal constructor(
     clock: RemoteClock = SystemClock(),
     bitmapLoader: BitmapLoader = DefaultBitmapLoader,
     pollDispatcher: CoroutineDispatcher = Dispatchers.IO,
-  ) : this(
-    config = config,
-    providedBackend = backend,
-    backendFactory = { JLineTerminalBackend.open() },
-    clock = clock,
-    bitmapLoader = bitmapLoader,
-    pollDispatcher = pollDispatcher,
-  )
+  ) : this(config, backend, { JLineTerminalBackend.open() }, clock, bitmapLoader, pollDispatcher)
 
   private data class PendingProfileSwap(
     val profile: TerminalProfile,
@@ -161,6 +146,15 @@ internal constructor(
     val profileSwap: PendingProfileSwap?,
     val shouldExit: Boolean = false,
   )
+
+  private class OnceCloseableEmitter(private val delegate: TerminalFrameEmitter) :
+    TerminalFrameEmitter by delegate, AutoCloseable {
+    private val closed = AtomicBoolean(false)
+
+    override fun close() {
+      if (closed.compareAndSet(false, true)) (delegate as? AutoCloseable)?.close()
+    }
+  }
 
   private val sessionUseLock = ReentrantReadWriteLock()
   private val stateLock = ReentrantLock()
@@ -306,21 +300,11 @@ internal constructor(
         if (!swapInstalled) (staged.profileSwap?.emitter as? AutoCloseable)?.close()
       }
         .use {
-          val swap = staged.profileSwap
-          val effectiveRendererFactory =
-            if (swap != null) {
-              TerminalRendererFactory.fixed(
-                swap.profile,
-                swap.emitter,
-                swap.targetFps ?: TerminalRenderer.defaultTargetFpsFor(swap.profile),
-              )
-            } else {
-              config.rendererFactory
-            }
+          var initialEmitter: TerminalFrameEmitter? = null
           val sessionConfig =
             TerminalSessionConfig(
               mode = config.mode,
-              rendererFactory = effectiveRendererFactory,
+              rendererFactory = createRendererFactory(staged.profileSwap) { initialEmitter = it },
               capabilities = config.capabilities,
               initialTheme = staged.theme ?: config.initialTheme,
               targetFpsOverride = config.targetFpsOverride,
@@ -330,14 +314,13 @@ internal constructor(
               onKeyIntercept = onKeyIntercept,
               onHaptic = onHaptic,
             )
-          val ownsBackend = providedBackend == null
           val activeBackend = providedBackend ?: backendFactory()
-          withOwnedBackend(activeBackend, ownsBackend) {
+          withOwnedBackend(activeBackend, providedBackend == null) {
             TerminalSession(activeBackend, sessionConfig, clock, bitmapLoader, pollDispatcher)
               .use { liveSession ->
                 swapInstalled = true
                 for ((name, value) in staged.variables) liveSession.setVariableOverride(name, value)
-                runLiveSession(liveSession, staged.document, staged.variables)
+                runLiveSession(liveSession, staged.document, staged.variables, initialEmitter)
               }
           }
         }
@@ -390,11 +373,12 @@ internal constructor(
     liveSession: TerminalSession,
     initialDocument: ByteArray?,
     initialVariables: Map<String, Any>,
+    initialEmitter: TerminalFrameEmitter?,
   ) {
-    var lateSwap: PendingProfileSwap? = null
+    var guardedSwapEmitter: OnceCloseableEmitter? = null
     var lateSwapInstalled = false
     try {
-      AutoCloseable { if (!lateSwapInstalled) (lateSwap?.emitter as? AutoCloseable)?.close() }
+      AutoCloseable { if (!lateSwapInstalled) guardedSwapEmitter?.close() }
         .use {
           val drained =
             sessionUseLock.writeLock().withLock {
@@ -402,17 +386,20 @@ internal constructor(
                 activeSession = liveSession
                 drainPendingLocked()
               }
-              lateSwap = late.profileSwap
+              val swap = late.profileSwap
+              if (
+                swap != null && swap.emitter !== initialEmitter && swap.emitter is AutoCloseable
+              ) {
+                guardedSwapEmitter = OnceCloseableEmitter(swap.emitter)
+              }
               if (late.shouldExit) {
                 liveSession.requestExit()
               } else {
                 applyLateStagedMutations(liveSession, initialVariables, late)
-                late.profileSwap?.let { swap ->
-                  try {
-                    liveSession.swapProfile(swap.profile, swap.emitter, swap.targetFps)
-                  } finally {
-                    if (liveSession.currentProfile === swap.profile) lateSwapInstalled = true
-                  }
+                if (swap != null) {
+                  val nextEmitter: TerminalFrameEmitter = guardedSwapEmitter ?: swap.emitter
+                  liveSession.swapProfile(swap.profile, nextEmitter, swap.targetFps)
+                  lateSwapInstalled = true
                 }
               }
               late
@@ -468,17 +455,30 @@ internal constructor(
       session?.let(call)
     }
 
+  private fun createRendererFactory(
+    swap: PendingProfileSwap?,
+    onEmitterCreated: (TerminalFrameEmitter) -> Unit,
+  ): TerminalRendererFactory {
+    val base =
+      swap?.let {
+        TerminalRendererFactory.fixed(
+          it.profile,
+          it.emitter,
+          it.targetFps ?: TerminalRenderer.defaultTargetFpsFor(it.profile),
+        )
+      } ?: config.rendererFactory
+    return TerminalRendererFactory { caps, mode ->
+      base.create(caps, mode).also { onEmitterCreated(it.emitter) }
+    }
+  }
+
   private suspend inline fun withOwnedBackend(
     backend: TerminalBackend,
     ownsBackend: Boolean,
     block: () -> Unit,
-  ) {
-    if (ownsBackend) backend.use { block() } else block()
-  }
+  ) = if (ownsBackend) backend.use { block() } else block()
 
-  private fun checkNotClosedLocked() {
-    check(!closed.get()) { "RcliTerminalApp is closed" }
-  }
+  private fun checkNotClosedLocked() = check(!closed.get()) { "RcliTerminalApp is closed" }
 
   private fun validateVariableOverride(name: String, value: Any) {
     require(name.isNotBlank()) { "Variable name must not be blank" }
