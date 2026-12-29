@@ -41,10 +41,34 @@ val generateConformanceMetadata =
 
 sourceSets.named("main") { resources.srcDir(generateConformanceMetadata) }
 
+val fullCorpusProvider = providers.gradleProperty("fullCorpus").orElse("false")
+val upstreamCorpusCommitProvider = providers.gradleProperty("upstreamCorpusCommit").orElse("")
+val upstreamCorpusDir = layout.buildDirectory.dir("upstream-corpus")
+
 tasks.withType<Test>().configureEach {
   jvmArgumentProviders.add(
     CommandLineArgumentProvider {
-      listOf("-Drcli.expectedRemoteComposeVersion=${remoteComposeVersionProvider.get()}")
+      listOf(
+        "-Drcli.expectedRemoteComposeVersion=${remoteComposeVersionProvider.get()}",
+        "-Drcli.fullCorpus=${fullCorpusProvider.get()}",
+        "-Drcli.upstreamCorpusDir=${upstreamCorpusDir.get().asFile.absolutePath}",
+      )
+    },
+  )
+}
+
+tasks.register<JavaExec>("fetchUpstreamCorpus") {
+  group = "verification"
+  description =
+    "Fetches pinned AndroidX player-view-demos/res/raw/*.rc fixtures into build/upstream-corpus/ with SHA-256 verification."
+  classpath = sourceSets.main.get().runtimeClasspath
+  mainClass.set("codes.ingram.rcli.conformance.corpus.UpstreamCorpusFetcherKt")
+  outputs.dir(upstreamCorpusDir)
+  argumentProviders.add(
+    CommandLineArgumentProvider {
+      val commit = upstreamCorpusCommitProvider.get()
+      if (commit.isBlank()) listOf(upstreamCorpusDir.get().asFile.absolutePath)
+      else listOf(upstreamCorpusDir.get().asFile.absolutePath, commit)
     },
   )
 }
