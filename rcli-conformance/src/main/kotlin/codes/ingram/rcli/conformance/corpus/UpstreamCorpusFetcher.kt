@@ -93,8 +93,9 @@ data class UpstreamFetchResult(
 )
 
 /**
- * Default [UpstreamHttpTransport] backed by JDK [HttpClient] with bounded timeouts and strict
- * status checking.
+ * Default [UpstreamHttpTransport] backed by JDK [HttpClient] with bounded timeouts, optional
+ * `GITHUB_TOKEN` bearer authentication (restricted to GitHub hosts), and bounded exponential
+ * backoff retries on transient HTTP `429`/`5xx` responses.
  */
 class JavaHttpUpstreamTransport(
   private val timeout: Duration = Duration.ofSeconds(30),
@@ -103,8 +104,18 @@ class JavaHttpUpstreamTransport(
       .connectTimeout(timeout)
       .followRedirects(HttpClient.Redirect.NORMAL)
       .build(),
+  githubToken: String? = System.getenv("GITHUB_TOKEN"),
+  private val maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
+  private val initialBackoffMs: Long = DEFAULT_INITIAL_BACKOFF_MS,
+  private val sleeper: (Long) -> Unit = Thread::sleep,
 ) : UpstreamHttpTransport {
   private val json: Json = Json { ignoreUnknownKeys = true }
+  private val normalizedToken: String? = githubToken?.trim()?.takeIf { it.isNotEmpty() }
+
+  init {
+    require(maxAttempts >= 1) { "maxAttempts must be >= 1, was $maxAttempts" }
+    require(initialBackoffMs >= 0L) { "initialBackoffMs must be >= 0, was $initialBackoffMs" }
+  }
 
   override fun listRcFiles(source: UpstreamCorpusSource): List<String> {
     val body =
@@ -120,25 +131,73 @@ class JavaHttpUpstreamTransport(
 
   override fun downloadFile(url: String): ByteArray = getBytes(url, "application/octet-stream")
 
-  private fun getBytes(url: String, accept: String): ByteArray {
-    val request =
-      HttpRequest.newBuilder(URI.create(url))
+  internal fun buildRequest(url: String, accept: String): HttpRequest {
+    val uri = URI.create(url)
+    val builder =
+      HttpRequest.newBuilder(uri)
         .timeout(timeout)
         .header("Accept", accept)
         .header("User-Agent", "rcli-conformance-corpus-fetcher")
-        .GET()
-        .build()
-    val response = client.send(request, HttpResponse.BodyHandlers.ofByteArray())
-    if (response.statusCode() != HTTP_OK) {
-      throw IOException("HTTP ${response.statusCode()} fetching $url")
+    val token = normalizedToken
+    if (token != null && isGitHubHttpsUri(uri)) {
+      builder.header("Authorization", "Bearer $token")
     }
-    return response.body()
+    return builder.GET().build()
+  }
+
+  private fun getBytes(url: String, accept: String): ByteArray {
+    val request = buildRequest(url, accept)
+    var lastStatus = -1
+    var backoffMs = initialBackoffMs.coerceAtMost(MAX_BACKOFF_MS)
+    for (attempt in 1..maxAttempts) {
+      val response = client.send(request, HttpResponse.BodyHandlers.ofByteArray())
+      val status = response.statusCode()
+      if (status == HTTP_OK) return response.body()
+      lastStatus = status
+      if (attempt == maxAttempts || !isRetryableStatus(status)) break
+      val retryAfterMs =
+        parseRetryAfterMs(response.headers().firstValue("Retry-After").orElse(null))
+      val delayMs = (retryAfterMs ?: backoffMs).coerceAtMost(MAX_BACKOFF_MS)
+      if (delayMs > 0L) sleeper(delayMs)
+      backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+    }
+    throw IOException("HTTP $lastStatus fetching $url")
   }
 
   @Serializable private data class GitHubContentItem(val name: String, val type: String)
 
   private companion object {
     const val HTTP_OK: Int = 200
+    const val HTTP_TOO_MANY_REQUESTS: Int = 429
+    const val HTTP_INTERNAL_ERROR: Int = 500
+    const val HTTP_BAD_GATEWAY: Int = 502
+    const val HTTP_SERVICE_UNAVAILABLE: Int = 503
+    const val HTTP_GATEWAY_TIMEOUT: Int = 504
+    const val DEFAULT_MAX_ATTEMPTS: Int = 4
+    const val DEFAULT_INITIAL_BACKOFF_MS: Long = 500L
+    const val MAX_BACKOFF_MS: Long = 10_000L
+    const val MILLIS_PER_SECOND: Long = 1_000L
+
+    val GITHUB_HOSTS: Set<String> =
+      setOf("api.github.com", "raw.githubusercontent.com", "github.com")
+
+    fun isGitHubHttpsUri(uri: URI): Boolean =
+      uri.scheme.equals("https", ignoreCase = true) &&
+        uri.host != null &&
+        uri.host.lowercase() in GITHUB_HOSTS
+
+    fun isRetryableStatus(status: Int): Boolean =
+      status == HTTP_TOO_MANY_REQUESTS ||
+        status == HTTP_INTERNAL_ERROR ||
+        status == HTTP_BAD_GATEWAY ||
+        status == HTTP_SERVICE_UNAVAILABLE ||
+        status == HTTP_GATEWAY_TIMEOUT
+
+    fun parseRetryAfterMs(raw: String?): Long? {
+      val seconds = raw?.trim()?.toLongOrNull() ?: return null
+      if (seconds < 0L) return null
+      return (seconds.coerceAtMost(MAX_BACKOFF_MS / MILLIS_PER_SECOND)) * MILLIS_PER_SECOND
+    }
   }
 }
 
