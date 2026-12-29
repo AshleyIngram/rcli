@@ -57,21 +57,22 @@ tasks.withType<Test>().configureEach {
   )
 }
 
-tasks.register<JavaExec>("fetchUpstreamCorpus") {
-  group = "verification"
-  description =
-    "Fetches pinned AndroidX player-view-demos/res/raw/*.rc fixtures into build/upstream-corpus/ with SHA-256 verification."
-  classpath = sourceSets.main.get().runtimeClasspath
-  mainClass.set("codes.ingram.rcli.conformance.corpus.UpstreamCorpusFetcherKt")
-  outputs.dir(upstreamCorpusDir)
-  argumentProviders.add(
-    CommandLineArgumentProvider {
-      val commit = upstreamCorpusCommitProvider.get()
-      if (commit.isBlank()) listOf(upstreamCorpusDir.get().asFile.absolutePath)
-      else listOf(upstreamCorpusDir.get().asFile.absolutePath, commit)
-    },
-  )
-}
+val fetchUpstreamCorpus =
+  tasks.register<JavaExec>("fetchUpstreamCorpus") {
+    group = "verification"
+    description =
+      "Fetches pinned AndroidX player-view-demos/res/raw/*.rc fixtures into build/upstream-corpus/ with SHA-256 verification."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("codes.ingram.rcli.conformance.corpus.UpstreamCorpusFetcherKt")
+    outputs.dir(upstreamCorpusDir)
+    argumentProviders.add(
+      CommandLineArgumentProvider {
+        val commit = upstreamCorpusCommitProvider.get()
+        if (commit.isBlank()) listOf(upstreamCorpusDir.get().asFile.absolutePath)
+        else listOf(upstreamCorpusDir.get().asFile.absolutePath, commit)
+      },
+    )
+  }
 
 val conformanceGitShaProvider =
   providers
@@ -136,6 +137,8 @@ tasks.register<JavaExec>("diffConformanceReport") {
   )
 }
 
+val corpusGalleryDir = layout.buildDirectory.dir("reports/corpus-gallery")
+
 tasks.register<JavaExec>("generateConformanceSite") {
   group = "verification"
   description = "Generates the static HTML GitHub Pages conformance dashboard."
@@ -150,6 +153,36 @@ tasks.register<JavaExec>("generateConformanceSite") {
         "site",
         conformanceSiteDir.get().asFile.absolutePath,
         conformanceGitShaProvider.get(),
+      )
+    },
+  )
+}
+
+tasks.register<JavaExec>("generateCorpusGallery") {
+  group = "verification"
+  description =
+    "Renders every curated (or fetched upstream with -PfullCorpus=true) .rc fixture " +
+      "side-by-side across Standard ANSI, Kitty Hybrid, Kitty wire composite, and 3-panel diff PNGs."
+  mustRunAfter(fetchUpstreamCorpus)
+  classpath = sourceSets.main.get().runtimeClasspath
+  mainClass.set("codes.ingram.rcli.conformance.report.ConformanceMainKt")
+  inputs.property("fullCorpus", fullCorpusProvider)
+  inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
+  inputs
+    .files(
+      fullCorpusProvider.map { enabled ->
+        if (enabled.equals("true", ignoreCase = true)) listOf(upstreamCorpusDir) else emptyList()
+      },
+    )
+    .optional()
+  outputs.dir(corpusGalleryDir)
+  argumentProviders.add(
+    CommandLineArgumentProvider {
+      listOf(
+        "gallery",
+        corpusGalleryDir.get().asFile.absolutePath,
+        fullCorpusProvider.get(),
+        upstreamCorpusDir.get().asFile.absolutePath,
       )
     },
   )
