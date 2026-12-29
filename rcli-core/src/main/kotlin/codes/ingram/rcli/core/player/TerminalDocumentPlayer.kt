@@ -7,6 +7,7 @@ import androidx.compose.remote.core.RemoteClock
 import androidx.compose.remote.core.RemoteComposeBuffer
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.operations.Header
+import androidx.compose.remote.core.operations.RootContentBehavior
 import androidx.compose.remote.core.operations.Theme
 import codes.ingram.rcli.core.context.BitmapLoader
 import codes.ingram.rcli.core.context.DefaultBitmapLoader
@@ -90,7 +91,7 @@ public class TerminalDocumentPlayer(
       }
 
     if (activeMetrics != null) {
-      applyViewportGeometry(newContext, activeMetrics)
+      applyViewportGeometry(newContext, activeMetrics, newDocument)
     }
     val mappedTheme = theme.toRemoteTheme()
     newContext.setDocLoadTime()
@@ -105,7 +106,7 @@ public class TerminalDocumentPlayer(
     val initResult = runCatching {
       newDocument.initializeContext(newContext)
       if (activeMetrics != null) {
-        applyViewportGeometry(newContext, activeMetrics)
+        applyViewportGeometry(newContext, activeMetrics, newDocument)
       }
       applyThemeToLoadedDocument(newDocument, newContext, mappedTheme)
     }
@@ -144,7 +145,7 @@ public class TerminalDocumentPlayer(
     val newSurface = MutableTerminalSurface(metrics.columns, metrics.rows)
     val newPaintContext = createConfiguredPaintContext(activeContext, metrics, newSurface)
     this.metrics = metrics
-    applyViewportGeometry(activeContext, metrics)
+    applyViewportGeometry(activeContext, metrics, document)
     surface = newSurface
     paintContext = newPaintContext
     measureNeeded = true
@@ -258,7 +259,7 @@ public class TerminalDocumentPlayer(
     val activePaintContext =
       checkNotNull(paintContext) { "Cannot renderFrame before setViewport()" }
 
-    applyViewportGeometry(activeContext, activeMetrics)
+    applyViewportGeometry(activeContext, activeMetrics, activeDocument)
     syncClockTime(activeDocument, activeContext)
 
     val widthPx = activeMetrics.viewportPixelWidth
@@ -372,6 +373,7 @@ public class TerminalDocumentPlayer(
   private fun applyViewportGeometry(
     targetContext: TerminalRemoteContext,
     targetMetrics: TerminalMetrics,
+    targetDocument: CoreDocument?,
   ) {
     val widthPx = targetMetrics.viewportPixelWidth
     val heightPx = targetMetrics.viewportPixelHeight
@@ -381,8 +383,15 @@ public class TerminalDocumentPlayer(
     targetContext.mViewportHeight = heightPx
     targetContext.density = targetMetrics.density
     targetContext.loadFloat(RemoteContext.ID_DENSITY, targetMetrics.density)
-    targetContext.mRemoteComposeState.setWindowWidth(widthPx)
-    targetContext.mRemoteComposeState.setWindowHeight(heightPx)
+    val useNominalWindowSize =
+      targetDocument != null &&
+        targetDocument.contentSizing == RootContentBehavior.SIZING_SCALE &&
+        targetDocument.width > 0 &&
+        targetDocument.height > 0
+    val windowWidth = if (useNominalWindowSize) targetDocument.width.toFloat() else widthPx
+    val windowHeight = if (useNominalWindowSize) targetDocument.height.toFloat() else heightPx
+    targetContext.mRemoteComposeState.setWindowWidth(windowWidth)
+    targetContext.mRemoteComposeState.setWindowHeight(windowHeight)
   }
 
   private fun applyThemeToLoadedDocument(
