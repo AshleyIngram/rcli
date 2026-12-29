@@ -6,6 +6,7 @@ import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
+import codes.ingram.rcli.kitty.KittyTerminalProfile
 import com.google.common.truth.Truth.assertThat
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
@@ -80,6 +81,86 @@ class SchemaAuditTest {
         assertThat(result.countsBySupportLevel[SupportLevel.SUPPORTED]).isEqualTo(113)
         assertThat(result.countsBySupportLevel[SupportLevel.APPROXIMATED]).isEqualTo(45)
         assertThat(result.countsBySupportLevel[SupportLevel.UNSUPPORTED]).isEqualTo(26)
+      }
+    }
+  }
+
+  @Test
+  fun audit_kittyProfileAgainstLiveSchemaAndRuntime_passesAllSchemaAndRuntimeOpcodes() {
+    val profile = KittyTerminalProfile()
+    val result = SchemaAuditor.audit(profile)
+
+    assertThat(result.passed).isTrue()
+    assertThat(result.profileId).isEqualTo(KittyTerminalProfile.PROFILE_ID)
+    assertThat(result.schemaApiLevel).isEqualTo(8)
+    assertThat(result.runtimeApiLevel).isEqualTo(8)
+    assertThat(result.schemaOpcodeCount).isEqualTo(174)
+    assertThat(result.runtimeOpcodeCount).isEqualTo(184)
+    assertThat(result.classifiedOpcodeCount).isEqualTo(184)
+    assertThat(result.missingFromRuntime).isEmpty()
+    assertThat(result.missingSchemaOpcodes).isEmpty()
+    assertThat(result.missingRuntimeOpcodes).isEmpty()
+    assertThat(result.staleClassifiedOpcodes).isEmpty()
+    assertThat(result.mismatchedSupportOpcodes).isEmpty()
+
+    assertThat(result.countsBySupportLevel)
+      .containsExactly(
+        SupportLevel.SUPPORTED,
+        163,
+        SupportLevel.APPROXIMATED,
+        3,
+        SupportLevel.UNSUPPORTED,
+        18,
+      )
+    assertThat(result.schemaCountsBySupportLevel)
+      .containsExactly(
+        SupportLevel.SUPPORTED,
+        163,
+        SupportLevel.APPROXIMATED,
+        3,
+        SupportLevel.UNSUPPORTED,
+        8,
+      )
+
+    for (unregistered in listOf(-1, 255, 9999)) {
+      assertThat(profile.opcodeSupport(unregistered)).isEqualTo(SupportLevel.UNSUPPORTED)
+    }
+
+    val summary = result.formatSummary()
+    assertThat(summary).contains("[PASS]")
+    assertThat(summary).contains("profile='kitty'")
+    assertThat(summary).contains("runtimeCounts=(163/3/18)")
+    assertThat(summary).contains("schemaCounts=(163/3/8)")
+  }
+
+  @Test
+  fun audit_kittyProfileAllConfigurationVariants_passesConsistently() {
+    val schema = OperationsSchemaLoader.load()
+    val runtimeApiLevel = CoreDocument.getDocumentApiLevel()
+    val knownRuntimeOpcodes = SchemaAuditor.loadKnownRuntimeOpcodes(runtimeApiLevel)
+
+    for (ansiLevel in AnsiLevel.entries) {
+      for (variableTextSizing in listOf(false, true)) {
+        for (allowFractionalTextSizing in listOf(false, true)) {
+          val profile =
+            KittyTerminalProfile(
+              ansiLevel = ansiLevel,
+              variableTextSizing = variableTextSizing,
+              allowFractionalTextSizing = allowFractionalTextSizing,
+            )
+          val result =
+            SchemaAuditor.audit(
+              profile = profile,
+              schema = schema,
+              runtimeApiLevel = runtimeApiLevel,
+              knownRuntimeOpcodes = knownRuntimeOpcodes,
+            )
+          assertThat(result.passed).isTrue()
+          assertThat(result.classifiedOpcodeCount).isEqualTo(184)
+          assertThat(result.countsBySupportLevel[SupportLevel.SUPPORTED]).isEqualTo(163)
+          assertThat(result.countsBySupportLevel[SupportLevel.APPROXIMATED]).isEqualTo(3)
+          assertThat(result.countsBySupportLevel[SupportLevel.UNSUPPORTED]).isEqualTo(18)
+        }
       }
     }
   }

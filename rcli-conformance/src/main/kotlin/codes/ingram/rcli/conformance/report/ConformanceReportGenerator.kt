@@ -10,6 +10,7 @@ import codes.ingram.rcli.conformance.tier1.StateTraceSuiteResult
 import codes.ingram.rcli.conformance.tier2.LayoutBoundsRunner
 import codes.ingram.rcli.conformance.tier2.LayoutBoundsSuiteResult
 import codes.ingram.rcli.core.profile.SupportLevel
+import codes.ingram.rcli.kitty.KittyTerminalProfile
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -25,7 +26,6 @@ import kotlinx.serialization.json.Json
 object ConformanceReportGenerator {
   private const val METADATA_RESOURCE = "rcli-conformance.properties"
   private const val VERSION_PROPERTY_KEY = "remoteComposeVersion"
-  private const val KITTY_PROFILE_ID = "kitty"
 
   private val remoteComposeVersion: String by lazy { loadRemoteComposeVersion() }
 
@@ -36,26 +36,33 @@ object ConformanceReportGenerator {
 
   /**
    * Returns default profile opcode classifiers: live [StandardTerminalProfile] for `"standard"` and
-   * Wave 2 placeholder (`UNSUPPORTED`) for `"kitty"`.
+   * live [KittyTerminalProfile] for `"kitty"`.
    */
   fun defaultProfileClassifiers(
     standardProfile: StandardTerminalProfile = StandardTerminalProfile(),
+    kittyProfile: KittyTerminalProfile = KittyTerminalProfile(),
   ): Map<String, (Int) -> SupportLevel> =
     linkedMapOf(
       StandardTerminalProfile.PROFILE_ID to standardProfile::opcodeSupport,
-      KITTY_PROFILE_ID to { SupportLevel.UNSUPPORTED },
+      KittyTerminalProfile.PROFILE_ID to kittyProfile::opcodeSupport,
     )
 
   /**
-   * Executes the live Tier 0 (`SchemaAuditor`), Tier 1 (`StateTraceRunner`), and Tier 2
-   * (`LayoutBoundsRunner`) conformance suites against [standardProfile] and summarizes all tiers.
+   * Executes the live Tier 0 (`SchemaAuditor` across both [standardProfile] and [kittyProfile]),
+   * Tier 1 (`StateTraceRunner`), and Tier 2 (`LayoutBoundsRunner`) conformance suites and
+   * summarizes all tiers.
    */
   fun evaluateLiveTiers(
     schema: OperationsSchema = OperationsSchemaLoader.load(),
     standardProfile: StandardTerminalProfile = StandardTerminalProfile(),
+    kittyProfile: KittyTerminalProfile = KittyTerminalProfile(),
   ): List<TierSummary> =
     buildTierSummaries(
-      tier0Audit = SchemaAuditor.audit(profile = standardProfile, schema = schema),
+      tier0Audits =
+        listOf(
+          SchemaAuditor.audit(profile = standardProfile, schema = schema),
+          SchemaAuditor.audit(profile = kittyProfile, schema = schema),
+        ),
       tier1Suite = StateTraceRunner.runFullCorpus(standardProfile),
       tier2Suite = LayoutBoundsRunner.runFullCorpus(standardProfile),
     )
@@ -66,8 +73,22 @@ object ConformanceReportGenerator {
     tier1Suite: StateTraceSuiteResult,
     tier2Suite: LayoutBoundsSuiteResult,
   ): List<TierSummary> =
+    buildTierSummaries(
+      tier0Audits = listOf(tier0Audit),
+      tier1Suite = tier1Suite,
+      tier2Suite = tier2Suite,
+    )
+
+  /**
+   * Converts multi-profile Tier 0 plus Tier 1 and Tier 2 outputs into ordered [TierSummary] rows.
+   */
+  internal fun buildTierSummaries(
+    tier0Audits: List<SchemaAuditResult>,
+    tier1Suite: StateTraceSuiteResult,
+    tier2Suite: LayoutBoundsSuiteResult,
+  ): List<TierSummary> =
     listOf(
-      tier0Summary(tier0Audit),
+      tier0Summary(tier0Audits),
       tier1Summary(tier1Suite),
       tier2Summary(tier2Suite),
       TierSummary("Tier 3", "Visual & VT100 Parity", 0, 0, "PENDING (Wave 3)"),
@@ -120,15 +141,20 @@ object ConformanceReportGenerator {
 
   /**
    * Writes `conformance-report.json`, `CONFORMANCE_MATRIX.md`, and deterministic preview PNGs from
-   * [StandardPreviewGallery] into [outputDir].
+   * [StandardPreviewGallery] and [KittyPreviewGallery] into [outputDir].
    */
   fun writeReportBundle(
     report: ConformanceReport,
     outputDir: Path,
     previews: List<StandardPreviewSpec> = StandardPreviewGallery.DEFAULT_PREVIEWS,
     profile: StandardTerminalProfile = StandardTerminalProfile(),
+    kittyPreviews: List<StandardPreviewSpec> = KittyPreviewGallery.DEFAULT_PREVIEWS,
+    kittyProfile: KittyTerminalProfile = KittyTerminalProfile(),
   ) {
-    val renderedPreviews = StandardPreviewGallery.renderAll(previews = previews, profile = profile)
+    StandardPreviewGallery.requireUniqueFileNames(previews + kittyPreviews)
+    val renderedStandard = StandardPreviewGallery.renderAll(previews = previews, profile = profile)
+    val renderedKitty =
+      KittyPreviewGallery.renderAll(previews = kittyPreviews, profile = kittyProfile)
     Files.createDirectories(outputDir)
     val screenshotsDir = outputDir.resolve("screenshots")
     Files.createDirectories(screenshotsDir)
@@ -137,7 +163,7 @@ object ConformanceReportGenerator {
     Files.writeString(outputDir.resolve("conformance-report.json"), jsonText)
     Files.writeString(outputDir.resolve("CONFORMANCE_MATRIX.md"), renderMarkdown(report))
 
-    for (rendered in renderedPreviews) {
+    for (rendered in renderedStandard + renderedKitty) {
       Files.write(screenshotsDir.resolve(rendered.spec.fileName), rendered.pngBytes())
     }
   }
@@ -203,19 +229,32 @@ object ConformanceReportGenerator {
   }
 }
 
-private fun tier0Summary(audit: SchemaAuditResult): TierSummary {
-  val total = maxOf(audit.runtimeOpcodeCount, audit.schemaOpcodeCount)
-  if (total <= 0) {
+private data class Tier0AuditScore(val passed: Int, val total: Int, val allPassed: Boolean)
+
+private fun tier0Summary(audits: List<SchemaAuditResult>): TierSummary {
+  if (audits.isEmpty()) {
     return TierSummary("Tier 0", "Schema & Opcode Audit", passed = 0, total = 0, status = "FAIL")
   }
+  val scores = audits.map(::scoreSingleTier0Audit)
+  val total = scores.sumOf { it.total }
+  val passed = scores.sumOf { it.passed }
+  val allPassed = scores.all { it.allPassed } && total > 0
+  return TierSummary(
+    "Tier 0",
+    "Schema & Opcode Audit",
+    passed = passed,
+    total = total,
+    status = if (allPassed) "PASS" else "FAIL",
+  )
+}
+
+private fun scoreSingleTier0Audit(audit: SchemaAuditResult): Tier0AuditScore {
+  val total = maxOf(audit.runtimeOpcodeCount, audit.schemaOpcodeCount)
+  if (total <= 0) {
+    return Tier0AuditScore(passed = 0, total = 0, allPassed = false)
+  }
   if (audit.passed) {
-    return TierSummary(
-      "Tier 0",
-      "Schema & Opcode Audit",
-      passed = total,
-      total = total,
-      status = "PASS",
-    )
+    return Tier0AuditScore(passed = total, total = total, allPassed = true)
   }
   val failingIds = buildSet {
     addAll(audit.missingFromRuntime)
@@ -226,13 +265,7 @@ private fun tier0Summary(audit: SchemaAuditResult): TierSummary {
   }
   val penalty = failingIds.size + if (audit.schemaApiLevel != audit.runtimeApiLevel) 1 else 0
   val passed = (total - penalty).coerceIn(0, total - 1)
-  return TierSummary(
-    "Tier 0",
-    "Schema & Opcode Audit",
-    passed = passed,
-    total = total,
-    status = "FAIL",
-  )
+  return Tier0AuditScore(passed = passed, total = total, allPassed = false)
 }
 
 private fun tier1Summary(suite: StateTraceSuiteResult): TierSummary {

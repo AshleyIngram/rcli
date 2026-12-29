@@ -5,6 +5,7 @@ import androidx.compose.remote.core.Operations
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
+import codes.ingram.rcli.kitty.KittyTerminalProfile
 import java.util.Collections
 
 /**
@@ -100,6 +101,21 @@ object SchemaAuditor {
   /** Audits [StandardTerminalProfile] against [schema] and [knownRuntimeOpcodes]. */
   fun audit(
     profile: StandardTerminalProfile,
+    schema: OperationsSchema = OperationsSchemaLoader.load(),
+    runtimeApiLevel: Int = CoreDocument.getDocumentApiLevel(),
+    knownRuntimeOpcodes: Set<Int> = loadKnownRuntimeOpcodes(runtimeApiLevel),
+  ): SchemaAuditResult =
+    audit(
+      profile = profile,
+      classifiedOpcodes = profile.classifiedOpcodes,
+      schema = schema,
+      runtimeApiLevel = runtimeApiLevel,
+      knownRuntimeOpcodes = knownRuntimeOpcodes,
+    )
+
+  /** Audits [KittyTerminalProfile] against [schema] and [knownRuntimeOpcodes]. */
+  fun audit(
+    profile: KittyTerminalProfile,
     schema: OperationsSchema = OperationsSchemaLoader.load(),
     runtimeApiLevel: Int = CoreDocument.getDocumentApiLevel(),
     knownRuntimeOpcodes: Set<Int> = loadKnownRuntimeOpcodes(runtimeApiLevel),

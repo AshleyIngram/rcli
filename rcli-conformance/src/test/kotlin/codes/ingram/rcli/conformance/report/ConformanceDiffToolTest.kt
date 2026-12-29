@@ -355,7 +355,12 @@ class ConformanceDiffToolTest {
         gitSha = "wave0base",
         generatedAtIso = "2026-12-22T00:00:00Z",
       )
-    ConformanceReportGenerator.writeReportBundle(wave0Baseline, tempDir, previews = emptyList())
+    ConformanceReportGenerator.writeReportBundle(
+      wave0Baseline,
+      tempDir,
+      previews = emptyList(),
+      kittyPreviews = emptyList(),
+    )
     val loadedBaseline =
       checkNotNull(
         ConformanceDiffTool.readReportOrNull(tempDir.resolve("conformance-report.json")),
@@ -378,12 +383,14 @@ class ConformanceDiffToolTest {
     assertThat(standardDelta.newlyRegressed).isEmpty()
 
     val kittyDelta = delta.profileDeltas.first { it.profileId == "kitty" }
-    assertThat(kittyDelta.supportedDelta).isEqualTo(0)
-    assertThat(kittyDelta.approximatedDelta).isEqualTo(0)
-    assertThat(kittyDelta.unsupportedDelta).isEqualTo(0)
+    assertThat(kittyDelta.supportedDelta).isEqualTo(163)
+    assertThat(kittyDelta.approximatedDelta).isEqualTo(3)
+    assertThat(kittyDelta.unsupportedDelta).isEqualTo(-166)
+    assertThat(kittyDelta.newlySupported).hasSize(166)
+    assertThat(kittyDelta.newlyRegressed).isEmpty()
 
     val tiersById = delta.tierDeltas.associateBy { it.tierId }
-    assertThat(tiersById.getValue("Tier 0").passedDelta).isEqualTo(10)
+    assertThat(tiersById.getValue("Tier 0").passedDelta).isEqualTo(194)
     assertThat(tiersById.getValue("Tier 0").failedDelta).isEqualTo(0)
     assertThat(tiersById.getValue("Tier 1").passedDelta).isEqualTo(81)
     assertThat(tiersById.getValue("Tier 1").failedDelta).isEqualTo(0)
@@ -391,7 +398,7 @@ class ConformanceDiffToolTest {
     assertThat(tiersById.getValue("Tier 2").failedDelta).isEqualTo(0)
 
     val markdown = ConformanceDiffTool.renderMarkdown(delta, liveReport)
-    assertThat(markdown).contains("| Tier 0 | Schema & Opcode Audit | 184 / 184 | +10 | 0 |")
+    assertThat(markdown).contains("| Tier 0 | Schema & Opcode Audit | 368 / 368 | +194 | 0 |")
     assertThat(markdown).contains("| Tier 1 | State-Trace Differential | 81 / 81 | +81 | 0 |")
     assertThat(markdown).contains("| Tier 2 | Layout-Tree Bounds | 81 / 81 | +81 | 0 |")
     assertThat(markdown).doesNotContain("Conformance regressions detected")
