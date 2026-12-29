@@ -4,13 +4,18 @@ import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.core.context.DefaultBitmapLoader
 import codes.ingram.rcli.core.events.KeyCode
 import codes.ingram.rcli.core.profile.AnsiLevel
+import codes.ingram.rcli.core.profile.ProfileCapabilities
+import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.profile.TerminalTheme
+import codes.ingram.rcli.core.surface.TerminalFrame
+import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.tty.TerminalCapabilities
 import codes.ingram.rcli.tty.TerminalProtocolOptions
 import codes.ingram.rcli.tty.TerminalSessionMode
 import codes.ingram.rcli.tty.TerminalSize
 import codes.ingram.rcli.tty.TestTerminalBackend
 import com.google.common.truth.Truth.assertThat
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -497,4 +502,90 @@ class RcliTerminalAppLifecycleTest {
       assertThat(emitter.closeCount.get()).isEqualTo(1)
     }
   }
+
+  @Test
+  fun run_stagedSwapProfileCapabilitiesThrows_skipsBackendFactoryAndClosesEmitterOnce() = runTimed {
+    val delegate = StandardTerminalProfile()
+    val throwingProfile =
+      object : TerminalProfile by delegate {
+        override val capabilities: ProfileCapabilities
+          get() = error("capabilities lookup failed")
+      }
+    val stagedEmitter = TrackingEmitter(marker = "[THROW_CAPS]")
+    val backendFactoryCalls = AtomicInteger(0)
+    val ownedBackend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val app =
+      RcliTerminalApp(
+        config = noProbeConfig(),
+        providedBackend = null,
+        backendFactory = {
+          backendFactoryCalls.incrementAndGet()
+          ownedBackend
+        },
+        clock = FakeTestClock(1_000L),
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+      )
+    app.swapProfile(throwingProfile, stagedEmitter, targetFps = null)
+
+    val thrown = assertFailsWith<IllegalStateException> { app.run() }
+
+    assertThat(thrown).hasMessageThat().contains("capabilities lookup failed")
+    assertThat(backendFactoryCalls.get()).isEqualTo(0)
+    assertThat(app.isRunning).isFalse()
+    assertThat(stagedEmitter.closeCount.get()).isEqualTo(1)
+
+    app.close()
+    assertThat(stagedEmitter.closeCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun run_lateSwapProfileOldEmitterCloseThrows_closesEachEmitterOnceAndPropagatesError() =
+    runTimed {
+      val initialProfile = NamedProfile("initial-profile", StandardTerminalProfile())
+      val lateProfile = NamedProfile("late-profile", StandardTerminalProfile())
+      val oldEmitterCloseCount = AtomicInteger(0)
+      val throwingOldEmitter =
+        object : TerminalFrameEmitter, AutoCloseable {
+          override fun emitFull(frame: TerminalFrame): String = ""
+
+          override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String = ""
+
+          override fun close() {
+            oldEmitterCloseCount.incrementAndGet()
+            throw IOException("E1 close boom")
+          }
+        }
+      val lateEmitter = TrackingEmitter(marker = "[LATE]")
+      val ownedBackend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+      lateinit var app: RcliTerminalApp
+      app =
+        RcliTerminalApp(
+          config = noProbeConfig(),
+          providedBackend = null,
+          backendFactory = {
+            app.swapProfile(lateProfile, lateEmitter, targetFps = 30)
+            ownedBackend
+          },
+          clock = FakeTestClock(1_000L),
+          bitmapLoader = DefaultBitmapLoader,
+          pollDispatcher = Dispatchers.IO,
+        )
+      app.swapProfile(initialProfile, throwingOldEmitter, targetFps = 30)
+
+      val thrown =
+        assertFailsWith<IOException> {
+          app.run(initialDocument = encodeGreetingDocument("LateSwapFail"))
+        }
+
+      assertThat(thrown).hasMessageThat().contains("E1 close boom")
+      assertThat(oldEmitterCloseCount.get()).isEqualTo(1)
+      assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
+      assertThat(ownedBackend.isClosed).isTrue()
+      assertThat(app.isRunning).isFalse()
+
+      app.close()
+      assertThat(oldEmitterCloseCount.get()).isEqualTo(1)
+      assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
+    }
 }

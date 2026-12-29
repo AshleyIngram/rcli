@@ -306,8 +306,6 @@ internal constructor(
         if (!swapInstalled) (staged.profileSwap?.emitter as? AutoCloseable)?.close()
       }
         .use {
-          val ownsBackend = providedBackend == null
-          val activeBackend = providedBackend ?: backendFactory()
           val swap = staged.profileSwap
           val effectiveRendererFactory =
             if (swap != null) {
@@ -332,6 +330,8 @@ internal constructor(
               onKeyIntercept = onKeyIntercept,
               onHaptic = onHaptic,
             )
+          val ownsBackend = providedBackend == null
+          val activeBackend = providedBackend ?: backendFactory()
           withOwnedBackend(activeBackend, ownsBackend) {
             TerminalSession(activeBackend, sessionConfig, clock, bitmapLoader, pollDispatcher)
               .use { liveSession ->
@@ -407,7 +407,13 @@ internal constructor(
                 liveSession.requestExit()
               } else {
                 applyLateStagedMutations(liveSession, initialVariables, late)
-                if (late.profileSwap != null) lateSwapInstalled = true
+                late.profileSwap?.let { swap ->
+                  try {
+                    liveSession.swapProfile(swap.profile, swap.emitter, swap.targetFps)
+                  } finally {
+                    if (liveSession.currentProfile === swap.profile) lateSwapInstalled = true
+                  }
+                }
               }
               late
             }
@@ -441,8 +447,6 @@ internal constructor(
       if (initialVariables[name] != value) liveSession.setVariableOverride(name, value)
     }
     if (late.theme != null) liveSession.setTheme(late.theme)
-    val swap = late.profileSwap
-    if (swap != null) liveSession.swapProfile(swap.profile, swap.emitter, swap.targetFps)
   }
 
   private inline fun <T> readSessionOr(fallback: () -> T, read: (TerminalSession) -> T): T {
