@@ -30,8 +30,19 @@ data class CorpusGalleryConfig(
   }
 
   companion object {
-    /** Default terminal viewport (`60x24`) balancing readability and compact gallery PNGs. */
-    val DEFAULT_METRICS: TerminalMetrics = TerminalMetrics(columns = 60, rows = 24)
+    /**
+     * Default terminal viewport (`60x24` at `10x20` px cells = `600x480` px) matching
+     * [AnsiToPngRenderer]'s default cell raster so Standard ANSI, Kitty Hybrid, and external CMP
+     * reference renders share identical layout and pixel dimensions.
+     */
+    val DEFAULT_METRICS: TerminalMetrics =
+      TerminalMetrics(
+        columns = 60,
+        rows = 24,
+        cellPixelWidth = 10f,
+        cellPixelHeight = 20f,
+        density = 1f,
+      )
   }
 }
 
@@ -41,6 +52,15 @@ data class CorpusGalleryImages(
   val kittyReferencePng: String?,
   val kittyCompositedPng: String?,
   val diffPng: String?,
+  val referencePng: String? = null,
+  val referenceDiffPng: String? = null,
+)
+
+/** Parity metrics comparing Kitty wire round-trip and optional external CMP reference player. */
+data class CorpusGalleryParity(
+  val wire: ImageParityResult?,
+  val reference: ImageParityResult? = null,
+  val referenceError: String? = null,
 )
 
 /** Rendered side-by-side comparison metadata for a single `.rc` fixture in the corpus gallery. */
@@ -50,21 +70,35 @@ data class CorpusGalleryEntry(
   val category: String,
   val sizeBytes: Int,
   val images: CorpusGalleryImages,
-  val parity: ImageParityResult?,
+  val parityMetrics: CorpusGalleryParity,
   val malformedSequences: List<String>,
   val errorMessage: String?,
 ) {
+  /** Kitty wire round-trip parity (Direct frame vs Kitty virtual terminal composite). */
+  val parity: ImageParityResult?
+    get() = parityMetrics.wire
+
+  /** Visual parity comparing external CMP reference player against Kitty composited output. */
+  val referenceParity: ImageParityResult?
+    get() = parityMetrics.reference
+
+  /** Diagnostic error when external CMP reference rendering or diffing failed for this fixture. */
+  val referenceError: String?
+    get() = parityMetrics.referenceError
+
   /**
-   * `true` when both Standard and Kitty renders succeeded, zero malformed sequences, and SSIM ok.
+   * `true` when Standard and Kitty renders succeeded, zero malformed sequences, and wire SSIM ok.
    */
-  fun passed(minSsim: Double = KittyTier3Result.DEFAULT_MIN_SSIM): Boolean =
-    errorMessage == null &&
+  fun passed(minSsim: Double = KittyTier3Result.DEFAULT_MIN_SSIM): Boolean {
+    val wire = parityMetrics.wire
+    return errorMessage == null &&
       images.standardPng != null &&
       images.kittyReferencePng != null &&
       images.kittyCompositedPng != null &&
       malformedSequences.isEmpty() &&
-      parity != null &&
-      parity.ssim >= minSsim
+      wire != null &&
+      wire.ssim >= minSsim
+  }
 }
 
 /** Aggregated output summary of [CorpusGalleryGenerator.generate]. */
@@ -78,20 +112,26 @@ data class CorpusGalleryResult(
   val passedCount: Int = entries.count { it.passed(config.minSsim) }
   val failedCount: Int = totalCount - passedCount
   val minSsim: Double? = entries.mapNotNull { it.parity?.ssim }.minOrNull()
+  val minReferenceSsim: Double? = entries.mapNotNull { it.referenceParity?.ssim }.minOrNull()
+  val hasReferenceImages: Boolean = entries.any { it.images.referencePng != null }
 }
 
 /**
- * Renders every `.rc` fixture in a curated or fetched upstream corpus side-by-side across Standard
- * ANSI, direct Kitty Hybrid frame, Kitty wire-composited virtual terminal, and 3-panel 4x diff PNG,
- * writing a self-contained static HTML gallery (`index.html` and PNGs under `images/`).
+ * Renders every `.rc` fixture in a curated or fetched upstream corpus side-by-side across an
+ * optional external CMP reference player (`yschimke/rc-players`), Kitty Hybrid, Standard ANSI, and
+ * 3-panel 4x diff PNGs, writing a self-contained static HTML gallery (`index.html` and PNGs under
+ * `images/`).
  */
 object CorpusGalleryGenerator {
+  private const val RENDERER_CELL_WIDTH_PX = 10
+  private const val RENDERER_CELL_HEIGHT_PX = 20
   private val UNSAFE_FILE_STEM_CHARS: Regex = Regex("[^A-Za-z0-9._-]")
 
   /**
-   * Renders all [fixtures] into [outputDir] (`index.html` and PNGs under `images/`). Per-fixture
-   * render failures are captured in [CorpusGalleryEntry.errorMessage] so the remaining corpus still
-   * renders for inspection.
+   * Renders all [fixtures] into [outputDir] (`index.html` and PNGs under `images/`). When
+   * [referenceRenderer] is non-null, all reference PNGs are generated in a single batch call.
+   * Per-fixture render failures are captured in [CorpusGalleryEntry.errorMessage] so the remaining
+   * corpus still renders for inspection.
    */
   fun generate(
     fixtures: List<CuratedFixture>,
@@ -100,6 +140,8 @@ object CorpusGalleryGenerator {
     config: CorpusGalleryConfig = CorpusGalleryConfig(),
     standardProfile: StandardTerminalProfile = StandardTerminalProfile(),
     kittyProfile: KittyTerminalProfile = KittyTerminalProfile(),
+    referenceRenderer: ReferenceBatchRenderer? =
+      SubprocessCmpReferenceRenderer.fromSystemPropertyOrNull(),
   ): CorpusGalleryResult {
     require(corpusLabel.isNotBlank()) { "corpusLabel must not be blank" }
     val imagesDir = outputDir.resolve("images")
@@ -111,9 +153,21 @@ object CorpusGalleryGenerator {
     Files.createDirectories(imagesDir)
 
     val usedStems = HashSet<String>(fixtures.size)
-    val entries = fixtures.map { fixture ->
-      val stem = uniqueSafeFileStem(fixture.id, usedStems)
-      renderFixture(fixture, stem, imagesDir, config, standardProfile, kittyProfile)
+    val fixtureStems = fixtures.map { fixture ->
+      fixture to uniqueSafeFileStem(fixture.id, usedStems)
+    }
+    val referenceOutcomes = runReferenceBatch(fixtureStems, imagesDir, config, referenceRenderer)
+
+    val entries = fixtureStems.map { (fixture, stem) ->
+      renderFixture(
+        fixture = fixture,
+        stem = stem,
+        imagesDir = imagesDir,
+        config = config,
+        standardProfile = standardProfile,
+        kittyProfile = kittyProfile,
+        referenceOutcome = referenceOutcomes[stem],
+      )
     }
     val result =
       CorpusGalleryResult(
@@ -127,10 +181,11 @@ object CorpusGalleryGenerator {
   }
 
   /**
-   * Renders a self-contained dark-mode HTML gallery with client-side filtering and strict escaping.
+   * Renders a self-contained dark-mode HTML gallery with filtering, sorting, and strict escaping.
    */
   fun renderHtml(result: CorpusGalleryResult): String = buildString {
-    val minSsimText = result.minSsim?.let { formatFixed(it, 4) } ?: "n/a"
+    val minWireSsimText = result.minSsim?.let { formatFixed(it, 4) } ?: "n/a"
+    val minRefSsimText = result.minReferenceSsim?.let { formatFixed(it, 4) } ?: "n/a"
     appendLine("<!DOCTYPE html>")
     appendLine("<html lang=\"en\">")
     appendLine("<head>")
@@ -146,7 +201,8 @@ object CorpusGalleryGenerator {
         "Fixtures: <strong>${result.totalCount}</strong> | " +
         "Passed: <strong>${result.passedCount}</strong> | " +
         "Failed: <strong>${result.failedCount}</strong> | " +
-        "Min SSIM: <code>$minSsimText</code> | " +
+        "Min Ref SSIM: <code>$minRefSsimText</code> | " +
+        "Min Wire SSIM: <code>$minWireSsimText</code> | " +
         "Viewport: <code>${result.config.metrics.columns}×${result.config.metrics.rows}</code></p>",
     )
     appendFilterControls(result)
@@ -154,14 +210,41 @@ object CorpusGalleryGenerator {
       appendLine("  <p class=\"empty\">No fixtures were supplied to the gallery generator.</p>")
     } else {
       appendLine("  <div id=\"gallery\">")
-      for (entry in result.entries) {
-        appendEntryCard(entry, result.config.minSsim)
+      for ((index, entry) in result.entries.withIndex()) {
+        appendEntryCard(entry, index, result.config.minSsim, result.hasReferenceImages)
       }
       appendLine("  </div>")
     }
     appendLine("  <script>${FILTER_JS.trimIndent()}</script>")
     appendLine("</body>")
     appendLine("</html>")
+  }
+
+  private fun runReferenceBatch(
+    fixtureStems: List<Pair<CuratedFixture, String>>,
+    imagesDir: Path,
+    config: CorpusGalleryConfig,
+    referenceRenderer: ReferenceBatchRenderer?,
+  ): Map<String, ReferenceRenderOutcome> {
+    if (referenceRenderer == null || fixtureStems.isEmpty()) return emptyMap()
+    val refWidthPx = config.metrics.columns * RENDERER_CELL_WIDTH_PX
+    val refHeightPx = config.metrics.rows * RENDERER_CELL_HEIGHT_PX
+    val jobs = fixtureStems.map { (fixture, stem) ->
+      ReferenceRenderJob(
+        id = stem,
+        rcBytes = fixture.bytes(),
+        outputPng = imagesDir.resolve("$stem-ref.png"),
+        widthPx = refWidthPx,
+        heightPx = refHeightPx,
+        theme = config.theme,
+        epochMillis = config.initialEpochMillis,
+      )
+    }
+    return runNonFatal { referenceRenderer.renderBatch(jobs) }
+      .getOrElse { error ->
+        val msg = "CMP batch failed: ${error.message ?: error::class.simpleName}"
+        fixtureStems.associate { (_, stem) -> stem to ReferenceRenderOutcome.Failure(msg) }
+      }
   }
 
   private fun renderFixture(
@@ -171,6 +254,7 @@ object CorpusGalleryGenerator {
     config: CorpusGalleryConfig,
     standardProfile: StandardTerminalProfile,
     kittyProfile: KittyTerminalProfile,
+    referenceOutcome: ReferenceRenderOutcome?,
   ): CorpusGalleryEntry {
     val bytes = fixture.bytes()
     val errors = ArrayList<String>()
@@ -211,22 +295,19 @@ object CorpusGalleryGenerator {
     var kittyRefPng: String? = null
     var kittyWirePng: String? = null
     var diffPng: String? = null
+    var wireBytes: ByteArray? = null
     if (kittyResult != null) {
       val refBytes = kittyResult.referencePng()
-      val wireBytes = kittyResult.compositedPng()
+      val composited = kittyResult.compositedPng()
+      wireBytes = composited
       kittyRefPng = "$stem-kitty-ref.png"
       kittyWirePng = "$stem-kitty-wire.png"
       Files.write(imagesDir.resolve(kittyRefPng), refBytes)
-      Files.write(imagesDir.resolve(kittyWirePng), wireBytes)
-
-      val refImg = ImageIO.read(ByteArrayInputStream(refBytes))
-      val wireImg = ImageIO.read(ByteArrayInputStream(wireBytes))
-      if (refImg != null && wireImg != null) {
-        val diffBytes = ImageParityMetrics.renderSideBySideDiffPng(refImg, wireImg)
-        diffPng = "$stem-diff.png"
-        Files.write(imagesDir.resolve(diffPng), diffBytes)
-      }
+      Files.write(imagesDir.resolve(kittyWirePng), composited)
+      diffPng = writeSideBySideDiff(imagesDir, "$stem-diff.png", refBytes, composited)
     }
+
+    val refComparison = resolveReferenceComparison(stem, imagesDir, wireBytes, referenceOutcome)
 
     return CorpusGalleryEntry(
       id = fixture.id,
@@ -239,8 +320,15 @@ object CorpusGalleryGenerator {
           kittyReferencePng = kittyRefPng,
           kittyCompositedPng = kittyWirePng,
           diffPng = diffPng,
+          referencePng = refComparison.referencePng,
+          referenceDiffPng = refComparison.referenceDiffPng,
         ),
-      parity = kittyResult?.parity,
+      parityMetrics =
+        CorpusGalleryParity(
+          wire = kittyResult?.parity,
+          reference = refComparison.parity,
+          referenceError = refComparison.errorMessage,
+        ),
       malformedSequences = kittyResult?.malformedSequences ?: emptyList(),
       errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString(" | "),
     )
@@ -262,17 +350,29 @@ object CorpusGalleryGenerator {
     appendLine(
       "    <button type=\"button\" data-filter=\"fail\">Failed (${result.failedCount})</button>",
     )
+    if (result.hasReferenceImages) {
+      appendLine(
+        "    <button type=\"button\" id=\"sort-toggle\" data-sort=\"default\">" +
+          "Sort: Lowest Ref SSIM</button>",
+      )
+    }
     appendLine("  </div>")
   }
 
-  private fun StringBuilder.appendEntryCard(entry: CorpusGalleryEntry, minSsim: Double) {
+  private fun StringBuilder.appendEntryCard(
+    entry: CorpusGalleryEntry,
+    index: Int,
+    minSsim: Double,
+    showReferencePanel: Boolean,
+  ) {
     val passed = entry.passed(minSsim)
     val status = if (passed) "pass" else "fail"
     val badgeClass = if (passed) "PASS" else "FAIL"
     val searchKey = "${entry.id} ${entry.category} ${entry.fileName}".lowercase(Locale.ROOT)
+    val refSsimAttr = entry.referenceParity?.ssim?.let { formatFixed(it, 6) } ?: "2.0"
     appendLine(
-      "    <section class=\"fixture\" data-status=\"$status\" " +
-        "data-search=\"${escapeHtml(searchKey)}\">",
+      "    <section class=\"fixture\" data-status=\"$status\" data-index=\"$index\" " +
+        "data-ref-ssim=\"$refSsimAttr\" data-search=\"${escapeHtml(searchKey)}\">",
     )
     appendLine("      <div class=\"fixture-header\">")
     appendLine(
@@ -280,20 +380,15 @@ object CorpusGalleryGenerator {
         "<span class=\"badge $badgeClass\">$badgeClass</span> " +
         "<span class=\"badge CAT\">${escapeHtml(entry.category)}</span></h2>",
     )
-    val parityText =
-      entry.parity?.let { p ->
-        "SSIM: <code>${formatFixed(p.ssim, 4)}</code> | " +
-          "MAD: <code>${formatFixed(p.meanAbsoluteDiff, 4)}</code> | " +
-          "Mismatch: <code>${formatFixed(p.mismatchedPixelRatio * 100.0, 2)}%</code>"
-      } ?: "Parity: <code>n/a</code>"
-    appendLine(
-      "        <div class=\"stats\">${escapeHtml(entry.fileName)} (${entry.sizeBytes} B) | " +
-        "$parityText</div>",
-    )
+    appendLine("        <div class=\"stats\">${formatEntryStats(entry)}</div>")
     appendLine("      </div>")
 
     if (entry.errorMessage != null) {
       appendLine("      <p class=\"error\">${escapeHtml(entry.errorMessage)}</p>")
+    }
+    val refError = entry.referenceError
+    if (refError != null) {
+      appendLine("      <p class=\"error\">Reference (CMP): ${escapeHtml(refError)}</p>")
     }
     if (entry.malformedSequences.isNotEmpty()) {
       appendLine(
@@ -303,27 +398,25 @@ object CorpusGalleryGenerator {
     }
 
     appendLine("      <div class=\"panels\">")
-    appendImagePanel("Standard ANSI", entry.images.standardPng, "${entry.id} Standard ANSI")
-    appendImagePanel("Kitty Hybrid (Direct)", entry.images.kittyReferencePng, "${entry.id} Kitty")
-    appendImagePanel(
-      "Kitty Wire (Composited)",
-      entry.images.kittyCompositedPng,
-      "${entry.id} Kitty wire",
-    )
-    appendLine("      </div>")
-
-    if (entry.images.diffPng != null) {
-      val openAttr = if (!passed) " open" else ""
-      appendLine("      <details$openAttr>")
-      appendLine(
-        "        <summary>3-Panel Parity Diff (Direct | Wire | 4× Amplified Diff)</summary>",
+    if (showReferencePanel) {
+      appendImagePanel("Reference (CMP)", entry.images.referencePng, "${entry.id} CMP Reference")
+      appendImagePanel(
+        "Kitty Hybrid (Composited)",
+        entry.images.kittyCompositedPng,
+        "${entry.id} Kitty Hybrid",
       )
-      appendLine(
-        "        <img class=\"diff-img\" src=\"images/${escapeHtml(entry.images.diffPng)}\" " +
-          "alt=\"${escapeHtml(entry.id)} diff\" loading=\"lazy\">",
+      appendImagePanel("Standard ANSI", entry.images.standardPng, "${entry.id} Standard ANSI")
+    } else {
+      appendImagePanel("Standard ANSI", entry.images.standardPng, "${entry.id} Standard ANSI")
+      appendImagePanel("Kitty Hybrid (Direct)", entry.images.kittyReferencePng, "${entry.id} Kitty")
+      appendImagePanel(
+        "Kitty Wire (Composited)",
+        entry.images.kittyCompositedPng,
+        "${entry.id} Kitty wire",
       )
-      appendLine("      </details>")
     }
+    appendLine("      </div>")
+    appendDiffDetails(entry, passed, minSsim)
     appendLine("    </section>")
   }
 
@@ -443,7 +536,9 @@ object CorpusGalleryGenerator {
     """
     (() => {
       const search = document.getElementById('search');
-      const buttons = Array.from(document.querySelectorAll('.controls button'));
+      const gallery = document.getElementById('gallery');
+      const filterButtons = Array.from(document.querySelectorAll('.controls button[data-filter]'));
+      const sortBtn = document.getElementById('sort-toggle');
       const cards = Array.from(document.querySelectorAll('.fixture'));
       let statusFilter = 'all';
       function apply() {
@@ -455,15 +550,129 @@ object CorpusGalleryGenerator {
         }
       }
       search.addEventListener('input', apply);
-      for (const btn of buttons) {
+      for (const btn of filterButtons) {
         btn.addEventListener('click', () => {
           statusFilter = btn.dataset.filter;
-          for (const b of buttons) b.classList.toggle('active', b === btn);
+          for (const b of filterButtons) b.classList.toggle('active', b === btn);
           apply();
+        });
+      }
+      if (sortBtn && gallery) {
+        sortBtn.addEventListener('click', () => {
+          const bySsim = sortBtn.dataset.sort !== 'ssim';
+          sortBtn.dataset.sort = bySsim ? 'ssim' : 'default';
+          sortBtn.classList.toggle('active', bySsim);
+          const sorted = [...cards].sort((a, b) =>
+            bySsim
+              ? parseFloat(a.dataset.refSsim || '2') - parseFloat(b.dataset.refSsim || '2')
+              : parseInt(a.dataset.index || '0', 10) - parseInt(b.dataset.index || '0', 10)
+          );
+          for (const card of sorted) gallery.appendChild(card);
         });
       }
     })();
   """
+}
+
+private data class ReferenceComparison(
+  val referencePng: String? = null,
+  val referenceDiffPng: String? = null,
+  val parity: ImageParityResult? = null,
+  val errorMessage: String? = null,
+)
+
+private fun resolveReferenceComparison(
+  stem: String,
+  imagesDir: Path,
+  wireBytes: ByteArray?,
+  referenceOutcome: ReferenceRenderOutcome?,
+): ReferenceComparison {
+  if (referenceOutcome is ReferenceRenderOutcome.Failure) {
+    return ReferenceComparison(errorMessage = referenceOutcome.message)
+  }
+  if (referenceOutcome !is ReferenceRenderOutcome.Success) return ReferenceComparison()
+  val refFileName = "$stem-ref.png"
+  val refPath = imagesDir.resolve(refFileName)
+  if (!Files.isRegularFile(refPath)) {
+    return ReferenceComparison(errorMessage = "Missing reference PNG output: $refFileName")
+  }
+  if (wireBytes == null) return ReferenceComparison(referencePng = refFileName)
+  val cmpBytes = Files.readAllBytes(refPath)
+  var parity: ImageParityResult? = null
+  var diffPng: String? = null
+  var diffError: String? = null
+  runNonFatal {
+    parity = ImageParityMetrics.comparePng(cmpBytes, wireBytes)
+    diffPng = writeSideBySideDiff(imagesDir, "$stem-ref-diff.png", cmpBytes, wireBytes)
+  }
+    .onFailure { error -> diffError = "Ref diff: ${error.message ?: error::class.simpleName}" }
+  return ReferenceComparison(
+    referencePng = refFileName,
+    referenceDiffPng = diffPng,
+    parity = parity,
+    errorMessage = diffError,
+  )
+}
+
+private fun formatEntryStats(entry: CorpusGalleryEntry): String {
+  val refText =
+    entry.referenceParity?.let { p ->
+      "Ref SSIM: <code>${formatFixed(p.ssim, 4)}</code> | " +
+        "Ref Mismatch: <code>${formatFixed(p.mismatchedPixelRatio * 100.0, 2)}%</code> | "
+    } ?: ""
+  val wireText =
+    entry.parity?.let { p -> "Wire SSIM: <code>${formatFixed(p.ssim, 4)}</code>" }
+      ?: "Wire SSIM: <code>n/a</code>"
+  return "${escapeHtml(entry.fileName)} (${entry.sizeBytes} B) | $refText$wireText"
+}
+
+private fun StringBuilder.appendDiffDetails(
+  entry: CorpusGalleryEntry,
+  passed: Boolean,
+  minSsim: Double,
+) {
+  val refDiff = entry.images.referenceDiffPng
+  val wireDiff = entry.images.diffPng
+  if (refDiff != null) {
+    val openAttr = if ((entry.referenceParity?.ssim ?: 1.0) < minSsim) " open" else ""
+    val imgSrc = "images/${escapeHtml(refDiff)}"
+    appendLine("      <details$openAttr>")
+    appendLine(
+      "        <summary>3-Panel Reference Diff " +
+        "(Reference CMP | Kitty Hybrid | 4× Amplified Diff)</summary>",
+    )
+    appendLine(
+      "        <img class=\"diff-img\" src=\"$imgSrc\" " +
+        "alt=\"${escapeHtml(entry.id)} reference diff\" loading=\"lazy\">",
+    )
+    appendLine("      </details>")
+  } else if (wireDiff != null) {
+    val openAttr = if (!passed) " open" else ""
+    val imgSrc = "images/${escapeHtml(wireDiff)}"
+    appendLine("      <details$openAttr>")
+    appendLine(
+      "        <summary>3-Panel Wire Parity Diff (Direct | Wire | 4× Amplified Diff)</summary>",
+    )
+    appendLine(
+      "        <img class=\"diff-img\" src=\"$imgSrc\" " +
+        "alt=\"${escapeHtml(entry.id)} diff\" loading=\"lazy\">",
+    )
+    appendLine("      </details>")
+  }
+}
+
+private fun writeSideBySideDiff(
+  imagesDir: Path,
+  fileName: String,
+  referenceBytes: ByteArray,
+  candidateBytes: ByteArray,
+): String? {
+  val refImg = ImageIO.read(ByteArrayInputStream(referenceBytes)) ?: return null
+  val candImg = ImageIO.read(ByteArrayInputStream(candidateBytes)) ?: return null
+  if (refImg.width != candImg.width || refImg.height != candImg.height) return null
+  val diffBytes = ImageParityMetrics.renderSideBySideDiffPng(refImg, candImg)
+  Files.write(imagesDir.resolve(fileName), diffBytes)
+  return fileName
 }
 
 private fun renderStandardPng(

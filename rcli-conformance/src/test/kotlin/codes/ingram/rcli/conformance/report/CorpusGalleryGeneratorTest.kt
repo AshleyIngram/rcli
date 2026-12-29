@@ -25,7 +25,14 @@ class CorpusGalleryGeneratorTest {
       )
     val config = CorpusGalleryConfig(metrics = TerminalMetrics(columns = 32, rows = 12))
 
-    val result = CorpusGalleryGenerator.generate(fixtures, tmp, corpusLabel = "curated", config)
+    val result =
+      CorpusGalleryGenerator.generate(
+        fixtures,
+        tmp,
+        corpusLabel = "curated",
+        config = config,
+        referenceRenderer = null,
+      )
 
     assertThat(result.totalCount).isEqualTo(2)
     assertThat(result.passedCount).isEqualTo(2)
@@ -34,6 +41,8 @@ class CorpusGalleryGeneratorTest {
 
     val indexHtml = Files.readString(tmp.resolve("index.html"))
     assertThat(indexHtml).contains("Corpus: <code>curated</code>")
+    assertThat(indexHtml).doesNotContain("Reference (CMP)")
+    assertThat(indexHtml).doesNotContain("Sort: Lowest Ref SSIM")
     for (entry in result.entries) {
       assertThat(entry.passed(config.minSsim)).isTrue()
       assertThat(entry.errorMessage).isNull()
@@ -79,7 +88,13 @@ class CorpusGalleryGeneratorTest {
     val config = CorpusGalleryConfig(metrics = TerminalMetrics(columns = 32, rows = 10))
 
     val result =
-      CorpusGalleryGenerator.generate(listOf(badFixture, goodFixture), tmp, "mixed", config)
+      CorpusGalleryGenerator.generate(
+        listOf(badFixture, goodFixture),
+        tmp,
+        "mixed",
+        config,
+        referenceRenderer = null,
+      )
 
     assertThat(result.totalCount).isEqualTo(2)
     assertThat(result.passedCount).isEqualTo(1)
@@ -97,6 +112,79 @@ class CorpusGalleryGeneratorTest {
   }
 
   @Test
+  fun generate_withCmpReferenceRenderer_writesReferencePngAndReferenceDiff(@TempDir tmp: Path) {
+    val renderer =
+      checkNotNull(SubprocessCmpReferenceRenderer.fromSystemPropertyOrNull()) {
+        "Expected -Drcli.cmpRefClasspath to be wired by Gradle"
+      }
+    val fixtures = listOf(CuratedCorpusLoader.loadById("c_text"))
+    val config =
+      CorpusGalleryConfig(
+        metrics =
+          TerminalMetrics(
+            columns = 32,
+            rows = 12,
+            cellPixelWidth = 10f,
+            cellPixelHeight = 20f,
+            density = 1f,
+          ),
+      )
+
+    val result =
+      CorpusGalleryGenerator.generate(
+        fixtures = fixtures,
+        outputDir = tmp,
+        corpusLabel = "curated",
+        config = config,
+        referenceRenderer = renderer,
+      )
+
+    assertThat(result.hasReferenceImages).isTrue()
+    assertThat(result.minReferenceSsim).isNotNull()
+    val entry = result.entries.single()
+    val refPath = tmp.resolve("images").resolve(checkNotNull(entry.images.referencePng))
+    val refDiffPath = tmp.resolve("images").resolve(checkNotNull(entry.images.referenceDiffPng))
+    assertThat(Files.isRegularFile(refPath)).isTrue()
+    assertThat(Files.isRegularFile(refDiffPath)).isTrue()
+    assertThat(entry.referenceParity).isNotNull()
+
+    val html = Files.readString(tmp.resolve("index.html"))
+    assertThat(html).contains("Reference (CMP)")
+    assertThat(html).contains("Sort: Lowest Ref SSIM")
+    assertThat(html).contains("images/${entry.images.referencePng}")
+    assertThat(html).contains("images/${entry.images.referenceDiffPng}")
+  }
+
+  @Test
+  fun generate_referenceRendererFailure_preservesRcliPassAndSurfacesReferenceError(
+    @TempDir tmp: Path,
+  ) {
+    val failingRef = ReferenceBatchRenderer { jobs ->
+      jobs.associate { it.id to ReferenceRenderOutcome.Failure("unsupported op") }
+    }
+    val fixtures = listOf(CuratedCorpusLoader.loadById("c_text"))
+    val config = CorpusGalleryConfig(metrics = TerminalMetrics(columns = 24, rows = 8))
+
+    val result =
+      CorpusGalleryGenerator.generate(
+        fixtures = fixtures,
+        outputDir = tmp,
+        corpusLabel = "curated",
+        config = config,
+        referenceRenderer = failingRef,
+      )
+
+    val entry = result.entries.single()
+    assertThat(entry.passed(config.minSsim)).isTrue()
+    assertThat(entry.referenceError).isEqualTo("unsupported op")
+    assertThat(result.hasReferenceImages).isFalse()
+
+    val html = Files.readString(tmp.resolve("index.html"))
+    assertThat(html).contains("Reference (CMP): unsupported op")
+    assertThat(html).doesNotContain("Sort: Lowest Ref SSIM")
+  }
+
+  @Test
   fun renderHtml_xssInMetadata_escapesAllDynamicFields(@TempDir tmp: Path) {
     val entry =
       CorpusGalleryEntry(
@@ -104,8 +192,21 @@ class CorpusGalleryGeneratorTest {
         fileName = "evil\".rc",
         category = "<b>cat</b>",
         sizeBytes = 42,
-        images = CorpusGalleryImages(null, null, null, null),
-        parity = null,
+        images =
+          CorpusGalleryImages(
+            standardPng = null,
+            kittyReferencePng = null,
+            kittyCompositedPng = null,
+            diffPng = null,
+            referencePng = "ref\"<x>.png",
+            referenceDiffPng = "diff\"<y>.png",
+          ),
+        parityMetrics =
+          CorpusGalleryParity(
+            wire = null,
+            reference = null,
+            referenceError = "<script>refBoom()</script>",
+          ),
         malformedSequences = listOf("<img src=x onerror=alert(1)>"),
         errorMessage = "<script>boom()</script>",
       )
@@ -121,14 +222,20 @@ class CorpusGalleryGeneratorTest {
 
     assertThat(html).doesNotContain("<script>alert(1)</script>")
     assertThat(html).doesNotContain("<script>boom()</script>")
+    assertThat(html).doesNotContain("<script>refBoom()</script>")
     assertThat(html).doesNotContain("<script>label</script>")
     assertThat(html).doesNotContain("<img src=x onerror=alert(1)>")
     assertThat(html).doesNotContain("<b>cat</b>")
     assertThat(html).doesNotContain("evil\".rc")
+    assertThat(html).doesNotContain("ref\"<x>.png")
+    assertThat(html).doesNotContain("diff\"<y>.png")
     assertThat(html).contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assertThat(html).contains("&lt;script&gt;refBoom()&lt;/script&gt;")
     assertThat(html).contains("&lt;script&gt;label&lt;/script&gt;")
     assertThat(html).contains("&lt;b&gt;cat&lt;/b&gt;")
     assertThat(html).contains("evil&quot;.rc")
+    assertThat(html).contains("ref&quot;&lt;x&gt;.png")
+    assertThat(html).contains("diff&quot;&lt;y&gt;.png")
   }
 
   @Test
@@ -143,6 +250,7 @@ class CorpusGalleryGeneratorTest {
       tmp,
       "curated",
       config,
+      referenceRenderer = null,
     )
 
     assertThat(Files.exists(stalePng)).isFalse()
@@ -168,13 +276,14 @@ class CorpusGalleryGeneratorTest {
         category = "test",
         sizeBytes = 10,
         images = images,
-        parity = highParity,
+        parityMetrics = CorpusGalleryParity(wire = highParity),
         malformedSequences = emptyList(),
         errorMessage = null,
       )
 
     assertThat(base.passed(minSsim = 0.99)).isTrue()
-    assertThat(base.copy(parity = lowParity).passed(minSsim = 0.99)).isFalse()
+    assertThat(base.copy(parityMetrics = CorpusGalleryParity(wire = lowParity)).passed(0.99))
+      .isFalse()
     assertThat(base.copy(malformedSequences = listOf("bad APC")).passed(minSsim = 0.99)).isFalse()
   }
 
