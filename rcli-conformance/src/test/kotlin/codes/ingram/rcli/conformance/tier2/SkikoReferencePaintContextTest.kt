@@ -395,6 +395,29 @@ class SkikoReferencePaintContextTest {
     assertThat(paintContext.currentMatrix).isEqualTo(afterFirstSkew)
     paintContext.restore()
 
+    // (NaN, NaN) pivots represent origin (0, 0); partial-NaN, Infinite, and NaN factors are no-ops.
+    paintContext.save()
+    paintContext.matrixScale(2f, 3f, Float.NaN, Float.NaN)
+    val expectedScaled = Matrix2D.IDENTITY.scale(2f, 3f, 0f, 0f)
+    assertThat(paintContext.currentMatrix).isEqualTo(expectedScaled)
+    paintContext.matrixScale(Float.NaN, 2f, Float.NaN, Float.NaN)
+    paintContext.matrixScale(2f, 3f, Float.NaN, 10f)
+    paintContext.matrixScale(2f, 3f, 10f, Float.NaN)
+    paintContext.matrixScale(2f, 2f, Float.POSITIVE_INFINITY, 0f)
+    assertThat(paintContext.currentMatrix).isEqualTo(expectedScaled)
+    paintContext.restore()
+
+    paintContext.save()
+    paintContext.matrixRotate(90f, Float.NaN, Float.NaN)
+    val expectedRotated = Matrix2D.IDENTITY.rotate(90f, 0f, 0f)
+    assertThat(paintContext.currentMatrix).isEqualTo(expectedRotated)
+    paintContext.matrixRotate(Float.NaN, Float.NaN, Float.NaN)
+    paintContext.matrixRotate(90f, Float.NaN, 10f)
+    paintContext.matrixRotate(90f, 10f, Float.NaN)
+    paintContext.matrixRotate(90f, Float.NEGATIVE_INFINITY, 0f)
+    assertThat(paintContext.currentMatrix).isEqualTo(expectedRotated)
+    paintContext.restore()
+
     // Extreme finite ClipRect dimensions saturate to Float.MAX_VALUE rather than Infinity.
     val extreme = ClipRect(-Float.MAX_VALUE, -Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
     assertThat(extreme.width).isEqualTo(Float.MAX_VALUE)

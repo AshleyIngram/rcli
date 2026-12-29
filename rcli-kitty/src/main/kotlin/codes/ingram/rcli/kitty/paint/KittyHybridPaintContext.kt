@@ -158,14 +158,20 @@ class KittyHybridPaintContext(
   override fun scale(scaleX: Float, scaleY: Float) = matrixScale(scaleX, scaleY, 0f, 0f)
 
   override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) {
-    if (allFinite(scaleX, scaleY, centerX, centerY)) {
-      updateMatrix { currentMatrix.scale(scaleX, scaleY, centerX, centerY) }
+    val origin = centerX.isNaN() && centerY.isNaN()
+    val px = if (origin) 0f else centerX
+    val py = if (origin) 0f else centerY
+    if (allFinite(scaleX, scaleY, px, py)) {
+      updateMatrix { currentMatrix.scale(scaleX, scaleY, px, py) }
     }
   }
 
   override fun matrixRotate(rotate: Float, pivotX: Float, pivotY: Float) {
-    if (allFinite(rotate, pivotX, pivotY)) {
-      updateMatrix { currentMatrix.rotate(rotate, pivotX, pivotY) }
+    val origin = pivotX.isNaN() && pivotY.isNaN()
+    val px = if (origin) 0f else pivotX
+    val py = if (origin) 0f else pivotY
+    if (allFinite(rotate, px, py)) {
+      updateMatrix { currentMatrix.rotate(rotate, px, py) }
     }
   }
 

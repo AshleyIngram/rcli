@@ -104,13 +104,19 @@ class StandardPaintContext(
   }
 
   override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) {
-    if (!StandardPaintSupport.allFinite(scaleX, scaleY, centerX, centerY)) return
-    tryUpdateMatrix { matrixStack.scale(scaleX, scaleY, centerX, centerY) }
+    val origin = centerX.isNaN() && centerY.isNaN()
+    val px = if (origin) 0f else centerX
+    val py = if (origin) 0f else centerY
+    if (!StandardPaintSupport.allFinite(scaleX, scaleY, px, py)) return
+    tryUpdateMatrix { matrixStack.scale(scaleX, scaleY, px, py) }
   }
 
   override fun matrixRotate(rotate: Float, pivotX: Float, pivotY: Float) {
-    if (!StandardPaintSupport.allFinite(rotate, pivotX, pivotY)) return
-    tryUpdateMatrix { matrixStack.rotate(rotate, pivotX, pivotY) }
+    val origin = pivotX.isNaN() && pivotY.isNaN()
+    val px = if (origin) 0f else pivotX
+    val py = if (origin) 0f else pivotY
+    if (!StandardPaintSupport.allFinite(rotate, px, py)) return
+    tryUpdateMatrix { matrixStack.rotate(rotate, px, py) }
   }
 
   override fun matrixSkew(skewX: Float, skewY: Float) {

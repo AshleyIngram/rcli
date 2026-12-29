@@ -13,6 +13,7 @@ import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.context.TerminalRemoteContext
+import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
 import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.GraphicsLayer
@@ -1210,5 +1211,30 @@ class KittyHybridPaintContextPathLifecycleTest {
     val layers = surface.buildFrame().graphicsLayers
     assertEquals(1, layers.size)
     assertEquals(HybridLayerCompositor.FOREGROUND_Z_INDEX, layers.single().zIndex)
+  }
+
+  @Test
+  fun matrixScaleAndRotate_nanPivot_treatsAsOriginAndRejectsInfiniteOrNanFactors() {
+    val (_, _, ctx) = newFixture()
+    ctx.use {
+      it.matrixScale(2f, 3f, Float.NaN, Float.NaN)
+      assertEquals(Matrix2D.IDENTITY.scale(2f, 3f, 0f, 0f), it.currentMatrix)
+
+      it.reset()
+      it.matrixRotate(90f, Float.NaN, Float.NaN)
+      assertEquals(Matrix2D.IDENTITY.rotate(90f, 0f, 0f), it.currentMatrix)
+
+      // Negative controls: NaN scale/angle, partial-NaN pivot, or Infinite pivot remain no-ops.
+      it.reset()
+      it.matrixScale(Float.NaN, 2f, Float.NaN, Float.NaN)
+      it.matrixScale(2f, 3f, Float.NaN, 10f)
+      it.matrixScale(2f, 3f, 10f, Float.NaN)
+      it.matrixScale(2f, 2f, Float.POSITIVE_INFINITY, 0f)
+      it.matrixRotate(Float.NaN, Float.NaN, Float.NaN)
+      it.matrixRotate(90f, Float.NaN, 10f)
+      it.matrixRotate(90f, 10f, Float.NaN)
+      it.matrixRotate(90f, Float.NEGATIVE_INFINITY, 0f)
+      assertEquals(Matrix2D.IDENTITY, it.currentMatrix)
+    }
   }
 }
