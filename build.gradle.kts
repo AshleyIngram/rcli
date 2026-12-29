@@ -47,6 +47,8 @@ val skikoRuntimeClassifier: String =
     )
     .get()
 
+extra["skikoRuntimeClassifier"] = skikoRuntimeClassifier
+
 extra["skikoRuntimeCoordinate"] =
   "org.jetbrains.skiko:skiko-awt-runtime-$skikoRuntimeClassifier:${libs.versions.skiko.get()}"
 
