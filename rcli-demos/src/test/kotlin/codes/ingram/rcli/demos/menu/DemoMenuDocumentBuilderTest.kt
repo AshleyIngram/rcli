@@ -336,4 +336,54 @@ class DemoMenuDocumentBuilderTest {
     val restoredDark = rendered.player.renderFrame().frame.grid
     assertThat(restoredDark).isEqualTo(darkGrid)
   }
+
+  @Test
+  fun build_retinaCellMetrics_rendersAllCategoriesOnDistinctRowsWithoutOverlapping() {
+    val rootScreen = navigator.screenOf(navigator.initialState()) as DemoScreen.Menu
+    val bytes = DemoMenuDocumentBuilder.build(rootScreen, viewportRows = 24)
+    val retinaMetrics =
+      TerminalMetrics(columns = 80, rows = 24, cellPixelWidth = 18f, cellPixelHeight = 36f)
+    val rendered = renderDemo(bytes, retinaMetrics, TerminalTheme.DARK)
+    val grid = rendered.frame.grid
+
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(grid.rowText(0)).contains("rcli Demos")
+    assertThat(grid.rowText(21)).contains(rootScreen.selected.title)
+    assertThat(grid.rowText(22)).contains(rootScreen.selected.description)
+    assertThat(grid.rowText(23)).contains("[ Quit ]")
+
+    val rows =
+      catalog.root.children.map { category ->
+        val pos =
+          checkNotNull(grid.findTextPosition(category.title)) {
+            "Missing category '${category.title}' at Retina metrics:\n${grid.allText()}"
+          }
+        pos.second
+      }
+    assertThat(rows.distinct()).hasSize(catalog.root.children.size)
+    assertThat(rows).isInStrictOrder()
+  }
+
+  @Test
+  fun build_viewportDensityChangesFrom1xToRetina_rescalesRowsWithoutRebuildingDocument() {
+    val rootScreen = navigator.screenOf(navigator.initialState()) as DemoScreen.Menu
+    val bytes = DemoMenuDocumentBuilder.build(rootScreen, viewportRows = 24)
+    val rendered = renderDemo(bytes, TerminalMetrics(columns = 80, rows = 24), TerminalTheme.DARK)
+
+    val retinaMetrics =
+      TerminalMetrics(columns = 80, rows = 24, cellPixelWidth = 16f, cellPixelHeight = 32f)
+    rendered.player.setViewport(retinaMetrics)
+    // First render updates density-driven layout variables; second render paints the settled
+    // layout.
+    rendered.player.renderFrame()
+    val retinaGrid = rendered.player.renderFrame().frame.grid
+
+    for ((index, category) in catalog.root.children.withIndex()) {
+      val pos =
+        checkNotNull(retinaGrid.findTextPosition(category.title)) {
+          "Missing category '${category.title}' after switching to 2x Retina"
+        }
+      assertThat(pos.second).isEqualTo(2 + index)
+    }
+  }
 }
