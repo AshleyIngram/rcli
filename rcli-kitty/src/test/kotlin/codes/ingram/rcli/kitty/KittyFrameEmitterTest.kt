@@ -175,21 +175,125 @@ class KittyFrameEmitterTest {
   }
 
   @Test
-  fun emitFull_inlineModeWithGraphics_wrapsGraphicsInDecscDecrcAfterCells() {
-    val grid = CellGrid(4, 2).apply { this[0, 0] = Cell("I") }
-    val layer = solidLayer(id = 1, colorByte = 0x33, contentHash = 33L)
-    val frame = TerminalFrame(grid.snapshot(), listOf(layer), CursorState(1, 0, visible = true))
-    val emitter = KittyFrameEmitter(inlineMode = true, synchronizedOutput = false)
+  fun emitFull_inlineModeWithGraphics_usesRelativePositioningWithoutCupOrGlobalDelete() {
+    val grid = CellGrid(6, 3).apply { this[0, 0] = Cell("I") }
+    val layer1 = solidLayer(id = 1, colorByte = 0x33, contentHash = 33L, left = 2, top = 0)
+    val layer2 = solidLayer(id = 1, colorByte = 0x44, contentHash = 44L, left = 1, top = 1)
+    val frame1 = TerminalFrame(grid.snapshot(), listOf(layer1), CursorState(1, 0, visible = true))
+    val frame2 = TerminalFrame(grid.snapshot(), listOf(layer2), CursorState(1, 0, visible = true))
+    val emitter = KittyFrameEmitter(originCol = 1, inlineMode = true, synchronizedOutput = false)
+
+    val fullOut = emitter.emitFull(frame1)
+    val decscIndex = fullOut.indexOf("\u001b7")
+    val decrcIndex = fullOut.lastIndexOf("\u001b8")
+    assertThat(decscIndex).isGreaterThan(fullOut.indexOf("I"))
+    assertThat(decrcIndex).isGreaterThan(decscIndex)
+    val gfxBlock = fullOut.substring(decscIndex, decrcIndex + 2)
+    assertThat(gfxBlock).contains("\u001b_G")
+    // Row 0 of 3-row grid -> move up 2 from parked row 2, CR, move right (originCol=1 + left=2 = 3)
+    assertThat(gfxBlock).contains("\u001b8\u001b[2A\r\u001b[3C\u001b_G")
+    assertThat(fullOut).doesNotContainMatch(CUP_REGEX.toPattern())
+    assertThat(fullOut).doesNotContain("a=d,d=a")
+    assertThat(fullOut).doesNotContain("\u001b[?25")
+
+    // Diff replacing layer1 -> layer2 deletes tracked placement (d=i) and positions relatively.
+    val diffOut = emitter.emitDiff(frame1, frame2)
+    assertThat(diffOut).contains("a=d,d=i")
+    assertThat(diffOut).contains("\u001b8\u001b[1A\r\u001b[2C\u001b_G")
+    assertThat(diffOut).doesNotContainMatch(CUP_REGEX.toPattern())
+    assertThat(diffOut).doesNotContain("a=d,d=a")
+  }
+
+  @Test
+  fun emitFull_inlineEmptyGridAndTrackedCleanup_omitsGlobalDeleteAndCup() {
+    val emptyFrame = TerminalFrame(CellGrid(0, 0).snapshot())
+    val freshEmitter = KittyFrameEmitter(inlineMode = true, synchronizedOutput = false)
+    assertThat(freshEmitter.emitFull(emptyFrame)).isEmpty()
+
+    // With an active placement, emitting a 0x0 inline grid deletes only the tracked placement.
+    val grid = CellGrid(4, 2).apply { this[0, 0] = Cell("A") }
+    val layer = solidLayer(id = 1, colorByte = 0x11, contentHash = 11L)
+    freshEmitter.emitFull(TerminalFrame(grid.snapshot(), listOf(layer)))
+
+    val cleanupOut = freshEmitter.emitFull(emptyFrame)
+    assertThat(cleanupOut).contains("a=d,d=i")
+    assertThat(cleanupOut).doesNotContain("a=d,d=a")
+    assertThat(cleanupOut).doesNotContainMatch(CUP_REGEX.toPattern())
+  }
+
+  @Test
+  fun emitDiff_freshEmitterDivergedPreviousGraphics_resyncsAndClearsPrevious() {
+    val grid = CellGrid(4, 2).apply { this[0, 0] = Cell("A") }
+    val snapshot = grid.snapshot()
+    val prevWithLayer =
+      TerminalFrame(snapshot, listOf(solidLayer(id = 1, colorByte = 0x22, contentHash = 22L)))
+    val currEmpty = TerminalFrame(snapshot, emptyList())
+
+    val freshEmitter = KittyFrameEmitter(synchronizedOutput = false)
+    val resync = freshEmitter.emitDiff(prevWithLayer, currEmpty)
+    assertThat(resync).contains("\u001b_Ga=d,d=a")
+
+    // Negative control: fresh emitter with empty previous and empty current emits nothing.
+    val cleanEmitter = KittyFrameEmitter(synchronizedOutput = false)
+    assertThat(cleanEmitter.emitDiff(currEmpty, currEmpty)).isEmpty()
+  }
+
+  @Test
+  fun emitFull_originOffset_propagatesIntoGraphicsCupCoordinates() {
+    val grid = CellGrid(6, 4).apply { this[0, 0] = Cell("O") }
+    val layer = solidLayer(id = 1, colorByte = 0x55, contentHash = 55L, left = 2, top = 1)
+    val frame = TerminalFrame(grid.snapshot(), listOf(layer))
+    val emitter = KittyFrameEmitter(originCol = 4, originRow = 3, synchronizedOutput = false)
 
     val out = emitter.emitFull(frame)
+    // row1 = originRow(3) + top(1) + 1 = 5; col1 = originCol(4) + left(2) + 1 = 7
+    assertThat(out).contains("\u001b[5;7H\u001b_Ga=T,f=32")
+  }
 
-    val decscIndex = out.indexOf("\u001b7")
-    val decrcIndex = out.indexOf("\u001b8")
-    assertThat(decscIndex).isGreaterThan(out.indexOf("I"))
-    assertThat(decrcIndex).isGreaterThan(decscIndex)
-    assertThat(out.substring(decscIndex, decrcIndex)).contains("\u001b_G")
-    // Inline mode does not emit explicit cursor show/hide that would break parked kinematics.
-    assertThat(out).doesNotContain("\u001b[?25")
+  @Test
+  fun emitFull_outOfBoundsCursorAndZeroGrid_clampsAndGuardsCup() {
+    val grid = CellGrid(5, 3).apply { this[0, 0] = Cell("C") }
+    val emitter = KittyFrameEmitter(originCol = 1, originRow = 2, synchronizedOutput = false)
+
+    val originOut =
+      emitter.emitFull(TerminalFrame(grid.snapshot(), cursor = CursorState(0, 0, visible = true)))
+    assertThat(originOut).endsWith("\u001b[3;2H\u001b[?25h")
+
+    val overOut =
+      emitter.emitFull(TerminalFrame(grid.snapshot(), cursor = CursorState(99, 99, visible = true)))
+    assertThat(overOut).endsWith("\u001b[5;6H\u001b[?25h")
+
+    // 0x0 grid with visible cursor must never emit CUP(1, 1).
+    val zeroFrame =
+      TerminalFrame(CellGrid(0, 0).snapshot(), cursor = CursorState(0, 0, visible = true))
+    val zeroOut = emitter.emitFull(zeroFrame)
+    assertThat(zeroOut).doesNotContainMatch(CUP_REGEX.toPattern())
+    assertThat(zeroOut).doesNotContain("\u001b[?25")
+
+    // If cursor was hidden before a 0x0 grid, emitFull restores CURSOR_SHOW without CUP.
+    emitter.emitFull(TerminalFrame(grid.snapshot(), cursor = CursorState(0, 0, visible = false)))
+    val restoreOnZero = emitter.emitFull(zeroFrame)
+    assertThat(restoreOnZero).doesNotContainMatch(CUP_REGEX.toPattern())
+    assertThat(restoreOnZero).endsWith("\u001b[?25h")
+  }
+
+  @Test
+  fun emitDiff_hiddenCursorMoveAndResizeToNull_suppressesMoveAndRestoresShow() {
+    val grid = CellGrid(4, 2).apply { this[0, 0] = Cell("H") }
+    val hidden1 = TerminalFrame(grid.snapshot(), cursor = CursorState(0, 0, visible = false))
+    val hidden2 = TerminalFrame(grid.snapshot(), cursor = CursorState(3, 1, visible = false))
+    val resizedNull = TerminalFrame(CellGrid(6, 3).snapshot(), cursor = null)
+    val emitter = KittyFrameEmitter(synchronizedOutput = true)
+
+    val fullOut = emitter.emitFull(hidden1)
+    assertThat(fullOut).contains("\u001b[?25l")
+
+    // Moving a hidden cursor without body changes must return "" (no spurious BSU + HIDE + ESU).
+    assertThat(emitter.emitDiff(hidden1, hidden2)).isEmpty()
+
+    // Resizing to a frame with cursor == null must restore CURSOR_SHOW via emitFull fallback.
+    val resizeOut = emitter.emitDiff(hidden2, resizedNull)
+    assertThat(resizeOut).contains("\u001b[?25h")
   }
 
   @Test
@@ -245,12 +349,18 @@ class KittyFrameEmitterTest {
     assertThat(diff).contains("\u001b]66;s=2;A\u001b\\")
   }
 
-  private fun solidLayer(id: Int, colorByte: Int, contentHash: Long): GraphicsLayer {
+  private fun solidLayer(
+    id: Int,
+    colorByte: Int,
+    contentHash: Long,
+    left: Int = 0,
+    top: Int = 0,
+  ): GraphicsLayer {
     val pixels = ByteArray(4 * 4 * 4) { colorByte.toByte() }
     return GraphicsLayer(
       id = id,
       zIndex = -1,
-      bounds = CellRect(0, 0, 2, 1),
+      bounds = CellRect(left, top, left + 2, top + 1),
       pixelWidth = 4,
       pixelHeight = 4,
       contentHash = contentHash,
@@ -261,5 +371,6 @@ class KittyFrameEmitterTest {
   companion object {
     private const val BSU: String = "\u001b[?2026h"
     private const val ESU: String = "\u001b[?2026l"
+    private val CUP_REGEX: Regex = Regex("\u001b\\[\\d+;\\d+H")
   }
 }

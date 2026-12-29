@@ -20,10 +20,11 @@ import java.util.Collections
  * Skiko-rasterized Kitty Graphics Protocol (`APC G`) layers via [KittyHybridPaintContext]. Declares
  * an explicit [SupportLevel] for all 184 wire operations registered in
  * `Operations.getAllKnownOperations(CoreDocument.getDocumentApiLevel())`:
- * - [SupportLevel.SUPPORTED] (164): All 113 baseline [StandardTerminalProfile] core/layout opcodes
- *   plus 51 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer opcodes.
- * - [SupportLevel.APPROXIMATED] (2): `TEXT_MEASURE` and `ATTRIBUTE_TEXT` (native monospace
- *   approximation unless Skiko fallback is forced or custom font bytes are bound).
+ * - [SupportLevel.SUPPORTED] (163): All 113 baseline [StandardTerminalProfile] core/layout opcodes
+ *   plus 50 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer opcodes.
+ * - [SupportLevel.APPROXIMATED] (3): `TEXT_MEASURE`, `ATTRIBUTE_TEXT`, and `DRAW_TEXT_ON_CIRCLE`
+ *   (native monospace approximation unless Skiko fallback is forced or custom font bytes are bound;
+ *   `DRAW_TEXT_ON_CIRCLE` currently ignores `alignment` and `placement`).
  * - [SupportLevel.UNSUPPORTED] (18): AGSL shaders, custom views, 2D mesh matrices, offscreen
  *   `DRAW_TO_BITMAP` targets, audio/sound, haptics, and experimental 3D / vector-expression
  *   opcodes.
@@ -77,9 +78,9 @@ data class KittyTerminalProfile(
     const val PROFILE_ID: String = "kitty"
 
     /**
-     * 51 opcodes upgraded to [SupportLevel.SUPPORTED] over [StandardTerminalProfile]: 18 vector &
-     * bitmap, 8 transform & clip, 12 shapes/borders/rounded clips/path-circle text/bitmap fonts, 5
-     * text rendering, and 8 Skiko-exclusive (`UNSUPPORTED` -> `SUPPORTED`).
+     * 50 opcodes upgraded to [SupportLevel.SUPPORTED] over [StandardTerminalProfile]: 18 vector &
+     * bitmap, 8 transform & clip, 11 shapes/borders/rounded clips/path text/bitmap fonts, 5 text
+     * rendering, and 8 Skiko-exclusive (`UNSUPPORTED` -> `SUPPORTED`).
      */
     private val UPGRADED_TO_SUPPORTED_OPCODES: IntArray =
       intArrayOf(
@@ -111,7 +112,7 @@ data class KittyTerminalProfile(
         Operations.MATRIX_ROTATE,
         Operations.MATRIX_SAVE,
         Operations.MATRIX_RESTORE,
-        // 12 Shapes, Borders, Rounded Clips, Path/Circle Text & Bitmap Fonts
+        // 11 Shapes, Borders, Rounded Clips, Path Text & Bitmap Fonts
         Operations.DRAW_RECT,
         Operations.DRAW_ROUND_RECT,
         Operations.MODIFIER_ROUNDED_CLIP_RECT,
@@ -119,7 +120,6 @@ data class KittyTerminalProfile(
         Operations.MODIFIER_BORDER,
         Operations.MODIFIER_RIPPLE,
         Operations.DRAW_TEXT_ON_PATH,
-        Operations.DRAW_TEXT_ON_CIRCLE,
         Operations.DATA_BITMAP_FONT,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN,
         Operations.BITMAP_TEXT_MEASURE,

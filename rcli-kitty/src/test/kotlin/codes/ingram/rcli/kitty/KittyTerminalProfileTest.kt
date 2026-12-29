@@ -30,8 +30,8 @@ class KittyTerminalProfileTest {
     assertThat(profile.classifiedOpcodes).isSameInstanceAs(otherProfile.classifiedOpcodes)
 
     val counts = profile.classifiedOpcodes.values.groupingBy { it }.eachCount()
-    assertThat(counts[SupportLevel.SUPPORTED]).isEqualTo(164)
-    assertThat(counts[SupportLevel.APPROXIMATED]).isEqualTo(2)
+    assertThat(counts[SupportLevel.SUPPORTED]).isEqualTo(163)
+    assertThat(counts[SupportLevel.APPROXIMATED]).isEqualTo(3)
     assertThat(counts[SupportLevel.UNSUPPORTED]).isEqualTo(18)
 
     for ((opcode, level) in profile.classifiedOpcodes) {
@@ -61,11 +61,10 @@ class KittyTerminalProfileTest {
         Operations.CLIP_RECT,
         Operations.MODIFIER_CLIP_RECT,
         Operations.MATRIX_ROTATE,
-        // Shapes, borders, path/circle text, bitmap fonts
+        // Shapes, borders, path text, bitmap fonts
         Operations.DRAW_ROUND_RECT,
         Operations.MODIFIER_ROUNDED_CLIP_RECT,
         Operations.DRAW_TEXT_ON_PATH,
-        Operations.DRAW_TEXT_ON_CIRCLE,
         Operations.DATA_BITMAP_FONT,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN,
         // Text rendering
@@ -94,9 +93,11 @@ class KittyTerminalProfileTest {
   fun opcodeSupport_approximatedAndUnsupportedAndUnknownOpcodes_returnsExpectedLevels() {
     val profile = KittyTerminalProfile()
 
-    // Kept APPROXIMATED (2)
+    // Kept APPROXIMATED (3)
     assertThat(profile.opcodeSupport(Operations.TEXT_MEASURE)).isEqualTo(SupportLevel.APPROXIMATED)
     assertThat(profile.opcodeSupport(Operations.ATTRIBUTE_TEXT))
+      .isEqualTo(SupportLevel.APPROXIMATED)
+    assertThat(profile.opcodeSupport(Operations.DRAW_TEXT_ON_CIRCLE))
       .isEqualTo(SupportLevel.APPROXIMATED)
 
     // Kept UNSUPPORTED (18)

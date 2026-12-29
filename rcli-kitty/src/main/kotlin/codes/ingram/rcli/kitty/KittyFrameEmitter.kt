@@ -6,6 +6,9 @@ import codes.ingram.rcli.ansi.emit.QuantizedColor
 import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellGridSnapshot
+import codes.ingram.rcli.core.surface.CellRect
+import codes.ingram.rcli.core.surface.CursorState
+import codes.ingram.rcli.core.surface.GraphicsLayer
 import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.core.surface.UnderlineStyle
@@ -69,16 +72,26 @@ class KittyFrameEmitter(
       config.extendedUnderlines,
     )
 
+  private data class LayerSyncKey(
+    val id: Int,
+    val zIndex: Int,
+    val bounds: CellRect,
+    val pixelWidth: Int,
+    val pixelHeight: Int,
+    val contentHash: Long,
+  )
+
+  private var lastEmittedLayerKeys: List<LayerSyncKey>? = null
+  private var wasReset: Boolean = false
+  private var cursorHidden: Boolean = false
+
   override fun emitFull(frame: TerminalFrame): String {
     val cellSeq = emitFullCells(frame.grid)
-    val graphicsSeq =
-      graphicsEncoder.encodeFullLayers(
-        frame.graphicsLayers,
-        offsetCol = config.originCol,
-        offsetRow = if (config.inlineMode) 0 else config.originRow,
-        clearExisting = true,
-      )
-    val cursorSeq = emitCursor(null, frame, isFull = true, hasBody = true)
+    val graphicsSeq = emitFullGraphics(frame)
+    val hasBody = cellSeq.isNotEmpty() || graphicsSeq.isNotEmpty()
+    val cursorSeq = emitCursor(null, frame, isFull = true, hasBody = hasBody)
+    lastEmittedLayerKeys = layerKeys(frame.graphicsLayers)
+    wasReset = false
     return assembleFrame(cellSeq, graphicsSeq, cursorSeq)
   }
 
@@ -88,22 +101,129 @@ class KittyFrameEmitter(
         previous.grid.columns != current.grid.columns ||
         previous.grid.rows != current.grid.rows
     ) {
+      if (previous?.cursor?.visible == false) cursorHidden = true
       return emitFull(current)
     }
     val cellSeq = emitDiffCells(previous.grid, current.grid)
-    val graphicsSeq =
-      graphicsEncoder.encodeLayerDiff(
-        current.graphicsLayers,
-        offsetCol = config.originCol,
-        offsetRow = if (config.inlineMode) 0 else config.originRow,
-      )
+    val graphicsSeq = emitDiffGraphics(previous, current)
     val hasBody = cellSeq.isNotEmpty() || graphicsSeq.isNotEmpty()
     val cursorSeq = emitCursor(previous, current, isFull = false, hasBody = hasBody)
+    lastEmittedLayerKeys = layerKeys(current.graphicsLayers)
+    wasReset = false
     return assembleFrame(cellSeq, graphicsSeq, cursorSeq)
   }
 
   /** Clears cached and active Kitty image placements and returns the wire cleanup sequence. */
-  fun reset(): String = graphicsEncoder.reset()
+  fun reset(): String {
+    lastEmittedLayerKeys = null
+    wasReset = true
+    cursorHidden = false
+    return graphicsEncoder.reset()
+  }
+
+  private fun emitFullGraphics(frame: TerminalFrame): String {
+    if (!config.inlineMode) {
+      return graphicsEncoder.encodeFullLayers(
+        frame.graphicsLayers,
+        offsetCol = config.originCol,
+        offsetRow = config.originRow,
+        clearExisting = true,
+      )
+    }
+    val rows = frame.grid.rows
+    val cols = frame.grid.columns
+    val clearSeq =
+      if (graphicsEncoder.activePlacementCount > 0) {
+        graphicsEncoder.encodeLayerDiff(emptyList(), offsetCol = config.originCol, offsetRow = 0) {
+          _,
+          _,
+          _ ->
+        }
+      } else {
+        ""
+      }
+    if (rows == 0 || cols == 0 || frame.graphicsLayers.isEmpty()) return clearSeq
+    val placeSeq =
+      graphicsEncoder.encodeFullLayers(
+        frame.graphicsLayers,
+        offsetCol = config.originCol,
+        offsetRow = 0,
+        clearExisting = false,
+      ) { sb, row, col ->
+        appendInlinePosition(sb, rows, row, col)
+      }
+    return clearSeq + placeSeq
+  }
+
+  private fun emitDiffGraphics(previous: TerminalFrame, current: TerminalFrame): String {
+    val diverged =
+      !wasReset &&
+        previous.graphicsLayers.isNotEmpty() &&
+        lastEmittedLayerKeys != layerKeys(previous.graphicsLayers)
+    if (!config.inlineMode) {
+      return if (diverged) {
+        graphicsEncoder.encodeFullLayers(
+          current.graphicsLayers,
+          offsetCol = config.originCol,
+          offsetRow = config.originRow,
+          clearExisting = true,
+        )
+      } else {
+        graphicsEncoder.encodeLayerDiff(
+          current.graphicsLayers,
+          offsetCol = config.originCol,
+          offsetRow = config.originRow,
+        )
+      }
+    }
+    val rows = current.grid.rows
+    val cols = current.grid.columns
+    if (rows == 0 || cols == 0) {
+      return if (graphicsEncoder.activePlacementCount > 0) {
+        graphicsEncoder.encodeLayerDiff(emptyList(), offsetCol = config.originCol, offsetRow = 0) {
+          _,
+          _,
+          _ ->
+        }
+      } else {
+        ""
+      }
+    }
+    return if (diverged) {
+      emitFullGraphics(current)
+    } else {
+      graphicsEncoder.encodeLayerDiff(
+        current.graphicsLayers,
+        offsetCol = config.originCol,
+        offsetRow = 0,
+      ) { sb, row, col ->
+        appendInlinePosition(sb, rows, row, col)
+      }
+    }
+  }
+
+  private fun appendInlinePosition(sb: StringBuilder, rows: Int, row: Int, col: Int) {
+    sb.append(DECRC)
+    val up = (rows - 1) - row.coerceIn(0, rows - 1)
+    if (up > 0) sb.append(CSI).append(up).append('A')
+    sb.append('\r')
+    val right = config.originCol.toLong() + col.coerceAtLeast(0).toLong()
+    if (right > 0L) sb.append(CSI).append(right).append('C')
+  }
+
+  private fun layerKeys(layers: List<GraphicsLayer>): List<LayerSyncKey> =
+    layers
+      .map {
+        LayerSyncKey(
+          id = it.id,
+          zIndex = it.zIndex,
+          bounds = it.bounds,
+          pixelWidth = it.pixelWidth,
+          pixelHeight = it.pixelHeight,
+          contentHash = it.contentHash,
+        )
+      }
+      .sortedBy { it.id }
 
   private fun assembleFrame(cellSeq: String, graphicsSeq: String, cursorSeq: String): String {
     val body =
@@ -123,17 +243,37 @@ class KittyFrameEmitter(
     hasBody: Boolean,
   ): String {
     if (config.inlineMode) return ""
+    val wasHidden = cursorHidden || previous?.cursor?.visible == false
     val cursor = current.cursor
-    if (cursor == null) {
-      return if (!isFull && previous?.cursor?.visible == false) CURSOR_SHOW else ""
+    if (cursor == null || current.grid.isZeroSized()) {
+      cursorHidden = false
+      return if (wasHidden) CURSOR_SHOW else ""
     }
-    if (!isFull && !hasBody && previous?.cursor == cursor) return ""
-    if (!cursor.visible) return CURSOR_HIDE
-    val row1 =
-      config.originRow.toLong() + cursor.row.coerceIn(0, maxOf(0, current.grid.rows - 1)) + 1L
-    val col1 =
-      config.originCol.toLong() + cursor.col.coerceIn(0, maxOf(0, current.grid.columns - 1)) + 1L
-    return "$CSI$row1;${col1}H$CURSOR_SHOW"
+    return emitNonNullCursor(previous?.cursor, cursor, current.grid, isFull, hasBody, wasHidden)
+  }
+
+  private fun emitNonNullCursor(
+    previousCursor: CursorState?,
+    cursor: CursorState,
+    grid: CellGridSnapshot,
+    isFull: Boolean,
+    hasBody: Boolean,
+    wasHidden: Boolean,
+  ): String {
+    val canSkipDiff = !isFull && !hasBody
+    return when {
+      !cursor.visible -> {
+        cursorHidden = true
+        if (canSkipDiff && wasHidden) "" else CURSOR_HIDE
+      }
+      canSkipDiff && !cursorHidden && previousCursor == cursor -> ""
+      else -> {
+        cursorHidden = false
+        val row1 = config.originRow.toLong() + cursor.row.coerceIn(0, grid.rows - 1) + 1L
+        val col1 = config.originCol.toLong() + cursor.col.coerceIn(0, grid.columns - 1) + 1L
+        "$CSI$row1;${col1}H$CURSOR_SHOW"
+      }
+    }
   }
 
   private fun emitFullCells(snapshot: CellGridSnapshot): String {
@@ -188,26 +328,43 @@ class KittyFrameEmitter(
     row: Int,
   ) {
     val cols = curr.columns
+    val rows = curr.rows
     val idx = row * cols + col
     val currCell = curr[col, row]
     if (isCoveredEmpty(currCovered, idx, currCell)) return
     val prevCell = prev[col, row]
     if (currCell.isContinuation && hasWideLeader(curr, col, row)) {
-      val lc = col - 1
-      val unchanged =
-        prevCell.isContinuation &&
-          cellSgr(prevCell) == cellSgr(currCell) &&
-          isWireEquivalent(prev[lc, row], curr[lc, row], lc, cols)
-      if (!writer.alreadyCovered(row, col) && !unchanged) writer.emitCell(lc, row, curr[lc, row])
+      emitContinuationDiffCell(writer, prev, curr, col, row)
       return
     }
     if (writer.alreadyCovered(row, col)) return
-    if (
+    val forceClobbered =
+      writer.isClobbered(row, col) && currCell != Cell.EMPTY && !currCell.isContinuation
+    val cellChanged =
       isCoveredEmpty(prevCovered, idx, prevCell) ||
-        !isWireEquivalent(prevCell, currCell, col, cols) ||
-        scaledFootprintCleared(col, row, prev, curr)
-    ) {
+        !isWireEquivalent(prevCell, currCell, col, row, cols, rows)
+    if (forceClobbered || cellChanged || scaledFootprintCleared(col, row, prev, curr)) {
       writer.emitCell(col, row, currCell)
+    }
+  }
+
+  private fun emitContinuationDiffCell(
+    writer: Osc66CellWriter,
+    prev: CellGridSnapshot,
+    curr: CellGridSnapshot,
+    col: Int,
+    row: Int,
+  ) {
+    val lc = col - 1
+    val prevCell = prev[col, row]
+    val currCell = curr[col, row]
+    val sameSgr = sameStyle(prevCell, currCell) || cellSgr(prevCell) == cellSgr(currCell)
+    val unchanged =
+      prevCell.isContinuation &&
+        sameSgr &&
+        isWireEquivalent(prev[lc, row], curr[lc, row], lc, row, curr.columns, curr.rows)
+    if (!writer.alreadyCovered(row, col) && (!unchanged || writer.isClobbered(row, col))) {
+      writer.emitCell(lc, row, curr[lc, row])
     }
   }
 
@@ -221,7 +378,7 @@ class KittyFrameEmitter(
     curr: CellGridSnapshot,
   ): Boolean {
     val cell = curr[col, row]
-    val spec = quantizeCell(cell)
+    val spec = quantizeCell(cell, col, row, curr.columns, curr.rows)
     if (spec.isDefault) return false
     val endCol = minOf(curr.columns, col + effectiveWidth(cell, col, curr.columns) * spec.scale)
     val endRow = minOf(curr.rows, row + spec.scale)
@@ -241,7 +398,7 @@ class KittyFrameEmitter(
     for (row in 0 until rows) {
       for (col in 0 until cols) {
         val cell = snapshot[col, row]
-        val spec = quantizeCell(cell)
+        val spec = quantizeCell(cell, col, row, cols, rows)
         if (!spec.isDefault) {
           val mask = covered ?: BooleanArray(cols * rows).also { covered = it }
           markFootprint(
@@ -278,17 +435,32 @@ class KittyFrameEmitter(
     }
   }
 
-  private fun quantizeCell(cell: Cell): TextSizeSpec =
-    if (cell.isContinuation || cell.textScale.isNormal) TextSizeSpec.NORMAL
-    else KittyTextSizingEncoder.quantize(cell.textScale, config.allowFractionalTextSizing)
+  private fun quantizeCell(cell: Cell, col: Int, row: Int, cols: Int, rows: Int): TextSizeSpec {
+    if (cell.isContinuation || cell.textScale.isNormal) return TextSizeSpec.NORMAL
+    val width = effectiveWidth(cell, col, cols)
+    val spec = KittyTextSizingEncoder.quantize(cell.textScale, config.allowFractionalTextSizing)
+    return when {
+      spec.isDefault -> TextSizeSpec.NORMAL
+      col + width * spec.scale > cols || row + spec.scale > rows -> TextSizeSpec.NORMAL
+      width > 1 -> spec.copy(width = width)
+      else -> spec
+    }
+  }
 
-  private fun isWireEquivalent(prev: Cell, curr: Cell, col: Int, cols: Int): Boolean =
+  private fun isWireEquivalent(
+    prev: Cell,
+    curr: Cell,
+    col: Int,
+    row: Int,
+    cols: Int,
+    rows: Int,
+  ): Boolean =
     !prev.isContinuation &&
       !curr.isContinuation &&
       effectiveWidth(prev, col, cols) == effectiveWidth(curr, col, cols) &&
       resolvedText(prev, col, cols) == resolvedText(curr, col, cols) &&
-      cellSgr(prev) == cellSgr(curr) &&
-      quantizeCell(prev) == quantizeCell(curr)
+      quantizeCell(prev, col, row, cols, rows) == quantizeCell(curr, col, row, cols, rows) &&
+      (sameStyle(prev, curr) || cellSgr(prev) == cellSgr(curr))
 
   private fun cellSgr(cell: Cell): String =
     formatCellSgr(cell, config.ansiLevel, config.extendedUnderlines)
@@ -296,7 +468,7 @@ class KittyFrameEmitter(
   private inner class Osc66CellWriter(
     private val cols: Int,
     private val rows: Int,
-    isDiff: Boolean,
+    private val isDiff: Boolean,
   ) {
     private val sb = StringBuilder()
     private var curRow: Int = if (config.inlineMode) (if (isDiff) rows - 1 else 0) else -1
@@ -304,10 +476,13 @@ class KittyFrameEmitter(
     private var activeSgr: String = SGR_RESET
     private var lastRow: Int = -1
     private var lastEndCol: Int = -1
+    private var clobbered: BooleanArray? = null
     var emittedAny: Boolean = false
       private set
 
     fun alreadyCovered(row: Int, col: Int): Boolean = lastRow == row && lastEndCol > col
+
+    fun isClobbered(row: Int, col: Int): Boolean = clobbered?.get(row * cols + col) == true
 
     fun newInlineRow(row: Int) {
       if (activeSgr != SGR_RESET) {
@@ -328,10 +503,14 @@ class KittyFrameEmitter(
       }
       val width = effectiveWidth(cell, col, cols)
       val text = resolvedText(cell, col, cols)
-      val spec = quantizeCell(cell)
+      val spec = quantizeCell(cell, col, row, cols, rows)
       if (!spec.isDefault) {
         sb.append(KittyTextSizingEncoder.encode(text, spec))
         curCol = if (config.inlineMode) curCol + width.toLong() * spec.scale.toLong() else -1L
+        if (isDiff) {
+          val mask = clobbered ?: BooleanArray(cols * rows).also { clobbered = it }
+          markFootprint(mask, cols, rows, col, row, width * spec.scale, spec.scale)
+        }
       } else {
         sb.append(text)
         curCol += width.toLong()
@@ -426,6 +605,11 @@ private fun underlineSgrParam(style: UnderlineStyle): String =
     UnderlineStyle.DOTTED -> "4:4"
     UnderlineStyle.DASHED -> "4:5"
   }
+
+private fun CellGridSnapshot.isZeroSized(): Boolean = columns == 0 || rows == 0
+
+private fun sameStyle(prev: Cell, curr: Cell): Boolean =
+  prev.fg == curr.fg && prev.bg == curr.bg && prev.attrs == curr.attrs
 
 private fun hasWideLeader(snapshot: CellGridSnapshot, col: Int, row: Int): Boolean =
   col > 0 && snapshot[col - 1, row].let { !it.isContinuation && it.displayWidth == 2 }
