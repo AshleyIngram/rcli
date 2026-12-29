@@ -1,0 +1,204 @@
+package codes.ingram.rcli.conformance.ref
+
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import ee.schimke.composeai.rcplayer.compose.LocalRcAnimationClock
+import ee.schimke.composeai.rcplayer.compose.LocalRcTimeSource
+import ee.schimke.composeai.rcplayer.compose.RcAnimationClock
+import ee.schimke.composeai.rcplayer.compose.RcComposePlayer
+import ee.schimke.composeai.rcplayer.compose.RcPlayerTheme
+import ee.schimke.composeai.rcplayer.compose.RcTypefaceLoader
+import ee.schimke.composeai.rcplayer.protocol.RcDocumentCodec
+import ee.schimke.composeai.rcplayer.runtime.RcTimeSource
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.math.roundToInt
+import org.jetbrains.skia.EncodedImageFormat
+
+/**
+ * Headless JVM reference renderer backed by `yschimke/rc-players` (`rc-player-compose`) over
+ * Compose Desktop's [ImageComposeScene].
+ *
+ * Isolated in `:rcli-conformance-ref` so Compose Multiplatform's Skiko runtime (`0.150.2`) never
+ * collides with `:rcli-kitty`'s Skiko runtime (`0.158.0`). Uses the same dark/light backdrop RGB as
+ * `AnsiToPngRenderer` so transparent `.rc` documents compare cleanly pixel-for-pixel.
+ */
+object CmpReferencePlayerRenderer {
+  const val DEFAULT_EPOCH_MILLIS: Long = 1_700_000_000_000L
+  const val MAX_DIMENSION_PX: Int = 8_192
+  const val MAX_ELAPSED_SECONDS: Float = 300f
+  internal const val DARK_BG_ARGB: Long = 0xFF181A1FL
+  internal const val LIGHT_BG_ARGB: Long = 0xFFFAFAFAL
+  private const val FRAMES_PER_SECOND = 60
+  private const val FRAME_NANOS = 16_666_667L
+  private val TSV_UNSAFE_WHITESPACE: Regex = Regex("[\\r\\n\\t]+")
+
+  /** Renders [bytes] at [widthPx] × [heightPx] to deterministic PNG bytes. */
+  fun renderToPng(
+    bytes: ByteArray,
+    widthPx: Int,
+    heightPx: Int,
+    density: Float = 1f,
+    darkTheme: Boolean = true,
+    initialEpochMillis: Long = DEFAULT_EPOCH_MILLIS,
+    elapsedSeconds: Float = 0f,
+  ): ByteArray {
+    require(bytes.isNotEmpty()) { "Document bytes must not be empty" }
+    require(widthPx in 1..MAX_DIMENSION_PX) {
+      "widthPx must be in 1..$MAX_DIMENSION_PX, was $widthPx"
+    }
+    require(heightPx in 1..MAX_DIMENSION_PX) {
+      "heightPx must be in 1..$MAX_DIMENSION_PX, was $heightPx"
+    }
+    require(density.isFinite() && density > 0f) { "density must be finite and > 0, was $density" }
+    require(elapsedSeconds.isFinite() && elapsedSeconds in 0f..MAX_ELAPSED_SECONDS) {
+      "elapsedSeconds must be in 0..$MAX_ELAPSED_SECONDS, was $elapsedSeconds"
+    }
+
+    val document = RcDocumentCodec.decode(bytes)
+    val playerTheme = if (darkTheme) RcPlayerTheme.Dark else RcPlayerTheme.Light
+    val backdropColor = Color(if (darkTheme) DARK_BG_ARGB else LIGHT_BG_ARGB)
+    val elapsed = mutableFloatStateOf(0f)
+    val clock = RcAnimationClock { elapsed.floatValue }
+    val timeSource =
+      object : RcTimeSource by RcTimeSource.System {
+        override fun currentTimeMillis(): Long = initialEpochMillis
+      }
+
+    val fixedSizeModifier =
+      Modifier.drawBehind { drawRect(backdropColor) }
+        .layout { measurable, _ ->
+          val placeable = measurable.measure(Constraints.fixed(widthPx, heightPx))
+          layout(widthPx, heightPx) { placeable.place(0, 0) }
+        }
+
+    val scene =
+      ImageComposeScene(width = widthPx, height = heightPx, density = Density(density)) {
+        CompositionLocalProvider(
+          LocalRcAnimationClock provides clock,
+          LocalRcTimeSource provides timeSource,
+        ) {
+          RcComposePlayer(
+            document = document,
+            modifier = fixedSizeModifier,
+            theme = playerTheme,
+            typefaces = RcTypefaceLoader.Default,
+          )
+        }
+      }
+    return try {
+      scene.render(0L).close()
+      val frames = (elapsedSeconds * FRAMES_PER_SECOND).roundToInt().coerceAtLeast(1)
+      for (frame in 1 until frames) {
+        elapsed.floatValue = frame.toFloat() / FRAMES_PER_SECOND
+        Snapshot.sendApplyNotifications()
+        scene.render(frame * FRAME_NANOS).close()
+      }
+      elapsed.floatValue = elapsedSeconds
+      Snapshot.sendApplyNotifications()
+      scene.render(frames * FRAME_NANOS).use { image ->
+        val data =
+          requireNotNull(image.encodeToData(EncodedImageFormat.PNG)) { "PNG encoding failed" }
+        data.use { it.bytes }
+      }
+    } finally {
+      scene.close()
+    }
+  }
+
+  /**
+   * Executes a TSV batch manifest (rendered at `density = 1f`) where each non-blank line has 8
+   * tab-separated fields: `id`, `inRcPath`, `outPngPath`, `widthPx`, `heightPx`, `theme`
+   * (`dark`|`light`), `epochMillis`, and `elapsedSeconds`. Writes per-job status lines (`id\tOK` or
+   * `id\tERR\tmessage`) to [resultsFile].
+   */
+  fun runBatch(jobsFile: Path, resultsFile: Path) {
+    require(Files.isRegularFile(jobsFile)) { "Batch jobs file not found: $jobsFile" }
+    val lines = Files.readAllLines(jobsFile, Charsets.UTF_8).filter { it.isNotBlank() }
+    val outcomes = lines.map { line ->
+      val cols = line.split('\t')
+      require(cols.size == 8) { "Expected 8 TSV columns in batch manifest, got ${cols.size}" }
+      val id = cols[0]
+      val outcome = runNonFatal {
+        val bytes = Files.readAllBytes(Path.of(cols[1]))
+        val outPng = Path.of(cols[2])
+        val png =
+          renderToPng(
+            bytes = bytes,
+            widthPx = cols[3].toInt(),
+            heightPx = cols[4].toInt(),
+            darkTheme = parseDarkTheme(cols[5]),
+            initialEpochMillis = cols[6].toLong(),
+            elapsedSeconds = cols[7].toFloat(),
+          )
+        outPng.parent?.let(Files::createDirectories)
+        Files.write(outPng, png)
+      }
+      outcome.fold(
+        onSuccess = { "$id\tOK" },
+        onFailure = { error ->
+          val rawMsg = error.message ?: error::class.simpleName ?: "error"
+          val safeMsg = rawMsg.replace(TSV_UNSAFE_WHITESPACE, " ").trim()
+          "$id\tERR\t$safeMsg"
+        },
+      )
+    }
+    resultsFile.parent?.let(Files::createDirectories)
+    val content = if (outcomes.isEmpty()) "" else outcomes.joinToString("\n", postfix = "\n")
+    Files.writeString(resultsFile, content, Charsets.UTF_8)
+  }
+}
+
+private fun parseDarkTheme(raw: String): Boolean =
+  when (raw.lowercase()) {
+    "dark" -> true
+    "light" -> false
+    else -> throw IllegalArgumentException("theme must be 'dark' or 'light', was '$raw'")
+  }
+
+private inline fun <T> runNonFatal(block: () -> T): Result<T> =
+  runCatching(block).onFailure { error -> if (error is Error) throw error }
+
+/**
+ * CLI entrypoint invoked by `:rcli-conformance` as an isolated JVM subprocess (renders at `density
+ * = 1f`).
+ */
+fun main(args: Array<String>) {
+  require(args.isNotEmpty()) {
+    "Usage: single <inRc> <outPng> <widthPx> <heightPx> <dark|light> <epochMillis> [seconds] | " +
+      "batch <jobsTsv> <resultsTsv>"
+  }
+  when (args[0]) {
+    "single" -> {
+      require(args.size in 7..8) {
+        "Usage: single <inRc> <outPng> <widthPx> <heightPx> <dark|light> <epochMillis> [seconds]"
+      }
+      val bytes = Files.readAllBytes(Path.of(args[1]))
+      val outPng = Path.of(args[2])
+      val png =
+        CmpReferencePlayerRenderer.renderToPng(
+          bytes = bytes,
+          widthPx = args[3].toInt(),
+          heightPx = args[4].toInt(),
+          darkTheme = parseDarkTheme(args[5]),
+          initialEpochMillis = args[6].toLong(),
+          elapsedSeconds = args.getOrNull(7)?.toFloat() ?: 0f,
+        )
+      outPng.parent?.let(Files::createDirectories)
+      Files.write(outPng, png)
+    }
+    "batch" -> {
+      require(args.size == 3) { "Usage: batch <jobsTsv> <resultsTsv>" }
+      CmpReferencePlayerRenderer.runBatch(Path.of(args[1]), Path.of(args[2]))
+    }
+    else -> throw IllegalArgumentException("Unknown command: ${args[0]}")
+  }
+}

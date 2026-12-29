@@ -25,4 +25,5 @@ include(
   ":rcli-app",
   ":rcli-demos",
   ":rcli-conformance",
+  ":rcli-conformance-ref",
 )
