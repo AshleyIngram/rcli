@@ -469,6 +469,85 @@ class TerminalSessionTest {
     assertThat(backend.isRawMode).isFalse()
     assertThat(backend.writtenText()).contains("\u001B[0m\u001B[?25h\u001B[?1049l")
   }
+
+  @Test
+  fun run_shutdownHookInvokedWhileActive_emitsVtExitSequenceOnceAndDoesNotDoubleEmitOnTeardown() =
+    runBlocking {
+      val registered = mutableListOf<Thread>()
+      val unregistered = mutableListOf<Thread>()
+      val registry =
+        object : ShutdownHookRegistry {
+          override fun register(hook: Thread) {
+            registered.add(hook)
+          }
+
+          override fun unregister(hook: Thread): Boolean {
+            unregistered.add(hook)
+            return true
+          }
+        }
+      val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4))
+      val session =
+        TerminalSession(
+          backend = backend,
+          config = noProbeConfig(),
+          clock = RemoteClock.SYSTEM,
+          bitmapLoader = DefaultBitmapLoader,
+          pollDispatcher = Dispatchers.IO,
+          clockNanos = System::nanoTime,
+          shutdownHookRegistry = registry,
+        )
+      var hookRan = false
+      backend.onWrite = { bytes ->
+        if (!hookRan && bytes.toString(StandardCharsets.UTF_8).contains("LIVE")) {
+          hookRan = true
+          // Simulate unclean JVM shutdown hook firing before teardownAfterRun completes.
+          registered.single().run()
+          session.requestExit()
+        }
+      }
+
+      session.use { it.run(encodeTextDocument("LIVE")) }
+
+      val out = backend.writtenText()
+      val mouseOff = "\u001B[?1006l\u001B[?1002l\u001B[?1000l"
+      val altScreenOff = "\u001B[0m\u001B[?25h\u001B[?1049l"
+      assertThat(hookRan).isTrue()
+      assertThat(registered).hasSize(1)
+      assertThat(unregistered).containsExactly(registered.single())
+      assertThat(out.windowed(mouseOff.length).count { it == mouseOff }).isEqualTo(1)
+      assertThat(out.windowed(altScreenOff.length).count { it == altScreenOff }).isEqualTo(1)
+    }
+
+  @Test
+  fun run_normalExit_unregistersVtShutdownHookWithoutLeaking() = runBlocking {
+    val activeHooks = mutableSetOf<Thread>()
+    val registry =
+      object : ShutdownHookRegistry {
+        override fun register(hook: Thread) {
+          activeHooks.add(hook)
+        }
+
+        override fun unregister(hook: Thread): Boolean = activeHooks.remove(hook)
+      }
+    val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4)).apply { pushEof() }
+    val session =
+      TerminalSession(
+        backend = backend,
+        config = noProbeConfig(protocol = noProbeProtocol(exitOnInterrupt = false)),
+        clock = RemoteClock.SYSTEM,
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+        clockNanos = System::nanoTime,
+        shutdownHookRegistry = registry,
+      )
+
+    session.use { it.run(encodeTextDocument("CLEAN")) }
+
+    assertThat(activeHooks).isEmpty()
+    assertThat(backend.writtenText()).contains("\u001B[?1006l\u001B[?1002l\u001B[?1000l")
+    assertThat(backend.writtenText()).contains("\u001B[0m\u001B[?25h\u001B[?1049l")
+  }
 }
 
 class TerminalSessionMutationTest {

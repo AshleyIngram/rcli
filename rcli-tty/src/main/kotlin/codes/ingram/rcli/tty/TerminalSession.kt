@@ -38,6 +38,7 @@ internal constructor(
   private val bitmapLoader: BitmapLoader,
   private val pollDispatcher: CoroutineDispatcher,
   private val clockNanos: () -> Long,
+  private val shutdownHookRegistry: ShutdownHookRegistry? = ShutdownHookRegistry.JvmRuntime,
 ) : AutoCloseable {
 
   constructor(
@@ -46,7 +47,15 @@ internal constructor(
     clock: RemoteClock = RemoteClock.SYSTEM,
     bitmapLoader: BitmapLoader = DefaultBitmapLoader,
     pollDispatcher: CoroutineDispatcher = Dispatchers.IO,
-  ) : this(backend, config, clock, bitmapLoader, pollDispatcher, System::nanoTime)
+  ) : this(
+    backend,
+    config,
+    clock,
+    bitmapLoader,
+    pollDispatcher,
+    System::nanoTime,
+    ShutdownHookRegistry.JvmRuntime,
+  )
 
   private val stateLock = ReentrantLock()
   private val running = AtomicBoolean(false)
@@ -78,6 +87,7 @@ internal constructor(
   private var pendingGraphicsClear: Boolean = false
   private var stateGeneration: Long = 0L
   private var enteredModes: EnteredTerminalModes? = null
+  private var shutdownHook: Thread? = null
   private var enteredRawMode: Boolean = false
   private var activeRouter: InputRouter? = null
 
@@ -260,7 +270,12 @@ internal constructor(
         val modes =
           TerminalSessionVt.resolveModes(config.mode, currentCapabilities, config.protocol)
         val enterSeq = TerminalSessionVt.buildEnterSequence(modes)
-        enteredModes = modes
+        val hook =
+          registerShutdownHook(shutdownHookRegistry) { exitModesSafely(ignoreErrors = true) }
+        stateLock.withLock {
+          enteredModes = modes
+          shutdownHook = hook
+        }
         if (enterSeq.isNotEmpty()) {
           backend.write(enterSeq)
           backend.flush()
@@ -520,7 +535,11 @@ internal constructor(
     try {
       runAll(
         listOf(
-          ::exitModesSafely,
+          { exitModesSafely(ignoreErrors = false) },
+          {
+            val hook = stateLock.withLock { shutdownHook.also { shutdownHook = null } }
+            unregisterShutdownHook(shutdownHookRegistry, hook)
+          },
           {
             val router = activeRouter
             activeRouter = null
@@ -545,17 +564,21 @@ internal constructor(
     }
   }
 
-  private fun exitModesSafely() {
-    val modes = enteredModes ?: return
-    enteredModes = null
-    if (backend.isClosed) return
+  private fun exitModesSafely(ignoreErrors: Boolean) {
     val exitSeq = stateLock.withLock {
+      val modes = enteredModes ?: return
+      enteredModes = null
       val clearKitty = profile.capabilities.inlineGraphics && capabilities.kittyGraphics
       TerminalSessionVt.buildExitSequence(modes, config.mode, inlineDrawnRows, clearKitty)
     }
-    if (exitSeq.isNotEmpty()) {
+    if (backend.isClosed || exitSeq.isEmpty()) return
+    try {
       backend.write(exitSeq)
       backend.flush()
+    } catch (e: IOException) {
+      if (!ignoreErrors) throw e
+    } catch (e: IllegalStateException) {
+      if (!ignoreErrors) throw e
     }
   }
 
@@ -575,4 +598,22 @@ internal constructor(
   companion object {
     private val TEXT_INPUT_PROBE: TerminalInputEvent.Key = TerminalInputEvent.Key(KeyCode.PageUp)
   }
+}
+
+private fun registerShutdownHook(registry: ShutdownHookRegistry?, action: () -> Unit): Thread? {
+  if (registry == null) return null
+  val hook = Thread(action, "rcli-vt-shutdown")
+  return try {
+    registry.register(hook)
+    hook
+  } catch (_: IllegalStateException) {
+    null
+  }
+}
+
+private fun unregisterShutdownHook(registry: ShutdownHookRegistry?, hook: Thread?) {
+  if (registry == null || hook == null) return
+  try {
+    registry.unregister(hook)
+  } catch (_: IllegalStateException) {}
 }
