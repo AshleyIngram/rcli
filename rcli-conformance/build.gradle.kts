@@ -7,6 +7,11 @@ plugins {
 
 val skikoRuntimeCoordinate: String by rootProject.extra
 
+val cmpRefRuntime by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+}
+
 dependencies {
   implementation(project(":rcli-core"))
   implementation(project(":rcli-ansi"))
@@ -19,6 +24,7 @@ dependencies {
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.skiko.awt)
   runtimeOnly(skikoRuntimeCoordinate)
+  cmpRefRuntime(project(":rcli-conformance-ref"))
 
   testImplementation(libs.kotlinx.coroutines.test)
 }
@@ -46,12 +52,14 @@ val upstreamCorpusCommitProvider = providers.gradleProperty("upstreamCorpusCommi
 val upstreamCorpusDir = layout.buildDirectory.dir("upstream-corpus")
 
 tasks.withType<Test>().configureEach {
+  inputs.files(cmpRefRuntime)
   jvmArgumentProviders.add(
     CommandLineArgumentProvider {
       listOf(
         "-Drcli.expectedRemoteComposeVersion=${remoteComposeVersionProvider.get()}",
         "-Drcli.fullCorpus=${fullCorpusProvider.get()}",
         "-Drcli.upstreamCorpusDir=${upstreamCorpusDir.get().asFile.absolutePath}",
+        "-Drcli.cmpRefClasspath=${cmpRefRuntime.asPath}",
       )
     },
   )
@@ -162,12 +170,13 @@ tasks.register<JavaExec>("generateCorpusGallery") {
   group = "verification"
   description =
     "Renders every curated (or fetched upstream with -PfullCorpus=true) .rc fixture " +
-      "side-by-side across Standard ANSI, Kitty Hybrid, Kitty wire composite, and 3-panel diff PNGs."
+      "side-by-side across CMP Reference, Kitty Hybrid, Standard ANSI, and 3-panel diff PNGs."
   mustRunAfter(fetchUpstreamCorpus)
   classpath = sourceSets.main.get().runtimeClasspath
   mainClass.set("codes.ingram.rcli.conformance.report.ConformanceMainKt")
   inputs.property("fullCorpus", fullCorpusProvider)
   inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
+  inputs.files(cmpRefRuntime)
   inputs
     .files(
       fullCorpusProvider.map { enabled ->
@@ -176,6 +185,9 @@ tasks.register<JavaExec>("generateCorpusGallery") {
     )
     .optional()
   outputs.dir(corpusGalleryDir)
+  jvmArgumentProviders.add(
+    CommandLineArgumentProvider { listOf("-Drcli.cmpRefClasspath=${cmpRefRuntime.asPath}") },
+  )
   argumentProviders.add(
     CommandLineArgumentProvider {
       listOf(
