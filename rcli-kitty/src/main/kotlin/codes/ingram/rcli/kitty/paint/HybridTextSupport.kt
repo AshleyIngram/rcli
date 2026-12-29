@@ -74,7 +74,6 @@ internal data class ScaledTextStyle(
  */
 internal object HybridTextSupport {
   const val MAX_NATIVE_TEXT_SCALE: Float = 7.5f
-  const val CIRCLE_TEMP_PATH_ID: Int = Int.MIN_VALUE
 
   private const val BOLD_WEIGHT_THRESHOLD: Int = 600
   private const val ALPHA_SHIFT: Int = 24

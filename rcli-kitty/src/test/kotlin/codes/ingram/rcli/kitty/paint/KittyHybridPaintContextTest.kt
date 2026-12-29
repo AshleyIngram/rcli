@@ -980,3 +980,66 @@ class KittyHybridPaintContextEdgeCaseTest {
     assertFailsWith<IllegalStateException> { ctx.reset() }
   }
 }
+
+class KittyHybridPaintContextPathLifecycleTest {
+  @Test
+  fun reset_derivedPathAbsentFromRemoteContext_evictsFromPathRegistry() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadPathData(10, 0, rectPathData(0f, 0f, 24f, 32f))
+    remote.loadPathData(20, 0, rectPathData(24f, 0f, 48f, 32f))
+    ctx.use {
+      applySolidColor(it, 0xFFFF6600.toInt())
+      it.combinePath(99, 10, 20, PathCombine.OP_UNION)
+      it.drawPath(99, 0f, 1f)
+      it.endFrame()
+      assertEquals(1, surface.buildFrame().graphicsLayers.size)
+
+      surface.reset()
+      it.reset()
+      assertFalse(it.compositor.paths.contains(99))
+      applySolidColor(it, 0xFFFF6600.toInt())
+      it.drawPath(99, 0f, 1f)
+      it.endFrame()
+    }
+    assertTrue(surface.buildFrame().graphicsLayers.isEmpty())
+  }
+
+  @Test
+  fun drawTextOnCircle_followedByResetAndDrawPathMinValue_emitsZeroLayers() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadText(1, "Arc")
+    ctx.use {
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 16f)
+      it.drawTextOnCircle(1, 60f, 60f, 30f, 0f, 0f, 0, 0)
+      it.endFrame()
+      assertFalse(it.compositor.paths.contains(Int.MIN_VALUE))
+
+      surface.reset()
+      it.reset()
+      applySolidColor(it, 0xFFFFFFFF.toInt())
+      it.drawPath(Int.MIN_VALUE, 0f, 1f)
+      it.endFrame()
+    }
+    assertTrue(surface.buildFrame().graphicsLayers.isEmpty())
+  }
+
+  @Test
+  fun drawTextOnCircle_withDerivedPathAtMinValue_preservesDerivedPathPixels() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadText(1, "Arc")
+    remote.loadPathData(10, 0, rectPathData(0f, 0f, 24f, 16f))
+    remote.loadPathData(20, 0, rectPathData(24f, 0f, 48f, 16f))
+    ctx.use {
+      applySolidColor(it, 0xFF00CC44.toInt(), textSize = 16f)
+      it.combinePath(Int.MIN_VALUE, 10, 20, PathCombine.OP_UNION)
+      it.drawTextOnCircle(1, 100f, 100f, 24f, 0f, 0f, 0, 0)
+      it.drawPath(Int.MIN_VALUE, 0f, 1f)
+      it.endFrame()
+      assertTrue(it.compositor.paths.contains(Int.MIN_VALUE))
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    val lx = layer.bounds.left * 8
+    val ly = layer.bounds.top * 16
+    assertEquals(0xFF, pixelAt(layer, 36 - lx, 8 - ly)[3])
+  }
+}

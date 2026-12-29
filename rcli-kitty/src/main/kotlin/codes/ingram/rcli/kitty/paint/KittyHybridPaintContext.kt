@@ -24,6 +24,7 @@ import codes.ingram.rcli.kitty.raster.Mesh2D
 import codes.ingram.rcli.kitty.raster.PixelRect
 import codes.ingram.rcli.kitty.raster.SkikoCanvasBackend
 import codes.ingram.rcli.kitty.raster.allFinite
+import codes.ingram.rcli.kitty.raster.buildPathFromData
 import codes.ingram.rcli.kitty.raster.drawArc
 import codes.ingram.rcli.kitty.raster.drawBitmap
 import codes.ingram.rcli.kitty.raster.drawCircle
@@ -101,7 +102,14 @@ class KittyHybridPaintContext(
     glFrames.clear()
     currentMatrix = Matrix2D.IDENTITY
     paintStack.reset()
-    syncedPaths.entries.removeIf { it.value.isDerived }
+    val derivedIterator = syncedPaths.entries.iterator()
+    while (derivedIterator.hasNext()) {
+      val entry = derivedIterator.next()
+      if (entry.value.isDerived) {
+        compositor.paths.remove(entry.key)
+        derivedIterator.remove()
+      }
+    }
     compositor.reset()
   }
 
@@ -587,23 +595,16 @@ class KittyHybridPaintContext(
     compositor.checkNotClosed()
     val text = getText(textId)?.takeIf { it.isNotEmpty() } ?: return
     if (!allFinite(centerX, centerY, radius, startAngle, warpRadiusOffset) || radius <= 0f) return
-    val pathData = buildCircleArcPathData(centerX, centerY, radius, startAngle)
-    if (!compositor.paths.put(HybridTextSupport.CIRCLE_TEMP_PATH_ID, pathData)) return
-    syncedPaths.remove(HybridTextSupport.CIRCLE_TEMP_PATH_ID)
     val paint = paintStack.current
     val fontBytes = resolveFontBytes(paint)
     val pad = abs(warpRadiusOffset) + safeTextSize(paint, metrics) + strokePad(paint)
+    val pathData = buildCircleArcPathData(centerX, centerY, radius, startAngle)
     val b =
       mapDrawBounds(centerX - radius, centerY - radius, centerX + radius, centerY + radius, pad)
-    drawVector(b, paint) {
-      it.drawTextOnPath(
-        text,
-        HybridTextSupport.CIRCLE_TEMP_PATH_ID,
-        0f,
-        warpRadiusOffset,
-        paint,
-        fontBytes,
-      )
+    drawVector(b, paint) { backend ->
+      buildPathFromData(pathData)?.use { circlePath ->
+        backend.drawTextOnPath(text, circlePath, 0f, warpRadiusOffset, paint, fontBytes)
+      }
     }
   }
 
