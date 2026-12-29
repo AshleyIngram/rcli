@@ -1105,4 +1105,44 @@ class KittyHybridPaintContextPathLifecycleTest {
     assertEquals(1, layers.size)
     assertEquals(HybridLayerCompositor.FOREGROUND_Z_INDEX, layers.single().zIndex)
   }
+
+  @Test
+  fun drawRect_subPixelStrokedHairline_isNotDropped() {
+    val (_, surface, ctx) = newFixture()
+    ctx.use {
+      val hairlinePaint = PaintBundle()
+      hairlinePaint.setColor(0xFF38BDF8.toInt())
+      hairlinePaint.setStyle(PaintBundle.STYLE_STROKE)
+      hairlinePaint.setStrokeWidth(1f)
+      it.replacePaint(hairlinePaint)
+      it.drawRect(8f, 32f, 120f, 32.25f)
+      it.endFrame()
+    }
+    val layers = surface.buildFrame().graphicsLayers
+    assertEquals(1, layers.size)
+    assertTrue(hasAnyOpaquePixel(layers.single()))
+  }
+
+  @Test
+  fun drawRoundRect_scaledThinStrokeIntrudingIntoHeaderText_promotesToForegroundPlane() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadText(1, "Header")
+    ctx.use {
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 16f)
+      it.drawTextRun(1, 0, -1, 0, 0, 0f, 16f, false)
+
+      val borderPaint = PaintBundle()
+      borderPaint.setColor(0xFF38BDF8.toInt())
+      borderPaint.setStyle(PaintBundle.STYLE_STROKE)
+      borderPaint.setStrokeWidth(2f)
+      it.replacePaint(borderPaint)
+      // Scale 5x -> 2f local stroke becomes 10px device stroke, intruding into row 0 header text.
+      it.matrixScale(5f, 5f, 0f, 16f)
+      it.drawRoundRect(0f, 16f, 32f, 32f, 1f, 1f)
+      it.endFrame()
+    }
+    val layers = surface.buildFrame().graphicsLayers
+    assertEquals(1, layers.size)
+    assertEquals(HybridLayerCompositor.FOREGROUND_Z_INDEX, layers.single().zIndex)
+  }
 }

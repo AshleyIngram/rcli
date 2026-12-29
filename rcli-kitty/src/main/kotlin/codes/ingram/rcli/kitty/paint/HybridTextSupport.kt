@@ -549,36 +549,80 @@ internal fun computeStrokePad(
   return (stroke + effect).coerceAtMost(MAX_DIRTY_PAD).toFloat()
 }
 
-private const val BORDER_STROKE_TOLERANCE: Float = 2f
+private const val BORDER_STROKE_TOLERANCE_PX: Float = 2f
 
 /**
- * Computes conservative local-space padding for z-plane selection on closed shapes. Thin strokes
- * (`<= 2px`, e.g. container borders sitting on a cell boundary) do not expand into adjacent sibling
- * text rows, while thicker strokes and path effects still trigger foreground promotion when they
- * intrude into neighboring text cells.
+ * Computes conservative local-space padding for z-plane selection on stroked shapes. Thin
+ * device-space strokes (`<= 2px`, e.g. container borders sitting on a cell boundary) do not expand
+ * into adjacent sibling text rows, while thicker strokes (including miter/cap extensions), scaled
+ * strokes, and path effects still trigger foreground promotion when they intrude into neighboring
+ * text cells.
  */
 internal fun computePlaneStrokePad(
   paint: PaintState,
   pathResolver: (Int) -> Path? = { null },
   matrix: Matrix2D = Matrix2D.IDENTITY,
 ): Float {
+  val maxAxisScale =
+    max(
+      kotlin.math.hypot(matrix.m00.toDouble(), matrix.m10.toDouble()),
+      kotlin.math.hypot(matrix.m01.toDouble(), matrix.m11.toDouble()),
+    )
   val stroke =
     if (paint.style == PaintBundle.STYLE_FILL) {
       0.0
     } else {
       val strokeW = if (paint.strokeWidth.isFinite()) max(0f, paint.strokeWidth) else 0f
-      if (strokeW <= BORDER_STROKE_TOLERANCE) {
+      val deviceStrokeW = strokeW.toDouble() * maxAxisScale
+      if (deviceStrokeW <= BORDER_STROKE_TOLERANCE_PX.toDouble()) {
         0.0
       } else {
         val miter = if (paint.strokeMiter.isFinite()) max(1f, paint.strokeMiter) else 1f
         val capFactor = if (paint.strokeCap == STROKE_CAP_SQUARE) SQRT_2 else 1f
-        (strokeW - BORDER_STROKE_TOLERANCE).toDouble() * max(miter, capFactor).toDouble() * 0.5
+        val halfExtent = strokeW.toDouble() * max(miter, capFactor).toDouble() * 0.5
+        val toleranceLocal =
+          if (maxAxisScale > 0.0) (BORDER_STROKE_TOLERANCE_PX * 0.5) / maxAxisScale else 0.0
+        max(0.0, halfExtent - toleranceLocal)
       }
     }
   val effect =
     pathEffectPad(paint.pathEffect, pathResolver, effectiveDeviceScale(matrix.toMatrix33()))
       .toDouble()
   return (stroke + effect).coerceAtMost(MAX_DIRTY_PAD).toFloat()
+}
+
+@Suppress("LongParameterList") // Internal shape-bounds helper grouping geometry and paint state.
+internal fun mapShapeCullAndPlaneBounds(
+  matrix: Matrix2D,
+  metrics: TerminalMetrics,
+  l: Float,
+  t: Float,
+  r: Float,
+  b: Float,
+  paint: PaintState,
+  pathResolver: (Int) -> Path?,
+): Pair<CellRect, CellRect> {
+  val cull =
+    HybridTextSupport.mapLocalBoundsToCells(
+      matrix,
+      metrics,
+      l,
+      t,
+      r,
+      b,
+      computeStrokePad(paint, false, pathResolver, matrix),
+    )
+  val plane =
+    HybridTextSupport.mapLocalBoundsToCells(
+      matrix,
+      metrics,
+      l,
+      t,
+      r,
+      b,
+      computePlaneStrokePad(paint, pathResolver, matrix),
+    )
+  return cull to if (plane.isEmpty) cull else plane
 }
 
 internal fun computeMeshBoundsCells(
