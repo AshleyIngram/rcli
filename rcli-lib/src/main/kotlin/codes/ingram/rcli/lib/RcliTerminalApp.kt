@@ -166,6 +166,7 @@ internal constructor(
 
   private var activeSession: TerminalSession? = null
   @Volatile private var activeWrappedEmitter: OnceCloseableEmitter? = null
+  @Volatile private var activeExplicitRenderer: TerminalRenderer? = null
   private var inFlightStagedEmitter: TerminalFrameEmitter? = null
   private var lastCapabilities: TerminalCapabilities? = null
   private var lastMetrics: TerminalMetrics? = null
@@ -241,7 +242,9 @@ internal constructor(
           pendingProfileSwap = PendingProfileSwap(profile, emitter, targetFps)
         }
       }) {
-        it.swapProfile(profile, resolveLiveEmitter(emitter), targetFps)
+        val liveEmitter = resolveLiveEmitter(emitter)
+        val next = toRenderer(profile, liveEmitter, targetFps)
+        it.swapProfile(profile, liveEmitter, targetFps).also { activeExplicitRenderer = next }
       }
     (replacedStagedEmitter as? AutoCloseable)?.close()
     return report
@@ -292,10 +295,12 @@ internal constructor(
       AutoCloseable { if (!swapInstalled) (staged.profileSwap?.emitter as? AutoCloseable)?.close() }
         .use {
           var initialEmitter: TerminalFrameEmitter? = null
+          activeExplicitRenderer =
+            staged.profileSwap?.let { toRenderer(it.profile, it.emitter, it.targetFps) }
           val sessionConfig =
             TerminalSessionConfig(
               mode = config.mode,
-              rendererFactory = createRendererFactory(staged.profileSwap) { initialEmitter = it },
+              rendererFactory = createRendererFactory { initialEmitter = it },
               capabilities = config.capabilities,
               initialTheme = staged.theme ?: config.initialTheme,
               targetFpsOverride = config.targetFpsOverride,
@@ -317,6 +322,7 @@ internal constructor(
         }
       currentCoroutineContext().ensureActive()
     } finally {
+      activeExplicitRenderer = null
       stateLock.withLock {
         val inFlight = inFlightStagedEmitter
         if (inFlight != null && pendingProfileSwap?.emitter === inFlight) pendingProfileSwap = null
@@ -398,6 +404,7 @@ internal constructor(
                   val nextEmitter: TerminalFrameEmitter = guardedSwapEmitter ?: swap.emitter
                   activeWrappedEmitter = guardedSwapEmitter
                   liveSession.swapProfile(swap.profile, nextEmitter, swap.targetFps)
+                  activeExplicitRenderer = toRenderer(swap.profile, nextEmitter, swap.targetFps)
                   lateSwapInstalled = true
                 }
               }
@@ -417,7 +424,10 @@ internal constructor(
         lastProfile = finalProfile
         activeSession = null
       }
-      sessionUseLock.writeLock().withLock { activeWrappedEmitter = null }
+      sessionUseLock.writeLock().withLock {
+        activeWrappedEmitter = null
+        activeExplicitRenderer = null
+      }
     }
   }
 
@@ -452,23 +462,17 @@ internal constructor(
     }
 
   private fun createRendererFactory(
-    swap: PendingProfileSwap?,
     onEmitterCreated: (TerminalFrameEmitter) -> Unit,
-  ): TerminalRendererFactory {
-    val base =
-      swap?.let {
-        TerminalRendererFactory.fixed(
-          it.profile,
-          it.emitter,
-          it.targetFps ?: TerminalRenderer.defaultTargetFpsFor(it.profile),
-        )
-      } ?: config.rendererFactory
-    return TerminalRendererFactory { caps, mode ->
-      val r = base.create(caps, mode)
-      val emitter = resolveLiveEmitter(r.emitter).also(onEmitterCreated)
-      if (emitter === r.emitter) r else TerminalRenderer(r.profile, emitter, r.targetFps)
-    }
+  ): TerminalRendererFactory = TerminalRendererFactory { caps, mode ->
+    activeExplicitRenderer?.also { onEmitterCreated(it.emitter) }
+      ?: config.rendererFactory.create(caps, mode).let { r ->
+        val emitter = resolveLiveEmitter(r.emitter).also(onEmitterCreated)
+        if (emitter === r.emitter) r else TerminalRenderer(r.profile, emitter, r.targetFps)
+      }
   }
+
+  private fun toRenderer(profile: TerminalProfile, emitter: TerminalFrameEmitter, fps: Int?) =
+    TerminalRenderer(profile, emitter, fps ?: TerminalRenderer.defaultTargetFpsFor(profile))
 
   private fun resolveLiveEmitter(emitter: TerminalFrameEmitter): TerminalFrameEmitter =
     activeWrappedEmitter?.takeIf { !it.isClosed() && emitter === it.delegate } ?: emitter

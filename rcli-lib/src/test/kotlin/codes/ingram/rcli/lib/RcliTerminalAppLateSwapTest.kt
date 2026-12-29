@@ -1,7 +1,11 @@
 package codes.ingram.rcli.lib
 
 import codes.ingram.rcli.ansi.StandardTerminalProfile
+import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
 import codes.ingram.rcli.core.context.DefaultBitmapLoader
+import codes.ingram.rcli.core.profile.AnsiLevel
+import codes.ingram.rcli.core.surface.TerminalFrame
+import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.tty.TerminalProtocolOptions
 import codes.ingram.rcli.tty.TerminalSize
 import codes.ingram.rcli.tty.TestTerminalBackend
@@ -58,7 +62,7 @@ class RcliTerminalAppLateSwapTest {
   }
 
   @Test
-  fun run_lateSwapThenProbeReturnsSameEmitter_keepsEmitterOpenUntilExit() = runTimed {
+  fun run_lateSwapThenProbeCompletes_preservesLateProfileAndKeepsEmitterOpen() = runTimed {
     val initialProfile = NamedProfile("initial-profile", StandardTerminalProfile())
     val lateProfile = NamedProfile("late-profile", StandardTerminalProfile())
     val probedProfile = NamedProfile("probed-profile", StandardTerminalProfile())
@@ -116,11 +120,118 @@ class RcliTerminalAppLateSwapTest {
     app.use { it.run(initialDocument = encodeGreetingDocument("ProbeSameEmitter")) }
 
     assertThat(probeTriggered.get()).isTrue()
-    assertThat(factoryCalls.get()).isEqualTo(2)
+    assertThat(factoryCalls.get()).isEqualTo(1)
     assertThat(closeCountWhileRunning.get()).isEqualTo(0)
-    assertThat(app.currentProfile?.id).isEqualTo("probed-profile")
+    assertThat(app.currentProfile?.id).isEqualTo("late-profile")
     assertThat(initialEmitter.closeCount.get()).isEqualTo(1)
     assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun swapProfile_liveSwapDuringCapabilityProbe_preservesNewProfileAndAvoidsEmitAfterClose() =
+    runTimed {
+      val p1 = NamedProfile("p1", StandardTerminalProfile())
+      val p2 = NamedProfile("p2", StandardTerminalProfile())
+      val e1 = ProbeGuardEmitter(marker = "[E1]")
+      val e2 = ProbeGuardEmitter(marker = "[E2]")
+      val probeTriggered = AtomicBoolean(false)
+      val closeCountWhileRunning = AtomicInteger(-1)
+      val backend =
+        TestTerminalBackend(
+          initialSize = TerminalSize(40, 8),
+          env = mapOf("COLORTERM" to "truecolor"),
+        )
+      lateinit var app: RcliTerminalApp
+      backend.autoResponder = { bytes ->
+        if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+          probeTriggered.set(true)
+          app.swapProfile(p2, e2, targetFps = 60)
+          "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+            .toByteArray(StandardCharsets.UTF_8)
+        } else {
+          null
+        }
+      }
+      app =
+        RcliTerminalApp(
+          config =
+            RcliTerminalAppConfig(
+              protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+            ),
+          backend = backend,
+          clock = FakeTestClock(1_000L),
+        )
+      app.swapProfile(p1, e1, targetFps = 30)
+      backend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("[E2]")) {
+          closeCountWhileRunning.compareAndSet(-1, e2.closeCount.get())
+          app.stop()
+        }
+      }
+
+      app.use { it.run(initialDocument = encodeGreetingDocument("LiveSwapDuringProbe")) }
+
+      assertThat(probeTriggered.get()).isTrue()
+      assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+      assertThat(app.currentProfile?.id).isEqualTo("p2")
+      assertThat(e1.closeCount.get()).isEqualTo(1)
+      assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+      assertThat(e2.closeCount.get()).isEqualTo(1)
+      assertThat(e2.emitAfterClose.get()).isEqualTo(0)
+    }
+
+  @Test
+  fun run_stagedSwapThenSameEmitterLateSwapWithProbing_preservesLateProfile() = runTimed {
+    val p1 = NamedProfile("p1", StandardTerminalProfile())
+    val p2 = NamedProfile("p2", StandardTerminalProfile())
+    val e1 = ProbeGuardEmitter(marker = "[E1]")
+    val probeTriggered = AtomicBoolean(false)
+    val closeCountWhileRunning = AtomicInteger(-1)
+    val backend =
+      TestTerminalBackend(
+        initialSize = TerminalSize(40, 8),
+        env = mapOf("COLORTERM" to "truecolor"),
+      )
+    backend.autoResponder = { bytes ->
+      if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+        probeTriggered.set(true)
+        "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+          .toByteArray(StandardCharsets.UTF_8)
+      } else {
+        null
+      }
+    }
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+          ),
+        providedBackend = null,
+        backendFactory = {
+          app.swapProfile(p2, e1, targetFps = 60)
+          backend
+        },
+        clock = FakeTestClock(1_000L),
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+      )
+    app.swapProfile(p1, e1, targetFps = 30)
+    backend.onWrite = { bytes ->
+      if (bytes.toString(StandardCharsets.UTF_8).contains("[E1]")) {
+        closeCountWhileRunning.compareAndSet(-1, e1.closeCount.get())
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("SameEmitterLateProbe")) }
+
+    assertThat(probeTriggered.get()).isTrue()
+    assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p2")
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+    assertThat(e1.emitAfterClose.get()).isEqualTo(0)
   }
 
   @Test
@@ -302,6 +413,29 @@ class RcliTerminalAppLateSwapTest {
 
       assertThat(initialEmitter.closeCount.get()).isEqualTo(1)
       assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
+    }
+  }
+
+  private class ProbeGuardEmitter(
+    private val marker: String,
+    private val delegate: TerminalFrameEmitter =
+      StandardFrameEmitter(ansiLevel = AnsiLevel.TRUECOLOR, extendedUnderlines = false),
+  ) : TerminalFrameEmitter, AutoCloseable {
+    val closeCount = AtomicInteger(0)
+    val emitAfterClose = AtomicInteger(0)
+
+    override fun emitFull(frame: TerminalFrame): String {
+      if (closeCount.get() > 0) emitAfterClose.incrementAndGet()
+      return marker + delegate.emitFull(frame)
+    }
+
+    override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String {
+      if (closeCount.get() > 0) emitAfterClose.incrementAndGet()
+      return delegate.emitDiff(previous, current)
+    }
+
+    override fun close() {
+      closeCount.incrementAndGet()
     }
   }
 }
