@@ -219,9 +219,7 @@ class KittyHybridPaintContext(
 
   override fun drawRect(x: Float, y: Float, w: Float, h: Float) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(x, y, w, h, strokePad(paint)), paint) {
-      it.drawRect(x, y, w, h, paint)
-    }
+    drawShapeVector(x, y, w, h, paint) { it.drawRect(x, y, w, h, paint) }
   }
 
   override fun drawRoundRect(
@@ -233,29 +231,29 @@ class KittyHybridPaintContext(
     radiusY: Float,
   ) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawShapeVector(left, top, right, bottom, paint) {
       it.drawRoundRect(left, top, right, bottom, radiusX, radiusY, paint)
     }
   }
 
   override fun drawOval(left: Float, top: Float, right: Float, bottom: Float) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawShapeVector(left, top, right, bottom, paint) {
       it.drawOval(left, top, right, bottom, paint)
     }
   }
 
   override fun drawCircle(centerX: Float, centerY: Float, radius: Float) {
     val paint = paintStack.current
-    val bounds =
-      mapDrawBounds(
-        centerX - radius,
-        centerY - radius,
-        centerX + radius,
-        centerY + radius,
-        strokePad(paint),
-      )
-    drawVector(bounds, paint) { it.drawCircle(centerX, centerY, radius, paint) }
+    drawShapeVector(
+      centerX - radius,
+      centerY - radius,
+      centerX + radius,
+      centerY + radius,
+      paint,
+    ) {
+      it.drawCircle(centerX, centerY, radius, paint)
+    }
   }
 
   override fun drawArc(
@@ -267,7 +265,7 @@ class KittyHybridPaintContext(
     sweepAngle: Float,
   ) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawShapeVector(left, top, right, bottom, paint) {
       it.drawArc(FloatRect(left, top, right, bottom), startAngle, sweepAngle, false, paint)
     }
   }
@@ -281,7 +279,7 @@ class KittyHybridPaintContext(
     sweepAngle: Float,
   ) {
     val paint = paintStack.current
-    drawVector(mapDrawBounds(left, top, right, bottom, strokePad(paint)), paint) {
+    drawShapeVector(left, top, right, bottom, paint) {
       it.drawArc(FloatRect(left, top, right, bottom), startAngle, sweepAngle, true, paint)
     }
   }
@@ -636,35 +634,46 @@ class KittyHybridPaintContext(
       currentMatrix,
     )
 
-  private fun drawVector(
-    cellBounds: CellRect,
+  @Suppress("LongParameterList") // Internal shape-bounds forwarding helper.
+  private fun drawShapeVector(
+    l: Float,
+    t: Float,
+    r: Float,
+    b: Float,
     paint: PaintState,
     block: (SkikoCanvasBackend) -> Unit,
-  ) = drawOnCompositor(cellBounds, skip = isInvisibleSolidDraw(paint), block = block)
+  ) =
+    mapShapeCullAndPlaneBounds(currentMatrix, metrics, l, t, r, b, paint, ::syncAndGetPath).let {
+      (cull, plane) ->
+      drawOnCompositor(cull, plane, isInvisibleSolidDraw(paint), block)
+    }
+
+  private fun syncAndGetPath(id: Int) = ensurePathSynced(id).let { compositor.paths.get(id) }
+
+  private fun drawVector(bounds: CellRect, paint: PaintState, block: (SkikoCanvasBackend) -> Unit) =
+    drawOnCompositor(bounds, bounds, isInvisibleSolidDraw(paint), block)
 
   private fun drawBitmapChecked(
-    cellBounds: CellRect,
+    bounds: CellRect,
     paint: PaintState,
     block: (SkikoCanvasBackend) -> Unit,
-  ) {
-    val srcOver =
-      paint.blendMode == PaintBundle.BLEND_MODE_SRC_OVER ||
-        paint.blendMode == PaintBundle.BLEND_MODE_NULL
-    drawOnCompositor(cellBounds, skip = srcOver && paint.alpha == 0f, block = block)
-  }
+  ) = drawOnCompositor(bounds, bounds, isTransparentSrcOver(paint), block)
 
   private fun drawOnCompositor(
     cellBounds: CellRect,
+    planeBounds: CellRect,
     skip: Boolean,
     block: (SkikoCanvasBackend) -> Unit,
   ) {
     compositor.checkNotClosed()
     if (skip) return
-    val bounds =
-      if (compositor.isInsideGraphicsLayer) cellBounds
-      else cellBounds.intersect(surface.grid.currentClip)
-    if (!compositor.isInsideGraphicsLayer && bounds.isEmpty) return
-    compositor.draw(bounds, currentMatrix, block = block)
+    val inLayer = compositor.isInsideGraphicsLayer
+    val clip = surface.grid.currentClip
+    val cull = if (inLayer) cellBounds else cellBounds.intersect(clip)
+    if (!inLayer && cull.isEmpty) return
+    val plane =
+      if (inLayer) planeBounds else planeBounds.intersect(clip).let { if (it.isEmpty) cull else it }
+    compositor.draw(plane, currentMatrix, block = block)
   }
 
   private fun mapDrawBounds(l: Float, t: Float, r: Float, b: Float, pad: Float): CellRect =
@@ -717,6 +726,11 @@ class KittyHybridPaintContext(
 
 private fun safeTextSize(paint: PaintState, metrics: TerminalMetrics): Float =
   if (paint.textSize.isFinite() && paint.textSize > 0f) paint.textSize else metrics.cellPixelHeight
+
+private fun isTransparentSrcOver(paint: PaintState): Boolean =
+  paint.alpha == 0f &&
+    (paint.blendMode == PaintBundle.BLEND_MODE_SRC_OVER ||
+      paint.blendMode == PaintBundle.BLEND_MODE_NULL)
 
 private fun fillEmptyTextBounds(
   bounds: FloatArray,
