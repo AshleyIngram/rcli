@@ -163,8 +163,8 @@ class LayoutBoundsConformanceTest {
     val refWidth = coreTextMatch.groupValues[1].toFloat()
     val refHeight = coreTextMatch.groupValues[2].toFloat()
     // FreeType (Linux) and CoreText (macOS) round DejaVuSansMono metrics slightly differently.
-    assertThat(refWidth).isIn(com.google.common.collect.Range.closed(520f, 560f))
-    assertThat(refHeight).isIn(com.google.common.collect.Range.closed(160f, 190f))
+    assertThat(refWidth).isWithin(20f).of(540f)
+    assertThat(refHeight).isWithin(15f).of(175f)
     assertThat(spaciousResult.skikoDiffs).isNotEmpty()
     assertThat(spaciousResult.fixedCellDiffs).isEmpty()
     assertThat(spaciousResult.zeroSizedVisibleTextPaths).isEmpty()
