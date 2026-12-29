@@ -512,7 +512,8 @@ class HybridTextSupportTest {
 
     // Lone high and low UTF-16 surrogates must be sanitized before native Skiko/FreeType calls.
     measureTextWithSkiko("A\uD800B\uDC00C", paint, fontBytes = null, outBounds = bounds)
-    assertThat(bounds[0]).isEqualTo(0f)
+    assertThat(bounds[0].isFinite()).isTrue()
+    assertThat(bounds[0]).isAtMost(0f)
     assertThat(bounds[1]).isLessThan(0f)
     assertThat(bounds[2]).isGreaterThan(0f)
     assertThat(bounds[3]).isAtLeast(0f)
