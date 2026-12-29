@@ -11,6 +11,9 @@ import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.paint.MatrixStack
 import codes.ingram.rcli.core.paint.PaintStateStack
+import codes.ingram.rcli.core.surface.Cell
+import codes.ingram.rcli.core.surface.CellRect
+import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import java.util.HashMap
@@ -340,7 +343,34 @@ class StandardPaintContext(
         )
       }
       else -> {
-        BoxDrawingPainter.fillRect(grid = surface.grid, rect = cellRect, bg = color)
+        fillBlended(cellRect, color)
+      }
+    }
+  }
+
+  /**
+   * Fills [rect] with [color], showing a translucent one over the background already in each cell.
+   * A cell still on the terminal's own background, whose color is unknown, takes the color as it
+   * is.
+   */
+  private fun fillBlended(rect: CellRect, color: TerminalColor.Rgb) {
+    val grid = surface.grid
+    if (ArgbBlending.isOpaque(color.argb)) {
+      BoxDrawingPainter.fillRect(grid = grid, rect = rect, bg = color)
+      return
+    }
+    val visible = rect.intersect(grid.currentClip)
+    for (row in visible.top until visible.bottom) {
+      // Read first: writing over half of a wide character also resets the other half.
+      val backdrops = List(visible.width) { grid[visible.left + it, row].bg }
+      backdrops.forEachIndexed { offset, backdrop ->
+        val bg =
+          if (backdrop is TerminalColor.Rgb) {
+            TerminalColor.Rgb(ArgbBlending.over(color.argb, backdrop.argb))
+          } else {
+            color
+          }
+        grid[visible.left + offset, row] = Cell(grapheme = " ", bg = bg)
       }
     }
   }

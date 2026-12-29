@@ -30,6 +30,8 @@ import codes.ingram.rcli.core.surface.UnderlineStyle
 import com.google.common.truth.Truth.assertThat
 import org.junit.jupiter.api.Test
 
+private const val OPAQUE_BLUE: Int = 0xFF0000FF.toInt()
+
 class StandardPaintContextTest {
   @Test
   fun drawRect_fillStyleAndNegativeControls_fillsExpectedCellsOnly() {
@@ -625,6 +627,60 @@ class StandardPaintContextEdgeCaseTest {
     harness.applyPaint { setAlpha(0f) }
     harness.paint.drawRect(16f, 0f, 32f, 16f)
     assertThat(harness.grid[2, 0]).isEqualTo(Cell.EMPTY)
+  }
+
+  @Test
+  fun drawRect_translucentFill_blendsOverTheBackgroundInEachCell() {
+    val harness = createHarness(columns = 4, rows = 2)
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+    harness.applyPaint { setColor(0x33FF0000) }
+
+    harness.paint.drawRect(0f, 0f, 32f, 16f)
+
+    assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(0xFFFFCCCC.toInt()))
+    // Negative control: nothing is known of the terminal's own background.
+    assertThat(harness.grid[2, 0].bg).isEqualTo(TerminalColor.Rgb(0x33FF0000))
+  }
+
+  @Test
+  fun drawRect_tintColorFilter_blendsTheTintByMode() {
+    val halfBlue = 0x800000FF.toInt()
+    val red = 0xFFFF0000.toInt()
+    val halfRed = 0x80FF0000.toInt()
+
+    assertThat(filteredFill(halfBlue, red, PaintBundle.BLEND_MODE_SRC)).isEqualTo(red)
+    assertThat(filteredFill(halfBlue, red, PaintBundle.BLEND_MODE_SRC_IN)).isEqualTo(halfRed)
+    assertThat(filteredFill(OPAQUE_BLUE, halfRed, PaintBundle.BLEND_MODE_SRC_ATOP))
+      .isEqualTo(0xFF80007F.toInt())
+    // Negative controls: other modes are ignored, and SRC_IN draws nothing for a clear paint.
+    assertThat(filteredFill(OPAQUE_BLUE, red, PaintBundle.BLEND_MODE_DST)).isEqualTo(OPAQUE_BLUE)
+    assertThat(filteredFill(0x000000FF, red, PaintBundle.BLEND_MODE_SRC_IN)).isNull()
+  }
+
+  /** The color of a rectangle drawn on an empty grid, or null if nothing was drawn. */
+  private fun filteredFill(color: Int, tint: Int, mode: Int): Int? {
+    val harness = createHarness(columns = 4, rows = 2)
+    harness.applyPaint {
+      setColor(color)
+      setColorFilter(tint, mode)
+    }
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+    return (harness.grid[0, 0].bg as? TerminalColor.Rgb)?.argb
+  }
+
+  @Test
+  fun drawRect_tintColorFilterCleared_drawsInThePaintColor() {
+    val harness = createHarness(columns = 4, rows = 2)
+    harness.applyPaint {
+      setColor(OPAQUE_BLUE)
+      setColorFilter(0xFFFF0000.toInt(), PaintBundle.BLEND_MODE_SRC_IN)
+    }
+    harness.applyPaint { clearColorFilter() }
+
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+
+    assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(OPAQUE_BLUE))
   }
 
   @Test
