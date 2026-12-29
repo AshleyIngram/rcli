@@ -31,8 +31,26 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run conformance verification and generate static site
-        run: ./gradlew :rcli-conformance:test :rcli-conformance:generateConformanceSite -PconformanceGitSha="${{ github.sha }}" --no-daemon --stacktrace
+      - name: Fetch upstream AndroidX corpus
+        run: ./gradlew :rcli-conformance:fetchUpstreamCorpus --no-daemon
+
+      - name: Run full compliance test suite
+        run: ./gradlew check ktfmtCheck -PfullCorpus=true --no-daemon --stacktrace
+
+      - name: Generate conformance dashboard and 3-player corpus gallery
+        run: |
+          ./gradlew \
+            :rcli-conformance:generateConformanceSite \
+            :rcli-conformance:generateCorpusGallery \
+            -PconformanceGitSha="${{ github.sha }}" \
+            -PfullCorpus=true \
+            -PcorpusGalleryBackLink="../index.html" \
+            --no-daemon --stacktrace
+
+      - name: Assemble GitHub Pages site with gallery
+        run: |
+          rm -rf rcli-conformance/build/reports/conformance-site/gallery
+          cp -r rcli-conformance/build/reports/corpus-gallery rcli-conformance/build/reports/conformance-site/gallery
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

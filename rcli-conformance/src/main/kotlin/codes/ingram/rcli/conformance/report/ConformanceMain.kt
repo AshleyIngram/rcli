@@ -10,7 +10,7 @@ fun main(args: Array<String>) {
   require(args.isNotEmpty()) {
     "Expected command: report <outDir> [gitSha] | " +
       "diff <baselineJson> <currentJson> <outMd> | site <outDir> [gitSha] | " +
-      "gallery <outDir> [fullCorpus] [upstreamCorpusDir]"
+      "gallery <outDir> [fullCorpus] [upstreamCorpusDir] [dashboardHref]"
   }
   when (val cmd = args[0]) {
     "report" -> {
@@ -52,7 +52,9 @@ fun main(args: Array<String>) {
 }
 
 private fun runGalleryCommand(args: Array<String>) {
-  require(args.size >= 2) { "Usage: gallery <outDir> [fullCorpus] [upstreamCorpusDir]" }
+  require(args.size >= 2) {
+    "Usage: gallery <outDir> [fullCorpus] [upstreamCorpusDir] [dashboardHref]"
+  }
   val outDir = Path.of(args[1])
   val fullCorpus = args.getOrNull(2).equals("true", ignoreCase = true)
   val fixtures =
@@ -65,12 +67,14 @@ private fun runGalleryCommand(args: Array<String>) {
     } else {
       CuratedCorpusLoader.loadAll()
     }
+  val dashboardHref = args.getOrNull(4)?.takeIf { it.isNotBlank() }
   val corpusLabel = if (fullCorpus) "upstream" else "curated"
   val result =
     CorpusGalleryGenerator.generate(
       fixtures = fixtures,
       outputDir = outDir,
       corpusLabel = corpusLabel,
+      config = CorpusGalleryConfig(dashboardHref = dashboardHref),
     )
   println(
     "Corpus visual gallery ($corpusLabel) generated at ${outDir.resolve("index.html")}: " +

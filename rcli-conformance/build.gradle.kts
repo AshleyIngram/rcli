@@ -146,6 +146,7 @@ tasks.register<JavaExec>("diffConformanceReport") {
 }
 
 val corpusGalleryDir = layout.buildDirectory.dir("reports/corpus-gallery")
+val corpusGalleryBackLinkProvider = providers.gradleProperty("corpusGalleryBackLink").orElse("")
 
 tasks.register<JavaExec>("generateConformanceSite") {
   group = "verification"
@@ -175,6 +176,7 @@ tasks.register<JavaExec>("generateCorpusGallery") {
   classpath = sourceSets.main.get().runtimeClasspath
   mainClass.set("codes.ingram.rcli.conformance.report.ConformanceMainKt")
   inputs.property("fullCorpus", fullCorpusProvider)
+  inputs.property("corpusGalleryBackLink", corpusGalleryBackLinkProvider)
   inputs.property("remoteComposeVersion", remoteComposeVersionProvider)
   inputs.files(cmpRefRuntime)
   inputs
@@ -195,6 +197,7 @@ tasks.register<JavaExec>("generateCorpusGallery") {
         corpusGalleryDir.get().asFile.absolutePath,
         fullCorpusProvider.get(),
         upstreamCorpusDir.get().asFile.absolutePath,
+        corpusGalleryBackLinkProvider.get(),
       )
     },
   )
