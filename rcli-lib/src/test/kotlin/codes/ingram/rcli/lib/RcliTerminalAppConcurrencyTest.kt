@@ -1,8 +1,10 @@
 package codes.ingram.rcli.lib
 
+import androidx.compose.remote.core.operations.HapticFeedback
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
 import codes.ingram.rcli.core.profile.AnsiLevel
+import codes.ingram.rcli.core.profile.ProfileCapabilities
 import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.surface.TerminalFrame
@@ -256,6 +258,129 @@ class RcliTerminalAppConcurrencyTest {
       assertThat(eExplicit.closeCount.get()).isEqualTo(1)
       assertThat(eExplicit.emitAfterClose.get()).isEqualTo(0)
     }
+
+  @Test
+  fun swapProfile_targetFpsOverrideWithThrowingCapabilities_keepsPreviousEmitterOpenAndClosesOnce():
+    Unit = runTimed {
+    val base = StandardTerminalProfile()
+    val p0 = NamedProfile("p0-normal", base)
+    val throwingCapabilitiesProfile =
+      object : TerminalProfile by base {
+        override val id: String = "p-throwing-caps"
+        override val capabilities: ProfileCapabilities
+          get() = error("simulated capabilities failure")
+      }
+    val e0 = GuardedCloseableEmitter(marker = "[E0_NORMAL]")
+    val e1 = GuardedCloseableEmitter(marker = "[E1_REJECTED]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val swapAttempted = AtomicBoolean(false)
+    val closeCountWhileRunning = AtomicInteger(-1)
+    val swapFailure = AtomicReference<Throwable?>(null)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            rendererFactory = TerminalRendererFactory { _, _ -> TerminalRenderer(p0, e0, 30) },
+            protocol = TerminalProtocolOptions(probeCapabilities = false),
+            targetFpsOverride = 30,
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    backend.onWrite = { bytes ->
+      if (
+        bytes.toString(StandardCharsets.UTF_8).contains("[E0_NORMAL]") &&
+          swapAttempted.compareAndSet(false, true)
+      ) {
+        swapFailure.set(
+          runCatching { app.swapProfile(throwingCapabilitiesProfile, e1, targetFps = null) }
+            .exceptionOrNull(),
+        )
+        closeCountWhileRunning.set(e0.closeCount.get())
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("ThrowingCapsOverride")) }
+
+    assertThat(swapAttempted.get()).isTrue()
+    assertThat(swapFailure.get()).isInstanceOf(IllegalStateException::class.java)
+    assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p0-normal")
+    assertThat(e0.closeCount.get()).isEqualTo(1)
+    assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e1.closeCount.get()).isEqualTo(0)
+    assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+  }
+
+  @Test
+  fun swapProfile_concurrentWithOnHapticSwapProfile_completesWithoutDeadlock() = runTimed {
+    val p0 = NamedProfile("p0-init", StandardTerminalProfile())
+    val p1 = NamedProfile("p1-haptic", StandardTerminalProfile())
+    val p2 = NamedProfile("p2-concurrent", StandardTerminalProfile())
+    val e0 = GuardedCloseableEmitter(marker = "[E0_INIT]")
+    val e1 = GuardedCloseableEmitter(marker = "[E1_HAPTIC]")
+    val e2 = GuardedCloseableEmitter(marker = "[E2_CONCURRENT]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val hapticHandled = AtomicBoolean(false)
+    val startConcurrent = CountDownLatch(1)
+    val concurrentEntered = CountDownLatch(1)
+    val concurrentError = AtomicReference<Throwable?>(null)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            rendererFactory = TerminalRendererFactory { _, _ -> TerminalRenderer(p0, e0, 30) },
+            protocol = TerminalProtocolOptions(probeCapabilities = false),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    val concurrentThread = Thread {
+      try {
+        if (startConcurrent.await(2, TimeUnit.SECONDS)) {
+          concurrentEntered.countDown()
+          app.swapProfile(p2, e2, targetFps = 60)
+          app.stop()
+        }
+      } catch (e: IllegalStateException) {
+        concurrentError.set(e)
+      }
+    }
+    concurrentThread.start()
+    val hapticDoc = encodeDocument { wb ->
+      writeV8Header(wb, width = 160, height = 80)
+      HapticFeedback.apply(wb, 1)
+    }
+
+    app.use {
+      it.run(
+        initialDocument = hapticDoc,
+        onHaptic = {
+          if (hapticHandled.compareAndSet(false, true)) {
+            startConcurrent.countDown()
+            concurrentEntered.await(2, TimeUnit.SECONDS)
+            Thread.sleep(30L)
+            app.swapProfile(p1, e1, targetFps = 45)
+          }
+        },
+      )
+    }
+    concurrentThread.join(2_000L)
+
+    assertThat(concurrentThread.isAlive).isFalse()
+    assertThat(hapticHandled.get()).isTrue()
+    assertThat(concurrentError.get()).isNull()
+    assertThat(app.currentProfile?.id).isEqualTo("p2-concurrent")
+    assertThat(e0.closeCount.get()).isEqualTo(1)
+    assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+    assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e2.closeCount.get()).isEqualTo(1)
+    assertThat(e2.emitAfterClose.get()).isEqualTo(0)
+  }
 
   private class NonCloseableMarkerEmitter(
     private val marker: String,
