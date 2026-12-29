@@ -260,22 +260,29 @@ class RcliTerminalAppConcurrencyTest {
     }
 
   @Test
-  fun swapProfile_targetFpsOverrideWithThrowingCapabilities_keepsPreviousEmitterOpenAndClosesOnce():
+  fun swapProfile_targetFpsOverrideWithThrowingCapabilities_succeedsWithoutReadingCapabilities():
     Unit = runTimed {
     val base = StandardTerminalProfile()
     val p0 = NamedProfile("p0-normal", base)
+    val failCapabilities = AtomicBoolean(true)
+    val capabilitiesReads = AtomicInteger(0)
     val throwingCapabilitiesProfile =
       object : TerminalProfile by base {
         override val id: String = "p-throwing-caps"
         override val capabilities: ProfileCapabilities
-          get() = error("simulated capabilities failure")
+          get() {
+            capabilitiesReads.incrementAndGet()
+            if (failCapabilities.get()) error("simulated capabilities failure")
+            return base.capabilities
+          }
       }
     val e0 = GuardedCloseableEmitter(marker = "[E0_NORMAL]")
-    val e1 = GuardedCloseableEmitter(marker = "[E1_REJECTED]")
+    val e1 = GuardedCloseableEmitter(marker = "[E1_OVERRIDE]")
     val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
     val swapAttempted = AtomicBoolean(false)
-    val closeCountWhileRunning = AtomicInteger(-1)
-    val swapFailure = AtomicReference<Throwable?>(null)
+    val readsDuringSwap = AtomicInteger(-1)
+    val e0CloseAfterSwap = AtomicInteger(-1)
+    val e1CloseWhileRunning = AtomicInteger(-1)
     lateinit var app: RcliTerminalApp
     app =
       RcliTerminalApp(
@@ -289,29 +296,209 @@ class RcliTerminalAppConcurrencyTest {
         clock = FakeTestClock(1_000L),
       )
     backend.onWrite = { bytes ->
-      if (
-        bytes.toString(StandardCharsets.UTF_8).contains("[E0_NORMAL]") &&
-          swapAttempted.compareAndSet(false, true)
-      ) {
-        swapFailure.set(
-          runCatching { app.swapProfile(throwingCapabilitiesProfile, e1, targetFps = null) }
-            .exceptionOrNull(),
-        )
-        closeCountWhileRunning.set(e0.closeCount.get())
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("[E0_NORMAL]") && swapAttempted.compareAndSet(false, true)) {
+        app.swapProfile(throwingCapabilitiesProfile, e1, targetFps = null)
+        readsDuringSwap.set(capabilitiesReads.get())
+        failCapabilities.set(false)
+        e0CloseAfterSwap.set(e0.closeCount.get())
+        e1CloseWhileRunning.set(e1.closeCount.get())
         app.stop()
       }
     }
 
-    app.use { it.run(initialDocument = encodeGreetingDocument("ThrowingCapsOverride")) }
+    app.use { it.run(initialDocument = encodeGreetingDocument("ThrowingCapsWithOverride")) }
 
     assertThat(swapAttempted.get()).isTrue()
-    assertThat(swapFailure.get()).isInstanceOf(IllegalStateException::class.java)
-    assertThat(closeCountWhileRunning.get()).isEqualTo(0)
-    assertThat(app.currentProfile?.id).isEqualTo("p0-normal")
+    assertThat(readsDuringSwap.get()).isEqualTo(0)
+    assertThat(e0CloseAfterSwap.get()).isEqualTo(1)
+    assertThat(e1CloseWhileRunning.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p-throwing-caps")
     assertThat(e0.closeCount.get()).isEqualTo(1)
     assertThat(e0.emitAfterClose.get()).isEqualTo(0)
-    assertThat(e1.closeCount.get()).isEqualTo(0)
+    assertThat(e1.closeCount.get()).isEqualTo(1)
     assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+  }
+
+  @Test
+  fun swapProfile_nullTargetFpsOverrideWithThrowingCapabilities_keepsPreviousEmitterOpen(): Unit =
+    runTimed {
+      val base = StandardTerminalProfile()
+      val p0 = NamedProfile("p0-normal", base)
+      val throwingCapabilitiesProfile =
+        object : TerminalProfile by base {
+          override val id: String = "p-throwing-caps"
+          override val capabilities: ProfileCapabilities
+            get() = error("simulated capabilities failure")
+        }
+      val e0 = GuardedCloseableEmitter(marker = "[E0_NORMAL]")
+      val e1 = GuardedCloseableEmitter(marker = "[E1_REJECTED]")
+      val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+      val swapAttempted = AtomicBoolean(false)
+      val closeCountWhileRunning = AtomicInteger(-1)
+      val swapFailure = AtomicReference<Throwable?>(null)
+      lateinit var app: RcliTerminalApp
+      app =
+        RcliTerminalApp(
+          config =
+            RcliTerminalAppConfig(
+              rendererFactory = TerminalRendererFactory { _, _ -> TerminalRenderer(p0, e0, 30) },
+              protocol = TerminalProtocolOptions(probeCapabilities = false),
+              targetFpsOverride = null,
+            ),
+          backend = backend,
+          clock = FakeTestClock(1_000L),
+        )
+      backend.onWrite = { bytes ->
+        if (
+          bytes.toString(StandardCharsets.UTF_8).contains("[E0_NORMAL]") &&
+            swapAttempted.compareAndSet(false, true)
+        ) {
+          swapFailure.set(
+            runCatching { app.swapProfile(throwingCapabilitiesProfile, e1, targetFps = null) }
+              .exceptionOrNull(),
+          )
+          closeCountWhileRunning.set(e0.closeCount.get())
+          app.stop()
+        }
+      }
+
+      app.use { it.run(initialDocument = encodeGreetingDocument("ThrowingCapsNoOverride")) }
+
+      assertThat(swapAttempted.get()).isTrue()
+      assertThat(swapFailure.get()).isInstanceOf(IllegalStateException::class.java)
+      assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+      assertThat(app.currentProfile?.id).isEqualTo("p0-normal")
+      assertThat(e0.closeCount.get()).isEqualTo(1)
+      assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+      assertThat(e1.closeCount.get()).isEqualTo(0)
+      assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+    }
+
+  @Test
+  fun swapProfile_concurrentSameAutoCloseableEmitter_keepsOpenAndClosesOnce() = runTimed {
+    val base = StandardTerminalProfile()
+    val p0 = NamedProfile("p0-init", base)
+    val t1InToRenderer = CountDownLatch(1)
+    val releaseT1 = CountDownLatch(1)
+    val p1Delayed =
+      object : TerminalProfile by base {
+        override val id: String = "p1-delayed"
+        override val capabilities: ProfileCapabilities
+          get() {
+            t1InToRenderer.countDown()
+            releaseT1.await(2, TimeUnit.SECONDS)
+            return base.capabilities
+          }
+      }
+    val p2 = NamedProfile("p2-fast", base)
+    val e0 = GuardedCloseableEmitter(marker = "[E0_INIT]")
+    val eShared = GuardedCloseableEmitter(marker = "[E_SHARED]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val started = AtomicBoolean(false)
+    val sharedCloseWhileRunning = AtomicInteger(-1)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            rendererFactory = TerminalRendererFactory { _, _ -> TerminalRenderer(p0, e0, 30) },
+            protocol = TerminalProtocolOptions(probeCapabilities = false),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    backend.onWrite = { bytes ->
+      if (
+        bytes.toString(StandardCharsets.UTF_8).contains("[E0_INIT]") &&
+          started.compareAndSet(false, true)
+      ) {
+        val t1 = Thread { app.swapProfile(p1Delayed, eShared, targetFps = null) }
+        t1.start()
+        assertThat(t1InToRenderer.await(2, TimeUnit.SECONDS)).isTrue()
+        app.swapProfile(p2, eShared, targetFps = 60)
+        releaseT1.countDown()
+        t1.join(2_000L)
+        sharedCloseWhileRunning.set(eShared.closeCount.get())
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("ConcurrentSameEmitter")) }
+
+    assertThat(started.get()).isTrue()
+    assertThat(sharedCloseWhileRunning.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p1-delayed")
+    assertThat(e0.closeCount.get()).isEqualTo(1)
+    assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+    assertThat(eShared.closeCount.get()).isEqualTo(1)
+    assertThat(eShared.emitAfterClose.get()).isEqualTo(0)
+  }
+
+  @Test
+  fun swapProfile_concurrentRepassWhileAnotherSwapReplacesEmitter_keepsEmitterOpen() = runTimed {
+    val base = StandardTerminalProfile()
+    val p0 = NamedProfile("p0-init", base)
+    val t1InToRenderer = CountDownLatch(1)
+    val releaseT1 = CountDownLatch(1)
+    val p1Delayed =
+      object : TerminalProfile by base {
+        override val id: String = "p1-repass"
+        override val capabilities: ProfileCapabilities
+          get() {
+            t1InToRenderer.countDown()
+            releaseT1.await(2, TimeUnit.SECONDS)
+            return base.capabilities
+          }
+      }
+    val p2 = NamedProfile("p2-replace", base)
+    val e0 = GuardedCloseableEmitter(marker = "[E0_REPASS]")
+    val e2 = GuardedCloseableEmitter(marker = "[E2_REPLACE]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val started = AtomicBoolean(false)
+    val e0CloseAfterReplace = AtomicInteger(-1)
+    val e0CloseAfterRepass = AtomicInteger(-1)
+    val e2CloseAfterRepass = AtomicInteger(-1)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            rendererFactory = TerminalRendererFactory { _, _ -> TerminalRenderer(p0, e0, 30) },
+            protocol = TerminalProtocolOptions(probeCapabilities = false),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    backend.onWrite = { bytes ->
+      if (
+        bytes.toString(StandardCharsets.UTF_8).contains("[E0_REPASS]") &&
+          started.compareAndSet(false, true)
+      ) {
+        val t1 = Thread { app.swapProfile(p1Delayed, e0, targetFps = null) }
+        t1.start()
+        assertThat(t1InToRenderer.await(2, TimeUnit.SECONDS)).isTrue()
+        app.swapProfile(p2, e2, targetFps = 60)
+        e0CloseAfterReplace.set(e0.closeCount.get())
+        releaseT1.countDown()
+        t1.join(2_000L)
+        e0CloseAfterRepass.set(e0.closeCount.get())
+        e2CloseAfterRepass.set(e2.closeCount.get())
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("ConcurrentRepassReplaced")) }
+
+    assertThat(started.get()).isTrue()
+    assertThat(e0CloseAfterReplace.get()).isEqualTo(0)
+    assertThat(e0CloseAfterRepass.get()).isEqualTo(0)
+    assertThat(e2CloseAfterRepass.get()).isEqualTo(1)
+    assertThat(app.currentProfile?.id).isEqualTo("p1-repass")
+    assertThat(e0.closeCount.get()).isEqualTo(1)
+    assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e2.closeCount.get()).isEqualTo(1)
+    assertThat(e2.emitAfterClose.get()).isEqualTo(0)
   }
 
   @Test
@@ -354,10 +541,19 @@ class RcliTerminalAppConcurrencyTest {
       writeV8Header(wb, width = 160, height = 80)
       HapticFeedback.apply(wb, 1)
     }
+    val triggered = AtomicBoolean(false)
+    backend.onWrite = { bytes ->
+      if (
+        bytes.toString(StandardCharsets.UTF_8).contains("[E0_INIT]") &&
+          triggered.compareAndSet(false, true)
+      ) {
+        app.setDocument(hapticDoc)
+      }
+    }
 
     app.use {
       it.run(
-        initialDocument = hapticDoc,
+        initialDocument = encodeGreetingDocument("HapticInitial"),
         onHaptic = {
           if (hapticHandled.compareAndSet(false, true)) {
             startConcurrent.countDown()
