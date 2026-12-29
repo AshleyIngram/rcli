@@ -1,0 +1,293 @@
+package codes.ingram.rcli.lib
+
+import codes.ingram.rcli.ansi.StandardTerminalProfile
+import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
+import codes.ingram.rcli.core.profile.AnsiLevel
+import codes.ingram.rcli.core.profile.SupportLevel
+import codes.ingram.rcli.core.profile.TerminalProfile
+import codes.ingram.rcli.core.surface.TerminalFrame
+import codes.ingram.rcli.core.surface.TerminalFrameEmitter
+import codes.ingram.rcli.tty.TerminalProtocolOptions
+import codes.ingram.rcli.tty.TerminalRenderer
+import codes.ingram.rcli.tty.TerminalRendererFactory
+import codes.ingram.rcli.tty.TerminalSize
+import codes.ingram.rcli.tty.TestTerminalBackend
+import com.google.common.truth.Truth.assertThat
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import org.junit.jupiter.api.Test
+
+class RcliTerminalAppConcurrencyTest {
+
+  @Test
+  fun swapProfile_repassingInitialFactoryAutoCloseableEmitter_keepsOpenAndClosesOnce() = runTimed {
+    val p0 = NamedProfile("p0-factory", StandardTerminalProfile())
+    val p1 = NamedProfile("p1-reswap", StandardTerminalProfile())
+    val e0 = GuardedCloseableEmitter(marker = "[INIT_FACTORY]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val swapped = AtomicBoolean(false)
+    val closeCountAfterSwap = AtomicInteger(-1)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            rendererFactory = TerminalRendererFactory { _, _ -> TerminalRenderer(p0, e0, 30) },
+            protocol = TerminalProtocolOptions(probeCapabilities = false),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    backend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("[INIT_FACTORY]") && swapped.compareAndSet(false, true)) {
+        app.swapProfile(p1, e0, targetFps = 60)
+        closeCountAfterSwap.set(e0.closeCount.get())
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("RepassFactoryEmitter")) }
+
+    assertThat(swapped.get()).isTrue()
+    assertThat(closeCountAfterSwap.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p1-reswap")
+    assertThat(e0.closeCount.get()).isEqualTo(1)
+    assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+  }
+
+  @Test
+  fun swapProfile_sameProfileFailsBeforeInstallDuringProbe_preservesPreviousEmitter() = runTimed {
+    val failNextLoad = AtomicBoolean(false)
+    val base = StandardTerminalProfile()
+    val p1 =
+      object : TerminalProfile by base {
+        override val id: String = "p1-flaky"
+
+        override fun opcodeSupport(opcode: Int): SupportLevel {
+          if (failNextLoad.compareAndSet(true, false)) error("simulated reload failure")
+          return base.opcodeSupport(opcode)
+        }
+      }
+    val e1 = GuardedCloseableEmitter(marker = "[E1_KEEP]")
+    val e2 = GuardedCloseableEmitter(marker = "[E2_FAILED]")
+    val probeTriggered = AtomicBoolean(false)
+    val renderedE1 = AtomicBoolean(false)
+    val renderedE2 = AtomicBoolean(false)
+    var swapFailure: Throwable? = null
+    val backend =
+      TestTerminalBackend(
+        initialSize = TerminalSize(40, 8),
+        env = mapOf("COLORTERM" to "truecolor"),
+      )
+    lateinit var app: RcliTerminalApp
+    backend.autoResponder = { bytes ->
+      if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+        probeTriggered.set(true)
+        failNextLoad.set(true)
+        swapFailure = runCatching { app.swapProfile(p1, e2, targetFps = 60) }.exceptionOrNull()
+        "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+          .toByteArray(StandardCharsets.UTF_8)
+      } else {
+        null
+      }
+    }
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    app.swapProfile(p1, e1, targetFps = 30)
+    backend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("[E2_FAILED]")) renderedE2.set(true)
+      if (text.contains("[E1_KEEP]")) {
+        renderedE1.set(true)
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("SameProfileFailDuringProbe")) }
+
+    assertThat(probeTriggered.get()).isTrue()
+    assertThat(swapFailure).isInstanceOf(IllegalStateException::class.java)
+    assertThat(renderedE1.get()).isTrue()
+    assertThat(renderedE2.get()).isFalse()
+    assertThat(app.currentProfile?.id).isEqualTo("p1-flaky")
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+    assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e2.closeCount.get()).isEqualTo(0)
+  }
+
+  @Test
+  fun swapProfile_concurrentNonCloseableEmittersDuringProbe_preservesSessionWinner() = runTimed {
+    val p2 = NamedProfile("p2-nc", StandardTerminalProfile())
+    val p3 = NamedProfile("p3-nc", StandardTerminalProfile())
+    val e2 = NonCloseableMarkerEmitter(marker = "[NC_P2]")
+    val e3 = NonCloseableMarkerEmitter(marker = "[NC_P3]")
+    val probeTriggered = AtomicBoolean(false)
+    val renderedMarker = AtomicReference<String?>(null)
+    val backend =
+      TestTerminalBackend(
+        initialSize = TerminalSize(40, 8),
+        env = mapOf("COLORTERM" to "truecolor"),
+      )
+    lateinit var app: RcliTerminalApp
+    backend.autoResponder = { bytes ->
+      if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+        probeTriggered.set(true)
+        val startGate = CountDownLatch(1)
+        val t1 = Thread {
+          startGate.await(2, TimeUnit.SECONDS)
+          app.swapProfile(p2, e2, targetFps = 45)
+        }
+        val t2 = Thread {
+          startGate.await(2, TimeUnit.SECONDS)
+          app.swapProfile(p3, e3, targetFps = 60)
+        }
+        t1.start()
+        t2.start()
+        startGate.countDown()
+        t1.join(2_000L)
+        t2.join(2_000L)
+        "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+          .toByteArray(StandardCharsets.UTF_8)
+      } else {
+        null
+      }
+    }
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    backend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (text.contains("[NC_P2]")) {
+        renderedMarker.compareAndSet(null, "p2-nc")
+        app.stop()
+      } else if (text.contains("[NC_P3]")) {
+        renderedMarker.compareAndSet(null, "p3-nc")
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("ConcurrentNonCloseable")) }
+
+    assertThat(probeTriggered.get()).isTrue()
+    assertThat(renderedMarker.get()).isAnyOf("p2-nc", "p3-nc")
+    assertThat(app.currentProfile?.id).isEqualTo(renderedMarker.get())
+  }
+
+  @Test
+  fun swapProfile_concurrentSwapInFactoryDuringProbe_preservesExplicitAndClosesDiscarded() =
+    runTimed {
+      val p0 = NamedProfile("p0-init", StandardTerminalProfile())
+      val pProbed = NamedProfile("p-probed", StandardTerminalProfile())
+      val pExplicit = NamedProfile("p-explicit", StandardTerminalProfile())
+      val e0 = GuardedCloseableEmitter(marker = "[E0]")
+      val eProbed = GuardedCloseableEmitter(marker = "[E_PROBED_DISCARD]")
+      val eExplicit = GuardedCloseableEmitter(marker = "[E_EXPLICIT]")
+      val factoryCalls = AtomicInteger(0)
+      val probeTriggered = AtomicBoolean(false)
+      val closeCountWhileRunning = AtomicInteger(-1)
+      val backend =
+        TestTerminalBackend(
+          initialSize = TerminalSize(40, 8),
+          env = mapOf("COLORTERM" to "truecolor"),
+        )
+      backend.autoResponder = { bytes ->
+        if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+          probeTriggered.set(true)
+          "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+            .toByteArray(StandardCharsets.UTF_8)
+        } else {
+          null
+        }
+      }
+      lateinit var app: RcliTerminalApp
+      app =
+        RcliTerminalApp(
+          config =
+            RcliTerminalAppConfig(
+              rendererFactory =
+                TerminalRendererFactory { _, _ ->
+                  if (factoryCalls.getAndIncrement() == 0) {
+                    TerminalRenderer(p0, e0, 30)
+                  } else {
+                    app.swapProfile(pExplicit, eExplicit, targetFps = 60)
+                    TerminalRenderer(pProbed, eProbed, 30)
+                  }
+                },
+              protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+            ),
+          backend = backend,
+          clock = FakeTestClock(1_000L),
+        )
+      backend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("[E_EXPLICIT]")) {
+          closeCountWhileRunning.compareAndSet(-1, eExplicit.closeCount.get())
+          app.stop()
+        }
+      }
+
+      app.use { it.run(initialDocument = encodeGreetingDocument("SwapInsideFactory")) }
+
+      assertThat(probeTriggered.get()).isTrue()
+      assertThat(factoryCalls.get()).isEqualTo(2)
+      assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+      assertThat(app.currentProfile?.id).isEqualTo("p-explicit")
+      assertThat(e0.closeCount.get()).isEqualTo(1)
+      assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+      assertThat(eProbed.closeCount.get()).isEqualTo(1)
+      assertThat(eProbed.emitAfterClose.get()).isEqualTo(0)
+      assertThat(eExplicit.closeCount.get()).isEqualTo(1)
+      assertThat(eExplicit.emitAfterClose.get()).isEqualTo(0)
+    }
+
+  private class NonCloseableMarkerEmitter(
+    private val marker: String,
+    private val delegate: TerminalFrameEmitter =
+      StandardFrameEmitter(ansiLevel = AnsiLevel.TRUECOLOR, extendedUnderlines = false),
+  ) : TerminalFrameEmitter {
+    override fun emitFull(frame: TerminalFrame): String = marker + delegate.emitFull(frame)
+
+    override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String =
+      delegate.emitDiff(previous, current)
+  }
+
+  private class GuardedCloseableEmitter(
+    private val marker: String,
+    private val delegate: TerminalFrameEmitter =
+      StandardFrameEmitter(ansiLevel = AnsiLevel.TRUECOLOR, extendedUnderlines = false),
+  ) : TerminalFrameEmitter, AutoCloseable {
+    val closeCount = AtomicInteger(0)
+    val emitAfterClose = AtomicInteger(0)
+
+    override fun emitFull(frame: TerminalFrame): String {
+      if (closeCount.get() > 0) emitAfterClose.incrementAndGet()
+      return marker + delegate.emitFull(frame)
+    }
+
+    override fun emitDiff(previous: TerminalFrame?, current: TerminalFrame): String {
+      if (closeCount.get() > 0) emitAfterClose.incrementAndGet()
+      return delegate.emitDiff(previous, current)
+    }
+
+    override fun close() {
+      closeCount.incrementAndGet()
+    }
+  }
+}
