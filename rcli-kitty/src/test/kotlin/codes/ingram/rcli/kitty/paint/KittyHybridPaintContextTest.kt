@@ -13,6 +13,7 @@ import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.context.TerminalRemoteContext
+import codes.ingram.rcli.core.paint.PaintState
 import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.GraphicsLayer
 import codes.ingram.rcli.core.surface.MutableTerminalSurface
@@ -404,6 +405,71 @@ class KittyHybridPaintContextTest {
       val skikoBounds = FloatArray(4)
       it.getTextBounds(1, 0, 4, 0, skikoBounds)
       assertTrue(skikoBounds[2] > 100f)
+    }
+  }
+
+  @Test
+  fun getTextBounds_skikoFallbackConditions_matchesSkikoMeasurement() {
+    val (remote, _, ctx) = newFixture()
+    remote.loadText(1, "iiiiii")
+    ctx.use {
+      // Negative control: cellSpan=1 stays native even when wider than a narrow clip (2 cols < 6).
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 16f)
+      it.matrixSave()
+      it.clipRect(0f, 0f, 16f, 128f)
+      val narrowNativeBounds = FloatArray(4)
+      it.getTextBounds(1, 0, -1, 0, narrowNativeBounds)
+      it.matrixRestore()
+      assertEquals(48f, narrowNativeBounds[2])
+
+      // Expected Skiko bounds for proportional narrow glyphs at 48px (cellSpan = 3).
+      val expectedSkiko = FloatArray(4)
+      measureTextWithSkiko(
+        "iiiiii",
+        PaintState(color = 0xFFFFFFFF.toInt(), textSize = 48f),
+        fontBytes = null,
+        outBounds = expectedSkiko,
+      )
+
+      // Baseline: unclipped, untransformed cellSpan=3 text uses native monospace bounds (6*3*8=144)
+      // and differs from Skiko's proportional width.
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 48f)
+      val scaledNativeBaseline = FloatArray(4)
+      it.getTextBounds(1, 0, -1, 0, scaledNativeBaseline)
+      assertEquals(144f, scaledNativeBaseline[2])
+      assertTrue(expectedSkiko[2] < scaledNativeBaseline[2])
+
+      // Scaled matrix makes native text ineligible -> getTextBounds switches to Skiko.
+      it.matrixSave()
+      it.matrixScale(1.5f, 1.5f, 0f, 0f)
+      val transformedBounds = FloatArray(4)
+      it.getTextBounds(1, 0, -1, 0, transformedBounds)
+      it.matrixRestore()
+      assertEquals(expectedSkiko[2], transformedBounds[2])
+
+      // Clipped cellSpan > 1 text exceeding clip width (18 > 10 cols) -> Skiko.
+      it.matrixSave()
+      it.clipRect(0f, 0f, 80f, 128f)
+      val widthClippedBounds = FloatArray(4)
+      it.getTextBounds(1, 0, -1, 0, widthClippedBounds)
+      it.matrixRestore()
+      assertEquals(expectedSkiko[2], widthClippedBounds[2])
+
+      // Clipped cellSpan > 1 text exceeding clip height (3 > 2 rows) -> Skiko.
+      it.matrixSave()
+      it.clipRect(0f, 0f, 160f, 32f)
+      val heightClippedBounds = FloatArray(4)
+      it.getTextBounds(1, 0, -1, 0, heightClippedBounds)
+      it.matrixRestore()
+      assertEquals(expectedSkiko[2], heightClippedBounds[2])
+
+      // Negative control: empty clip stays native (consistent with canPaintScaledRowCleanly).
+      it.matrixSave()
+      it.clipRect(0f, 0f, 0f, 0f)
+      val emptyClipBounds = FloatArray(4)
+      it.getTextBounds(1, 0, -1, 0, emptyClipBounds)
+      it.matrixRestore()
+      assertEquals(144f, emptyClipBounds[2])
     }
   }
 

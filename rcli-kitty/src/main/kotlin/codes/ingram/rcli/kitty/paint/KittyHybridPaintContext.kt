@@ -445,16 +445,13 @@ class KittyHybridPaintContext(
       fillEmptyTextBounds(bounds, flags, metrics, sizing)
       return
     }
-    if (sizing.forceSkiko || fontBytes != null) {
-      measureTextWithSkiko(sliced, paint, fontBytes, bounds)
-      return
-    }
-    UnicodeTextMeasurer.measureBounds(
-      text = sliced,
-      start = 0,
-      end = sliced.length,
-      metrics = HybridTextSupport.scaledMetrics(metrics, sizing.layoutScale),
-      outBounds = bounds,
+    measureHybridTextBounds(
+      TextBoundsInput(sliced, paint, fontBytes),
+      sizing,
+      canUseNative(paint, fontBytes),
+      metrics,
+      surface.grid.currentClip,
+      bounds,
     )
   }
 
