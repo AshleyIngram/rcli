@@ -166,6 +166,7 @@ internal constructor(
 
   private var activeSession: TerminalSession? = null
   @Volatile private var activeWrappedEmitter: OnceCloseableEmitter? = null
+  private var inFlightStagedEmitter: TerminalFrameEmitter? = null
   private var lastCapabilities: TerminalCapabilities? = null
   private var lastMetrics: TerminalMetrics? = null
   private var lastTheme: TerminalTheme? = null
@@ -235,8 +236,8 @@ internal constructor(
     val report =
       mutateSession({ current ->
         if (current == null) {
-          val prev = pendingProfileSwap
-          if (prev != null && prev.emitter !== emitter) replacedStagedEmitter = prev.emitter
+          replacedStagedEmitter =
+            pendingProfileSwap?.emitter?.takeIf { it !== emitter && it !== inFlightStagedEmitter }
           pendingProfileSwap = PendingProfileSwap(profile, emitter, targetFps)
         }
       }) {
@@ -288,9 +289,7 @@ internal constructor(
     val staged = beginRun(initialDocument) ?: return
     var swapInstalled = false
     try {
-      AutoCloseable {
-        if (!swapInstalled) (staged.profileSwap?.emitter as? AutoCloseable)?.close()
-      }
+      AutoCloseable { if (!swapInstalled) (staged.profileSwap?.emitter as? AutoCloseable)?.close() }
         .use {
           var initialEmitter: TerminalFrameEmitter? = null
           val sessionConfig =
@@ -318,6 +317,11 @@ internal constructor(
         }
       currentCoroutineContext().ensureActive()
     } finally {
+      stateLock.withLock {
+        val inFlight = inFlightStagedEmitter
+        if (inFlight != null && pendingProfileSwap?.emitter === inFlight) pendingProfileSwap = null
+        inFlightStagedEmitter = null
+      }
       if (!closed.get()) stopRequested.set(false)
       running.set(false)
     }
@@ -332,10 +336,9 @@ internal constructor(
     stopRequested.set(true)
     val (session, stagedEmitter) =
       stateLock.withLock {
-        val current = activeSession
-        val emitter = pendingProfileSwap?.emitter
+        val emitter = pendingProfileSwap?.emitter?.takeIf { it !== inFlightStagedEmitter }
         pendingProfileSwap = null
-        current to emitter
+        activeSession to emitter
       }
     session?.requestExit()
     (stagedEmitter as? AutoCloseable)?.close()
@@ -349,7 +352,9 @@ internal constructor(
       running.set(false)
       return@withLock null
     }
-    drainPendingLocked(overrideDoc = initialDocument?.copyOf())
+    drainPendingLocked(overrideDoc = initialDocument?.copyOf()).also {
+      inFlightStagedEmitter = it.profileSwap?.emitter
+    }
   }
 
   private fun drainPendingLocked(overrideDoc: ByteArray? = null): StagedState {
@@ -376,6 +381,7 @@ internal constructor(
             sessionUseLock.writeLock().withLock {
               val late = stateLock.withLock {
                 activeSession = liveSession
+                inFlightStagedEmitter = null
                 drainPendingLocked()
               }
               val swap = late.profileSwap
@@ -410,9 +416,8 @@ internal constructor(
         lastTheme = finalTheme
         lastProfile = finalProfile
         activeSession = null
-        activeWrappedEmitter = null
       }
-      sessionUseLock.writeLock().withLock {}
+      sessionUseLock.writeLock().withLock { activeWrappedEmitter = null }
     }
   }
 
@@ -441,9 +446,7 @@ internal constructor(
     sessionUseLock.readLock().withLock {
       val session = stateLock.withLock {
         checkNotClosedLocked()
-        val current = activeSession
-        stageLocked(current)
-        current
+        activeSession.also(stageLocked)
       }
       session?.let(call)
     }

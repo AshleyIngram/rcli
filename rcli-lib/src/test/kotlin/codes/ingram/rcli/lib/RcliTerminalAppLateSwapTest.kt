@@ -122,4 +122,186 @@ class RcliTerminalAppLateSwapTest {
     assertThat(initialEmitter.closeCount.get()).isEqualTo(1)
     assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
   }
+
+  @Test
+  fun swapProfile_sameEmitterThenReplacementDuringStartup_closesInitialOnce() = runTimed {
+    val initialProfile = NamedProfile("p1", StandardTerminalProfile())
+    val restagedProfile = NamedProfile("p2", StandardTerminalProfile())
+    val replacementProfile = NamedProfile("p3", StandardTerminalProfile())
+    val e1 = TrackingEmitter(marker = "[E1]")
+    val e2 = TrackingEmitter(marker = "[E2]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val closeCountAfterRestage = AtomicInteger(-1)
+    val closeCountAfterReplace = AtomicInteger(-1)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config = noProbeConfig(),
+        providedBackend = null,
+        backendFactory = {
+          app.swapProfile(restagedProfile, e1, targetFps = 30)
+          closeCountAfterRestage.set(e1.closeCount.get())
+          app.swapProfile(replacementProfile, e2, targetFps = 60)
+          closeCountAfterReplace.set(e1.closeCount.get())
+          backend
+        },
+        clock = FakeTestClock(1_000L),
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+      )
+    app.swapProfile(initialProfile, e1, targetFps = 30)
+    backend.onWrite = { bytes ->
+      if (bytes.toString(StandardCharsets.UTF_8).contains("[E2]")) app.stop()
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("StartupReplace")) }
+
+    assertThat(closeCountAfterRestage.get()).isEqualTo(0)
+    assertThat(closeCountAfterReplace.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p3")
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+    assertThat(e2.closeCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun close_sameEmitterRestagedDuringStartup_closesEmitterOnce() = runTimed {
+    val initialProfile = NamedProfile("p1", StandardTerminalProfile())
+    val restagedProfile = NamedProfile("p2", StandardTerminalProfile())
+    val e1 = TrackingEmitter(marker = "[E1]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val closeCountAfterClose = AtomicInteger(-1)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config = noProbeConfig(),
+        providedBackend = null,
+        backendFactory = {
+          app.swapProfile(restagedProfile, e1, targetFps = 30)
+          app.close()
+          closeCountAfterClose.set(e1.closeCount.get())
+          backend
+        },
+        clock = FakeTestClock(1_000L),
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+      )
+    app.swapProfile(initialProfile, e1, targetFps = 30)
+
+    app.run(initialDocument = encodeGreetingDocument("StartupClose"))
+
+    assertThat(app.isClosed).isTrue()
+    assertThat(closeCountAfterClose.get()).isEqualTo(0)
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun run_sameEmitterRestagedDuringStartupNoReplacement_keepsOpenUntilExit() = runTimed {
+    val initialProfile = NamedProfile("p1", StandardTerminalProfile())
+    val restagedProfile = NamedProfile("p2", StandardTerminalProfile())
+    val e1 = TrackingEmitter(marker = "[E1]")
+    val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+    val closeCountWhileRunning = AtomicInteger(-1)
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config = noProbeConfig(),
+        providedBackend = null,
+        backendFactory = {
+          app.swapProfile(restagedProfile, e1, targetFps = 60)
+          backend
+        },
+        clock = FakeTestClock(1_000L),
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+      )
+    app.swapProfile(initialProfile, e1, targetFps = 30)
+    backend.onWrite = { bytes ->
+      if (bytes.toString(StandardCharsets.UTF_8).contains("[E1]")) {
+        closeCountWhileRunning.compareAndSet(-1, e1.closeCount.get())
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("StartupSameEmitter")) }
+
+    assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p2")
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun run_sameEmitterRestagedBeforeStartupFailure_closesEmitterOnceAfterClose() = runTimed {
+    val initialProfile = NamedProfile("p1", StandardTerminalProfile())
+    val restagedProfile = NamedProfile("p2", StandardTerminalProfile())
+    val e1 = TrackingEmitter(marker = "[E1]")
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config = noProbeConfig(),
+        providedBackend = null,
+        backendFactory = {
+          app.swapProfile(restagedProfile, e1, targetFps = 30)
+          error("simulated startup failure")
+        },
+        clock = FakeTestClock(1_000L),
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+      )
+    app.swapProfile(initialProfile, e1, targetFps = 30)
+
+    val failure = runCatching {
+      app.run(initialDocument = encodeGreetingDocument("StartupFail"))
+    }
+      .exceptionOrNull()
+
+    assertThat(failure).isInstanceOf(IllegalStateException::class.java)
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+    app.close()
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun swapProfile_sameEmitterConcurrentWithShutdown_closesEmitterOnce() = runTimed {
+    val initialProfile = NamedProfile("init", StandardTerminalProfile())
+    val lateProfile = NamedProfile("late", StandardTerminalProfile())
+    val reswapProfile = NamedProfile("reswap", StandardTerminalProfile())
+    repeat(15) {
+      val initialEmitter = TrackingEmitter(marker = "[INIT]")
+      val lateEmitter = TrackingEmitter(marker = "[LATE]")
+      val backend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+      val triggered = AtomicBoolean(false)
+      var reswapThread: Thread? = null
+      lateinit var app: RcliTerminalApp
+      app =
+        RcliTerminalApp(
+          config = noProbeConfig(),
+          providedBackend = null,
+          backendFactory = {
+            app.swapProfile(lateProfile, lateEmitter, targetFps = 30)
+            backend
+          },
+          clock = FakeTestClock(1_000L),
+          bitmapLoader = DefaultBitmapLoader,
+          pollDispatcher = Dispatchers.IO,
+        )
+      app.swapProfile(initialProfile, initialEmitter, targetFps = 30)
+      backend.onWrite = { bytes ->
+        if (
+          bytes.toString(StandardCharsets.UTF_8).contains("[LATE]") &&
+            triggered.compareAndSet(false, true)
+        ) {
+          val thread = Thread { app.swapProfile(reswapProfile, lateEmitter, targetFps = 60) }
+          reswapThread = thread
+          thread.start()
+          app.stop()
+        }
+      }
+
+      app.run(initialDocument = encodeGreetingDocument("ShutdownRace"))
+      reswapThread?.join(2_000L)
+
+      assertThat(initialEmitter.closeCount.get()).isEqualTo(1)
+      assertThat(lateEmitter.closeCount.get()).isEqualTo(1)
+    }
+  }
 }
