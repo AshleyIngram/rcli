@@ -8,6 +8,7 @@ import androidx.compose.remote.core.operations.PathData
 import androidx.compose.remote.core.operations.Utils
 import androidx.compose.remote.core.operations.layout.modifiers.GraphicsLayerModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
+import androidx.compose.remote.core.operations.paint.PaintPathEffects
 import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.context.DecodedBitmap
@@ -844,6 +845,131 @@ class KittyHybridPaintContextEdgeCaseTest {
   }
 
   @Test
+  fun drawPath_reRecordedWithDifferentNanOpcode_resyncsAndUpdatesRenderedPixels() {
+    val (remote, surface, ctx) = newFixture()
+    val filledRect = rectPathData(0f, 0f, 40f, 32f)
+    remote.loadPathData(1, 0, filledRect)
+    ctx.use {
+      applySolidColor(it, 0xFFFF0000.toInt())
+      it.drawPath(1, 0f, 1f)
+      it.endFrame()
+      val frame1Layer = surface.buildFrame().graphicsLayers.single()
+      assertEquals(0xFF, pixelAt(frame1Layer, 20 - frame1Layer.bounds.left * 8, 16)[3])
+
+      // Same length & coordinates, but replace the 2nd LINE NaN verb with DONE -> 0-area segment.
+      val truncated = filledRect.copyOf()
+      truncated[8] = Utils.asNan(PathData.DONE)
+      remote.loadPathData(1, 0, truncated)
+      surface.reset()
+      it.reset()
+      applySolidColor(it, 0xFFFF0000.toInt())
+      it.drawPath(1, 0f, 1f)
+      it.endFrame()
+    }
+    assertTrue(surface.buildFrame().graphicsLayers.isEmpty())
+  }
+
+  @Test
+  fun combinePath_inPlaceXorAcrossReset_producesIdenticalPixelsEachFrame() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadPathData(10, 0, rectPathData(0f, 0f, 32f, 32f))
+    remote.loadPathData(20, 0, rectPathData(16f, 0f, 48f, 32f))
+    ctx.use {
+      applySolidColor(it, 0xFF33AA55.toInt())
+      it.combinePath(10, 10, 20, PathCombine.OP_XOR)
+      it.drawPath(10, 0f, 1f)
+      it.endFrame()
+      val layer1 = surface.buildFrame().graphicsLayers.single()
+      val px1 = layer1.copyRgbaPixels()
+      assertEquals(0xFF, pixelAt(layer1, 8 - layer1.bounds.left * 8, 16)[3])
+      assertEquals(0, pixelAt(layer1, 24 - layer1.bounds.left * 8, 16)[3])
+
+      surface.reset()
+      it.reset()
+      applySolidColor(it, 0xFF33AA55.toInt())
+      it.combinePath(10, 10, 20, PathCombine.OP_XOR)
+      it.drawPath(10, 0f, 1f)
+      it.endFrame()
+      val layer2 = surface.buildFrame().graphicsLayers.single()
+      assertEquals(layer1.bounds, layer2.bounds)
+      assertTrue(px1.contentEquals(layer2.copyRgbaPixels()))
+    }
+  }
+
+  @Test
+  fun tweenPath_inPlaceAcrossReset_producesIdenticalPixelsEachFrame() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadPathData(10, 0, rectPathData(0f, 0f, 16f, 16f))
+    remote.loadPathData(20, 0, rectPathData(32f, 0f, 48f, 16f))
+    ctx.use {
+      applySolidColor(it, 0xFF2288EE.toInt())
+      it.tweenPath(10, 10, 20, 0.5f)
+      it.drawPath(10, 0f, 1f)
+      it.endFrame()
+      val layer1 = surface.buildFrame().graphicsLayers.single()
+      val px1 = layer1.copyRgbaPixels()
+
+      surface.reset()
+      it.reset()
+      applySolidColor(it, 0xFF2288EE.toInt())
+      it.tweenPath(10, 10, 20, 0.5f)
+      it.drawPath(10, 0f, 1f)
+      it.endFrame()
+      val layer2 = surface.buildFrame().graphicsLayers.single()
+      assertEquals(layer1.bounds, layer2.bounds)
+      assertTrue(px1.contentEquals(layer2.copyRgbaPixels()))
+    }
+  }
+
+  @Test
+  fun drawLine_pathDashEffectWithUnsyncedStampPath_syncsStampAndRendersDashes() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadPathData(77, 0, rectPathData(-3f, -3f, 3f, 3f))
+    remote.loadPathData(78, 0, rectPathData(-3f, -3f, 3f, 3f))
+    ctx.use {
+      val strokeBundle = PaintBundle()
+      strokeBundle.setColor(0xFFFFFFFF.toInt())
+      strokeBundle.setStyle(PaintBundle.STYLE_STROKE)
+      strokeBundle.setStrokeWidth(2f)
+      strokeBundle.setPathEffect(
+        floatArrayOf(
+          Float.fromBits(PaintPathEffects.PATH_DASH),
+          Float.fromBits(77),
+          24f,
+          0f,
+          Float.fromBits(0),
+        ),
+      )
+      it.replacePaint(strokeBundle)
+      it.drawLine(0f, 32f, 96f, 32f)
+
+      val fillBundle = PaintBundle()
+      fillBundle.setColor(0xFF00FF00.toInt())
+      fillBundle.setStyle(PaintBundle.STYLE_FILL)
+      fillBundle.setPathEffect(
+        floatArrayOf(
+          Float.fromBits(PaintPathEffects.PATH_DASH),
+          Float.fromBits(78),
+          24f,
+          0f,
+          Float.fromBits(0),
+        ),
+      )
+      it.replacePaint(fillBundle)
+      it.drawRect(0f, 64f, 64f, 96f)
+      it.endFrame()
+      assertTrue(it.compositor.paths.contains(77))
+      assertTrue(it.compositor.paths.contains(78))
+    }
+    val layer = surface.buildFrame().graphicsLayers.single()
+    val lx = layer.bounds.left * 8
+    val ly = layer.bounds.top * 16
+    // Gap midpoint at x=12 must be transparent; stamp at x=24 must be opaque.
+    assertEquals(0, pixelAt(layer, 12 - lx, 32 - ly)[3])
+    assertEquals(0xFF, pixelAt(layer, 24 - lx, 32 - ly)[3])
+  }
+
+  @Test
   fun close_calledTwice_isIdempotentAndRejectsSubsequentDraws() {
     val (_, _, ctx) = newFixture()
     ctx.close()
@@ -851,5 +977,6 @@ class KittyHybridPaintContextEdgeCaseTest {
     assertTrue(ctx.compositor.isClosed)
     assertFailsWith<IllegalStateException> { ctx.drawRect(0f, 0f, 16f, 16f) }
     assertFailsWith<IllegalStateException> { ctx.endFrame() }
+    assertFailsWith<IllegalStateException> { ctx.reset() }
   }
 }

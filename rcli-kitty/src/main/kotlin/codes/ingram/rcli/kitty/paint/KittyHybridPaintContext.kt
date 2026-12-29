@@ -41,9 +41,21 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-private class SyncedPathEntry(val data: FloatArray?, val winding: Int) {
+private class SyncedPathEntry(
+  val data: FloatArray?,
+  val winding: Int,
+  val isDerived: Boolean = false,
+) {
   fun matches(remoteData: FloatArray, remoteWinding: Int): Boolean =
-    winding == remoteWinding && data != null && data.contentEquals(remoteData)
+    winding == remoteWinding && data != null && floatArraysRawEquals(data, remoteData)
+}
+
+private fun floatArraysRawEquals(a: FloatArray, b: FloatArray): Boolean {
+  if (a.size != b.size) return false
+  for (i in a.indices) {
+    if (a[i].toRawBits() != b[i].toRawBits()) return false
+  }
+  return true
 }
 
 private data class GlFrame(val parentMatrix: Matrix2D, val savedMatrixFloor: Int)
@@ -82,12 +94,14 @@ class KittyHybridPaintContext(
   override fun replacePaint(paintBundle: PaintBundle) = paintStack.replace(this, paintBundle)
 
   override fun reset() {
+    compositor.checkNotClosed()
     while (gridClipDepth > 0) popGridClip()
     gridClipDepthStack.clear()
     matrixSaved.clear()
     glFrames.clear()
     currentMatrix = Matrix2D.IDENTITY
     paintStack.reset()
+    syncedPaths.entries.removeIf { it.value.isDerived }
     compositor.reset()
   }
 
@@ -277,12 +291,13 @@ class KittyHybridPaintContext(
     ensurePathSynced(id)
     val path = compositor.paths.get(id) ?: return
     val paint = paintStack.current
+    val pad = strokePad(paint)
     val bounds =
       if (path.fillMode.isInverse) {
         CellRect(0, 0, metrics.columns, metrics.rows)
       } else {
         val pb = path.bounds
-        mapDrawBounds(pb.left, pb.top, pb.right, pb.bottom, strokePad(paint))
+        mapDrawBounds(pb.left, pb.top, pb.right, pb.bottom, pad)
       }
     drawVector(bounds, paint) { it.drawPath(id, paint, start, end) }
   }
@@ -294,6 +309,7 @@ class KittyHybridPaintContext(
     val p1 = compositor.paths.get(path1Id) ?: return
     val p2 = compositor.paths.get(path2Id) ?: return
     val paint = paintStack.current
+    val pad = strokePad(paint)
     val bounds =
       if (p1.fillMode.isInverse || p2.fillMode.isInverse) {
         CellRect(0, 0, metrics.columns, metrics.rows)
@@ -305,7 +321,7 @@ class KittyHybridPaintContext(
           min(b1.top, b2.top),
           max(b1.right, b2.right),
           max(b1.bottom, b2.bottom),
-          strokePad(paint),
+          pad,
         )
       }
     drawVector(bounds, paint) { it.drawTweenPath(path1Id, path2Id, tween, paint, start, stop) }
@@ -573,6 +589,7 @@ class KittyHybridPaintContext(
     if (!allFinite(centerX, centerY, radius, startAngle, warpRadiusOffset) || radius <= 0f) return
     val pathData = buildCircleArcPathData(centerX, centerY, radius, startAngle)
     if (!compositor.paths.put(HybridTextSupport.CIRCLE_TEMP_PATH_ID, pathData)) return
+    syncedPaths.remove(HybridTextSupport.CIRCLE_TEMP_PATH_ID)
     val paint = paintStack.current
     val fontBytes = resolveFontBytes(paint)
     val pad = abs(warpRadiusOffset) + safeTextSize(paint, metrics) + strokePad(paint)
@@ -608,7 +625,15 @@ class KittyHybridPaintContext(
     )
 
   private fun strokePad(paint: PaintState, forceStroke: Boolean = false): Float =
-    computeStrokePad(paint, forceStroke, compositor.paths::get, currentMatrix)
+    computeStrokePad(
+      paint,
+      forceStroke,
+      { id ->
+        ensurePathSynced(id)
+        compositor.paths.get(id)
+      },
+      currentMatrix,
+    )
 
   private fun drawVector(
     cellBounds: CellRect,
@@ -647,7 +672,7 @@ class KittyHybridPaintContext(
   private fun markPathDerived(id: Int) {
     val remoteData = mContext.getPathData(id)?.copyOf()
     val remoteWinding = mContext.mRemoteComposeState.getPathWinding(id)
-    syncedPaths[id] = SyncedPathEntry(remoteData, remoteWinding)
+    syncedPaths[id] = SyncedPathEntry(remoteData, remoteWinding, isDerived = true)
   }
 
   private fun ensurePathSynced(id: Int) {
