@@ -8,6 +8,7 @@ import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalFrameEmitter
+import codes.ingram.rcli.tty.TerminalBackend
 import codes.ingram.rcli.tty.TerminalProtocolOptions
 import codes.ingram.rcli.tty.TerminalRenderer
 import codes.ingram.rcli.tty.TerminalRendererFactory
@@ -220,6 +221,83 @@ class RcliTerminalAppEmitterHandleTest {
       assertThat(replacement.closeCount.get()).isEqualTo(1)
       assertThat(replacement.emitAfterClose.get()).isEqualTo(0)
     }
+  }
+
+  @Test
+  fun swapProfile_concurrentWithApplyProbedCapabilities_neverEmitsAfterClose() = runTimed {
+    val base = StandardTerminalProfile()
+    val p0 = NamedProfile("p0-staged", base)
+    val p1 = NamedProfile("p1-mid-probe", base)
+    val e0 = GuardedCloseableEmitter(marker = "[E0_STAGED]")
+    val e1 = GuardedCloseableEmitter(marker = "[E1_MID_PROBE]")
+    val probeTriggered = AtomicBoolean(false)
+    val pausedInApplyProbe = AtomicBoolean(false)
+    val enteredApplyProbeSize = CountDownLatch(1)
+    val resumeApplyProbeSize = CountDownLatch(1)
+    val e0CloseAfterSwap = AtomicInteger(-1)
+    val e0CloseDuringEmit = AtomicInteger(-1)
+    val innerBackend =
+      TestTerminalBackend(
+        initialSize = TerminalSize(40, 8),
+        env = mapOf("COLORTERM" to "truecolor"),
+      )
+    innerBackend.autoResponder = { bytes ->
+      if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+        probeTriggered.set(true)
+        "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+          .toByteArray(StandardCharsets.UTF_8)
+      } else {
+        null
+      }
+    }
+    val backend =
+      object : TerminalBackend by innerBackend {
+        override fun size(): TerminalSize {
+          if (probeTriggered.get() && pausedInApplyProbe.compareAndSet(false, true)) {
+            enteredApplyProbeSize.countDown()
+            resumeApplyProbeSize.await(2, TimeUnit.SECONDS)
+          }
+          return innerBackend.size()
+        }
+      }
+    lateinit var app: RcliTerminalApp
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            capabilities = null,
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    app.swapProfile(p0, e0, targetFps = 30)
+    innerBackend.onWrite = { bytes ->
+      if (bytes.toString(StandardCharsets.UTF_8).contains("[E0_STAGED]")) {
+        e0CloseDuringEmit.compareAndSet(-1, e0.closeCount.get())
+        app.stop()
+      }
+    }
+    val swapThread = Thread {
+      if (enteredApplyProbeSize.await(2, TimeUnit.SECONDS)) {
+        app.swapProfile(p1, e1, targetFps = 60)
+        e0CloseAfterSwap.set(e0.closeCount.get())
+        resumeApplyProbeSize.countDown()
+      }
+    }
+    swapThread.start()
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("ApplyProbeVsSwap")) }
+    swapThread.join(2_000L)
+
+    assertThat(probeTriggered.get()).isTrue()
+    assertThat(pausedInApplyProbe.get()).isTrue()
+    assertThat(e0CloseAfterSwap.get()).isEqualTo(0)
+    assertThat(e0CloseDuringEmit.get()).isEqualTo(0)
+    assertThat(e0.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e0.closeCount.get()).isEqualTo(1)
+    assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e1.closeCount.get()).isEqualTo(1)
   }
 
   private class GuardedCloseableEmitter(
