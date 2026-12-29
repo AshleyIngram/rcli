@@ -245,12 +245,31 @@ class StandardPaintContextTest {
     assertThat(harness.paint.matrixStack.current).isEqualTo(Matrix2D.IDENTITY)
     assertThat(harness.grid.currentClip).isEqualTo(CellRect(0, 0, 6, 4))
 
-    // Non-finite transforms are ignored without mutating matrix state.
+    // Non-finite transforms and partial-NaN pivots are ignored without mutating matrix state.
     harness.paint.translate(Float.NaN, 16f)
     harness.paint.scale(Float.POSITIVE_INFINITY, 1f)
+    harness.paint.matrixScale(Float.NaN, 2f, Float.NaN, Float.NaN)
+    harness.paint.matrixScale(2f, 3f, Float.NaN, 10f)
+    harness.paint.matrixScale(2f, 3f, 10f, Float.NaN)
+    harness.paint.matrixScale(2f, 2f, Float.POSITIVE_INFINITY, 0f)
     harness.paint.matrixRotate(Float.NaN, 0f, 0f)
+    harness.paint.matrixRotate(Float.NaN, Float.NaN, Float.NaN)
+    harness.paint.matrixRotate(90f, Float.NaN, 10f)
+    harness.paint.matrixRotate(90f, 10f, Float.NaN)
+    harness.paint.matrixRotate(90f, Float.NEGATIVE_INFINITY, 0f)
     harness.paint.matrixSkew(0f, Float.NEGATIVE_INFINITY)
     assertThat(harness.paint.matrixStack.current).isEqualTo(Matrix2D.IDENTITY)
+
+    // NaN pivots in matrixScale/matrixRotate represent origin (0, 0) per RemoteCompose contract.
+    harness.paint.save()
+    harness.paint.matrixScale(2f, 3f, Float.NaN, Float.NaN)
+    assertThat(harness.paint.matrixStack.current).isEqualTo(Matrix2D.IDENTITY.scale(2f, 3f, 0f, 0f))
+    harness.paint.restore()
+
+    harness.paint.save()
+    harness.paint.matrixRotate(90f, Float.NaN, Float.NaN)
+    assertThat(harness.paint.matrixStack.current).isEqualTo(Matrix2D.IDENTITY.rotate(90f, 0f, 0f))
+    harness.paint.restore()
 
     // Non-finite clipRect pushes EMPTY clip (blocking draws) and stays balanced with restore().
     harness.paint.save()

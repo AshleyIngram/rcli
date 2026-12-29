@@ -165,27 +165,33 @@ class SkikoReferencePaintContext(context: RemoteContext) : PaintContext(context)
   }
 
   override fun matrixScale(scaleX: Float, scaleY: Float, centerX: Float, centerY: Float) {
-    if (!allFinite(scaleX, scaleY, centerX, centerY)) return
+    val origin = centerX.isNaN() && centerY.isNaN()
+    val cx = if (origin) 0f else centerX
+    val cy = if (origin) 0f else centerY
+    if (!allFinite(scaleX, scaleY, cx, cy)) return
     val sx = scaleX.toDouble()
     val sy = scaleY.toDouble()
-    val tx = centerX.toDouble() * (1.0 - sx)
-    val ty = centerY.toDouble() * (1.0 - sy)
+    val tx = cx.toDouble() * (1.0 - sx)
+    val ty = cy.toDouble() * (1.0 - sy)
     if (canCompose(matrixStack.current, sx, 0.0, tx, 0.0, sy, ty)) {
-      matrixStack.scale(scaleX, scaleY, centerX, centerY)
+      matrixStack.scale(scaleX, scaleY, cx, cy)
     }
   }
 
   override fun matrixRotate(rotate: Float, pivotX: Float, pivotY: Float) {
-    if (!allFinite(rotate, pivotX, pivotY)) return
+    val origin = pivotX.isNaN() && pivotY.isNaN()
+    val pxF = if (origin) 0f else pivotX
+    val pyF = if (origin) 0f else pivotY
+    if (!allFinite(rotate, pxF, pyF)) return
     val rad = rotate.toDouble() * (PI / 180.0)
     val cosVal = cos(rad)
     val sinVal = sin(rad)
-    val px = pivotX.toDouble()
-    val py = pivotY.toDouble()
+    val px = pxF.toDouble()
+    val py = pyF.toDouble()
     val tx = px - px * cosVal + py * sinVal
     val ty = py - px * sinVal - py * cosVal
     if (canCompose(matrixStack.current, cosVal, -sinVal, tx, sinVal, cosVal, ty)) {
-      matrixStack.rotate(rotate, pivotX, pivotY)
+      matrixStack.rotate(rotate, pxF, pyF)
     }
   }
 
