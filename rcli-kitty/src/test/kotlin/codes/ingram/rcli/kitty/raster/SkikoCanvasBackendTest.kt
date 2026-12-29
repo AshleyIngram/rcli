@@ -6,6 +6,7 @@ import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.paint.ColorFilterSpec
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
+import codes.ingram.rcli.core.paint.TypefaceSpec
 import codes.ingram.rcli.core.surface.CellRect
 import com.google.common.truth.Truth.assertThat
 import kotlin.math.abs
@@ -573,6 +574,56 @@ class SkikoCanvasBackendTest {
         bad.drawTextOnPath("Hi", pathId = 999, hOffset = 0f, vOffset = 0f, paint = textPaint)
         bad.drawTextOnPath("Hi", pathId = 1, hOffset = Float.NaN, vOffset = 0f, paint = textPaint)
         assertThat(bad.readRgbaRegion().all { it == 0.toByte() }).isTrue()
+      }
+    }
+  }
+
+  @Test
+  fun familyCandidates_genericAndNamedSpecs_prioritizesMatchingCrossPlatformFallbacks() {
+    val sans =
+      SkikoTypefaceResolver.familyCandidates(
+        TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SANS_SERIF, weight = 400, italic = false),
+      )
+    assertThat(sans.first()).isEqualTo("sans-serif")
+    assertThat(sans).contains("Helvetica Neue")
+    assertThat(sans.last()).isNull()
+    assertThat(sans).containsNoDuplicates()
+
+    val serif =
+      SkikoTypefaceResolver.familyCandidates(
+        TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SERIF, weight = 400, italic = false),
+      )
+    assertThat(serif.first()).isEqualTo("serif")
+    assertThat(serif.indexOf("Times New Roman")).isLessThan(serif.indexOf("Helvetica Neue"))
+
+    val mono =
+      SkikoTypefaceResolver.familyCandidates(
+        TypefaceSpec.Generic(PaintBundle.FONT_TYPE_MONOSPACE, weight = 400, italic = false),
+      )
+    assertThat(mono.first()).isEqualTo("monospace")
+    assertThat(mono.indexOf("Menlo")).isLessThan(mono.indexOf("Helvetica Neue"))
+
+    val named =
+      SkikoTypefaceResolver.familyCandidates(
+        TypefaceSpec.Named("NonExistentCustomFont", weight = 400, italic = false),
+      )
+    assertThat(named.first()).isEqualTo("NonExistentCustomFont")
+    assertThat(named).contains("Helvetica Neue")
+    assertThat(named.last()).isNull()
+  }
+
+  @Test
+  fun resolve_genericAndUnknownNamedSpecs_returnsNonEmptyGlyphBearingTypeface() {
+    val specs =
+      listOf(
+        TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SANS_SERIF, weight = 400, italic = false),
+        TypefaceSpec.Generic(PaintBundle.FONT_TYPE_SERIF, weight = 400, italic = true),
+        TypefaceSpec.Generic(PaintBundle.FONT_TYPE_MONOSPACE, weight = 700, italic = false),
+        TypefaceSpec.Named("DefinitelyNonExistentFontFamily_12345", weight = 400, italic = false),
+      )
+    for (spec in specs) {
+      SkikoTypefaceResolver.resolve(spec, fontBytes = null).use { tf ->
+        assertThat(tf.getUTF32Glyph('A'.code)).isNotEqualTo(0.toShort())
       }
     }
   }

@@ -7,7 +7,6 @@ import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.paint.GradientSpec
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.PaintState
-import codes.ingram.rcli.core.paint.TypefaceSpec
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -20,12 +19,8 @@ import org.jetbrains.skia.Color4f
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorFilter
 import org.jetbrains.skia.ColorType
-import org.jetbrains.skia.Data
 import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.Font
-import org.jetbrains.skia.FontMgr
-import org.jetbrains.skia.FontSlant
-import org.jetbrains.skia.FontStyle
 import org.jetbrains.skia.Gradient
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageFilter
@@ -41,7 +36,6 @@ import org.jetbrains.skia.RRect
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
 import org.jetbrains.skia.Shader
-import org.jetbrains.skia.Typeface
 
 internal const val MAX_BLUR_SIGMA: Float = 256f
 private const val FULL_WHITE_ARGB: Int = 0xFFFFFFFF.toInt()
@@ -423,30 +417,8 @@ internal fun withResolvedFont(
   val size = paintState.textSize
   if (!size.isFinite() || size <= 0f) return
   val clampedSize = size.coerceAtMost(SkikoCanvasBackend.MAX_SURFACE_DIMENSION.toFloat())
-  val typeface = resolveTypeface(paintState.typeface, fontBytes)
+  val typeface = SkikoTypefaceResolver.resolve(paintState.typeface, fontBytes)
   typeface.use { tf -> Font(tf, clampedSize).use(block) }
-}
-
-private fun resolveTypeface(spec: TypefaceSpec, fontBytes: ByteArray?): Typeface {
-  if (fontBytes != null && fontBytes.isNotEmpty()) {
-    val custom = Data.makeFromBytes(fontBytes).use { FontMgr.default.makeFromData(it) }
-    if (custom != null) return custom
-  }
-  val slant = if (spec.italic) FontSlant.ITALIC else FontSlant.UPRIGHT
-  val style = FontStyle.NORMAL.withWeight(spec.weight.coerceIn(0, 1000)).withSlant(slant)
-  val family =
-    when (spec) {
-      is TypefaceSpec.Named -> spec.familyName
-      is TypefaceSpec.Generic ->
-        when (spec.family) {
-          PaintBundle.FONT_TYPE_SERIF -> "serif"
-          PaintBundle.FONT_TYPE_MONOSPACE -> "monospace"
-          else -> "sans-serif"
-        }
-    }
-  return listOf(family, "sans-serif", "serif", "monospace", null).firstNotNullOfOrNull {
-    FontMgr.default.matchFamilyStyle(it, style)
-  } ?: Typeface.makeEmpty()
 }
 
 internal fun buildBlurFilter(
