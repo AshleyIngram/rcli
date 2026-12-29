@@ -82,7 +82,7 @@ class InteractiveFocusAndInputTest {
         // Negative control: drag beyond touch slop suppresses onClick.
         harness.actions.clear()
         harness.sendInputAndAwaitFrame("\u001B[<0;3;2M")
-        harness.backend.pushInput("\u001B[<32;12;2M")
+        harness.sendInputAndAwaitFrame("\u001B[<32;12;2M")
         harness.sendInputAndAwaitFrame("\u001B[<0;3;2m")
         assertThat(harness.actions).isEmpty()
 
