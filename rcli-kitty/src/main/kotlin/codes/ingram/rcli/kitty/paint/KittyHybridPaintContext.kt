@@ -59,7 +59,7 @@ private fun floatArraysRawEquals(a: FloatArray, b: FloatArray): Boolean {
   return true
 }
 
-private data class GlFrame(val parentMatrix: Matrix2D, val savedMatrixFloor: Int)
+internal data class GlFrame(val parentMatrix: Matrix2D, val savedMatrixFloor: Int)
 
 /**
  * Hybrid Kitty [PaintContext] combining native OSC 66 terminal text cells with Skiko-rasterized
@@ -74,11 +74,11 @@ class KittyHybridPaintContext(
   val allowFractionalTextSizing: Boolean = true,
 ) : PaintContext(context), AutoCloseable {
   private val paintStack: PaintStateStack = PaintStateStack()
-  private val matrixSaved: ArrayDeque<Matrix2D> = ArrayDeque()
-  private var currentMatrix: Matrix2D = Matrix2D.IDENTITY
-  private val glFrames: ArrayDeque<GlFrame> = ArrayDeque()
-  private val gridClipDepthStack: ArrayDeque<Int> = ArrayDeque()
-  private var gridClipDepth: Int = 0
+  internal val matrixSaved: ArrayDeque<Matrix2D> = ArrayDeque()
+  internal var currentMatrix: Matrix2D = Matrix2D.IDENTITY
+  internal val glFrames: ArrayDeque<GlFrame> = ArrayDeque()
+  internal val gridClipDepthStack: ArrayDeque<Int> = ArrayDeque()
+  internal var gridClipDepth: Int = 0
   private val syncedPaths: HashMap<Int, SyncedPathEntry> = HashMap()
   private val meshes: HashMap<Int, Mesh2D> = HashMap()
 
@@ -113,11 +113,7 @@ class KittyHybridPaintContext(
     compositor.reset()
   }
 
-  override fun endFrame() {
-    compositor.checkNotClosed()
-    while (glFrames.isNotEmpty()) endGraphicsLayer()
-    compositor.flushTo(surface)
-  }
+  override fun endFrame() = executeEndFrame()
 
   override fun close() {
     compositor.close()
@@ -138,7 +134,11 @@ class KittyHybridPaintContext(
 
   override fun matrixRestore() {
     compositor.checkNotClosed()
-    val floor = glFrames.lastOrNull()?.savedMatrixFloor ?: 0
+    val floor =
+      maxOf(
+        glFrames.lastOrNull()?.savedMatrixFloor ?: 0,
+        compositor.offscreenBitmaps.savedMatrixFloor,
+      )
     if (matrixSaved.size <= floor) return
     currentMatrix = matrixSaved.removeLast()
     val targetClipDepth = gridClipDepthStack.removeLast()
@@ -422,16 +422,15 @@ class KittyHybridPaintContext(
   override fun endGraphicsLayer() {
     compositor.checkNotClosed()
     val frame = glFrames.removeLastOrNull() ?: return
-    while (matrixSaved.size > frame.savedMatrixFloor) {
-      matrixSaved.removeLast()
-      val targetClipDepth = gridClipDepthStack.removeLast()
-      while (gridClipDepth > targetClipDepth) popGridClip()
-    }
+    unwindSavesTo(frame.savedMatrixFloor)
     currentMatrix = frame.parentMatrix
     compositor.endGraphicsLayer(frame.parentMatrix)
   }
 
-  override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) = Unit
+  override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) =
+    executeDrawToBitmap(bitmapId, mode, color)
+
+  override fun releaseOffscreenBitmaps() = executeReleaseOffscreenBitmaps()
 
   override fun getText(textID: Int): String? = mContext.getText(textID)
 
@@ -695,7 +694,7 @@ class KittyHybridPaintContext(
     }
   }
 
-  private fun popGridClip() {
+  internal fun popGridClip() {
     try {
       surface.grid.popClip()
       gridClipDepth--
@@ -704,8 +703,9 @@ class KittyHybridPaintContext(
     }
   }
 
-  private fun resolveBitmap(id: Int): DecodedBitmap? =
-    (mContext as? TerminalRemoteContext)?.getBitmap(id)
+  internal fun resolveBitmap(id: Int): DecodedBitmap? =
+    compositor.offscreenBitmaps.resolveSnapshot(id)
+      ?: (mContext as? TerminalRemoteContext)?.getBitmap(id)
 
   private fun resolveFontBytes(paint: PaintState): ByteArray? {
     val remote = mContext as? TerminalRemoteContext ?: return null

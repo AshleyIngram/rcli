@@ -99,6 +99,8 @@ class HybridLayerCompositor(
   private val nonRectClipStack: ArrayDeque<Int> = ArrayDeque()
   private var nonRectClipCount: Int = 0
   private val offscreenLayers: ArrayDeque<OffscreenLayerEntry> = ArrayDeque()
+  internal val offscreenBitmaps: OffscreenBitmapManager =
+    OffscreenBitmapManager(paths, bitmapResolver)
   private var flushed: Boolean = false
   private var closed: Boolean = false
 
@@ -123,9 +125,12 @@ class HybridLayerCompositor(
   val hasNonRectClip: Boolean
     get() = nonRectClipCount > 0
 
-  /** Whether a `GraphicsLayer` offscreen capture is currently active. */
+  /** Whether a `GraphicsLayer` or `DRAW_TO_BITMAP` offscreen capture is currently active. */
   val isInsideGraphicsLayer: Boolean
-    get() = offscreenLayers.isNotEmpty()
+    get() = offscreenLayers.isNotEmpty() || offscreenBitmaps.isActive
+
+  private val activeOffscreenBackend: SkikoCanvasBackend?
+    get() = offscreenLayers.lastOrNull()?.backend ?: offscreenBitmaps.activeBackend
 
   /** Whether [close] has been invoked. */
   val isClosed: Boolean
@@ -157,7 +162,7 @@ class HybridLayerCompositor(
     block: (SkikoCanvasBackend) -> Unit,
   ) {
     checkNotClosed()
-    val offscreen = offscreenLayers.lastOrNull()?.backend
+    val offscreen = activeOffscreenBackend
     if (offscreen != null) {
       offscreen.setMatrix(currentMatrix)
       block(offscreen)
@@ -170,7 +175,7 @@ class HybridLayerCompositor(
   /** Saves transform/clip state on the active root planes or active offscreen graphics layer. */
   fun save() {
     checkNotClosed()
-    val offscreen = offscreenLayers.lastOrNull()?.backend
+    val offscreen = activeOffscreenBackend
     if (offscreen != null) {
       offscreen.save()
       return
@@ -184,7 +189,7 @@ class HybridLayerCompositor(
   /** Restores transform/clip state and synchronizes [restoredMatrix] across allocated planes. */
   fun restore(restoredMatrix: Matrix2D) {
     checkNotClosed()
-    val offscreen = offscreenLayers.lastOrNull()?.backend
+    val offscreen = activeOffscreenBackend
     if (offscreen != null) {
       offscreen.restore()
       offscreen.setMatrix(restoredMatrix)
@@ -206,7 +211,7 @@ class HybridLayerCompositor(
   /** Updates the active transform matrix on allocated planes or the active offscreen layer. */
   fun setMatrix(matrix: Matrix2D) {
     checkNotClosed()
-    val offscreen = offscreenLayers.lastOrNull()?.backend
+    val offscreen = activeOffscreenBackend
     if (offscreen != null) {
       offscreen.setMatrix(matrix)
       return
@@ -217,7 +222,7 @@ class HybridLayerCompositor(
 
   internal fun recordClip(clip: RecordedClip, matrix: Matrix2D, isNonRect: Boolean) {
     checkNotClosed()
-    val offscreen = offscreenLayers.lastOrNull()?.backend
+    val offscreen = activeOffscreenBackend
     if (offscreen != null) {
       offscreen.setMatrix(matrix)
       applyClip(offscreen, clip)
@@ -272,7 +277,7 @@ class HybridLayerCompositor(
     } finally {
       entry.backend.close()
     }
-    val parentOffscreen = offscreenLayers.lastOrNull()?.backend
+    val parentOffscreen = activeOffscreenBackend
     if (parentOffscreen != null) {
       parentOffscreen.setMatrix(restoredParentMatrix)
     } else {
@@ -291,6 +296,7 @@ class HybridLayerCompositor(
     while (offscreenLayers.isNotEmpty()) {
       endGraphicsLayer(offscreenLayers.last().parentMatrix)
     }
+    offscreenBitmaps.finishActiveTarget()
     emitLayerIfVisible(backgroundBackend, BACKGROUND_LAYER_ID, BACKGROUND_Z_INDEX, surface)
     emitLayerIfVisible(foregroundBackend, FOREGROUND_LAYER_ID, FOREGROUND_Z_INDEX, surface)
     flushed = true
@@ -300,6 +306,7 @@ class HybridLayerCompositor(
   fun reset() {
     checkNotClosed()
     closeOffscreenLayers()
+    offscreenBitmaps.finishActiveTarget()
     backgroundBackend?.clear(0)
     foregroundBackend?.clear(0)
     textMask.fill(false)
@@ -316,6 +323,7 @@ class HybridLayerCompositor(
     if (closed) return
     closed = true
     closeOffscreenLayers()
+    offscreenBitmaps.releaseAll()
     backgroundBackend?.close()
     backgroundBackend = null
     foregroundBackend?.close()
@@ -464,7 +472,7 @@ class HybridLayerCompositor(
     if (scaleX == 0f || scaleY == 0f) return
     val rgba = entry.backend.readRgbaRegion()
     if (!hasVisibleAlpha(rgba)) return
-    val parentOffscreen = offscreenLayers.lastOrNull()?.backend
+    val parentOffscreen = activeOffscreenBackend
     if (parentOffscreen != null) {
       blitOffscreenLayer(parentOffscreen, entry, rgba)
     } else {

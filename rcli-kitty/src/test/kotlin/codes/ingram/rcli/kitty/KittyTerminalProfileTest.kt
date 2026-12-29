@@ -30,9 +30,9 @@ class KittyTerminalProfileTest {
     assertThat(profile.classifiedOpcodes).isSameInstanceAs(otherProfile.classifiedOpcodes)
 
     val counts = profile.classifiedOpcodes.values.groupingBy { it }.eachCount()
-    assertThat(counts[SupportLevel.SUPPORTED]).isEqualTo(163)
+    assertThat(counts[SupportLevel.SUPPORTED]).isEqualTo(164)
     assertThat(counts[SupportLevel.APPROXIMATED]).isEqualTo(3)
-    assertThat(counts[SupportLevel.UNSUPPORTED]).isEqualTo(18)
+    assertThat(counts[SupportLevel.UNSUPPORTED]).isEqualTo(17)
 
     for ((opcode, level) in profile.classifiedOpcodes) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(level)
@@ -82,6 +82,7 @@ class KittyTerminalProfileTest {
         Operations.DATA_FONT,
         Operations.MODIFIER_GRAPHICS_LAYER,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN_ON_PATH,
+        Operations.DRAW_TO_BITMAP,
       )
 
     for (opcode in upgradedOpcodes) {
@@ -100,13 +101,12 @@ class KittyTerminalProfileTest {
     assertThat(profile.opcodeSupport(Operations.DRAW_TEXT_ON_CIRCLE))
       .isEqualTo(SupportLevel.APPROXIMATED)
 
-    // Kept UNSUPPORTED (18)
+    // Kept UNSUPPORTED (17)
     val expectedUnsupported =
       listOf(
         Operations.DATA_SHADER,
         Operations.LAYOUT_CUSTOM,
         Operations.MATRIX_FROM_MESH_2D,
-        Operations.DRAW_TO_BITMAP,
         Operations.PLAY_SOUND,
         Operations.DATA_SOUND,
         Operations.SOUND_EXPRESSION,
@@ -122,7 +122,7 @@ class KittyTerminalProfileTest {
         Operations.SET_TEXTURE_3D,
         Operations.MESH_PRIMITIVE_3D,
       )
-    assertThat(expectedUnsupported).hasSize(18)
+    assertThat(expectedUnsupported).hasSize(17)
     for (opcode in expectedUnsupported) {
       assertThat(profile.classifiedOpcodes).containsKey(opcode)
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.UNSUPPORTED)
