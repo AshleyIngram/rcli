@@ -484,6 +484,42 @@ internal fun buildCircleArcPathData(
   return out
 }
 
+internal class TextBoundsInput(
+  val text: String,
+  val paint: PaintState,
+  val fontBytes: ByteArray?,
+)
+
+internal fun measureHybridTextBounds(
+  input: TextBoundsInput,
+  sizing: TextSizingChoice,
+  nativeEligible: Boolean,
+  metrics: TerminalMetrics,
+  clip: CellRect,
+  bounds: FloatArray,
+) {
+  val exceedsClip =
+    !clip.isEmpty &&
+      sizing.cellSpan > 1 &&
+      run {
+        val displayWidth = UnicodeTextMeasurer.displayWidth(input.text)
+        displayWidth > 0 &&
+          (displayWidth.toLong() * sizing.cellSpan.toLong() > clip.width.toLong() ||
+            sizing.cellSpan > clip.height)
+      }
+  if (sizing.forceSkiko || !nativeEligible || exceedsClip) {
+    measureTextWithSkiko(input.text, input.paint, input.fontBytes, bounds)
+    return
+  }
+  UnicodeTextMeasurer.measureBounds(
+    text = input.text,
+    start = 0,
+    end = input.text.length,
+    metrics = HybridTextSupport.scaledMetrics(metrics, sizing.layoutScale),
+    outBounds = bounds,
+  )
+}
+
 internal fun measureTextWithSkiko(
   text: String,
   paint: PaintState,
