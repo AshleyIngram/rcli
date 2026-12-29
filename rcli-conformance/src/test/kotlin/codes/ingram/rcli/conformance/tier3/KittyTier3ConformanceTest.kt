@@ -153,17 +153,19 @@ class KittyTier3ConformanceTest {
   @Test
   fun feed_malformedApcGAndOsc66_recordsErrorsWithoutCrashing() {
     val compositor = KittyVirtualTerminalCompositor(columns = 8, rows = 2)
-    // Bad base64, bad zlib, unknown image placement, malformed OSC 66 missing ';', unterminated
-    // APC.
+    // Bad base64, bad zlib, FDICT zlib (0x78 0xBB -> "eLs="), Int-overflow s*v*4, unknown image,
+    // malformed OSC 66 missing ';', and unterminated APC chunk.
     compositor.feed(
       "\u001B_Ga=t,f=32,s=1,v=1,i=1;!!!not-base64!!!\u001B\\" +
         "\u001B_Ga=t,f=32,s=1,v=1,i=2,o=z;AAAA\u001B\\" +
+        "\u001B_Ga=t,f=32,s=1,v=1,i=3,o=z;eLsAAAA=\u001B\\" +
+        "\u001B_Ga=t,f=32,s=65536,v=65536,i=4;\u001B\\" +
         "\u001B_Ga=p,i=999,p=1,c=1,r=1\u001B\\" +
         "\u001B]66;s=2\u001B\\" +
         "\u001B_Ga=t,m=1;AAAA",
     )
 
-    assertThat(compositor.malformedSequences).hasSize(5)
+    assertThat(compositor.malformedSequences).hasSize(7)
     assertThat(compositor.storedImageCount).isEqualTo(0)
     assertThat(compositor.activePlacementCount).isEqualTo(0)
   }

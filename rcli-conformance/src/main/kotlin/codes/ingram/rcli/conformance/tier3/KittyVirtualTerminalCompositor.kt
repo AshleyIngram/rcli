@@ -256,7 +256,8 @@ class KittyVirtualTerminalCompositor(val columns: Int, val rows: Int) {
         val w = ctrl["s"]?.toIntOrNull() ?: 0
         val h = ctrl["v"]?.toIntOrNull() ?: 0
         val bpp = if (format == 32) 4 else 3
-        if (w <= 0 || h <= 0 || bytes.size != w * h * bpp) {
+        val expectedBytes = w.toLong() * h.toLong() * bpp
+        if (w <= 0 || h <= 0 || bytes.size.toLong() != expectedBytes) {
           compositorErrors.add("APC G f=$format size mismatch: ${bytes.size} bytes for ${w}x$h")
           null
         } else {
@@ -341,8 +342,14 @@ class KittyVirtualTerminalCompositor(val columns: Int, val rows: Int) {
       val buf = ByteArray(4096)
       while (!inflater.finished()) {
         val count = inflater.inflate(buf)
-        if (count == 0 && inflater.needsInput()) break
-        out.write(buf, 0, count)
+        when {
+          count == 0 && inflater.needsDictionary() -> {
+            compositorErrors.add("Unsupported preset dictionary (FDICT) in APC G o=z stream")
+            return null
+          }
+          count == 0 && inflater.needsInput() -> break
+          else -> out.write(buf, 0, count)
+        }
       }
       out.toByteArray()
     } catch (e: DataFormatException) {
