@@ -14,7 +14,9 @@ import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalFrame
 import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.core.surface.TerminalMetrics
+import java.io.IOError
 import java.io.IOException
+import java.io.UncheckedIOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -38,6 +40,7 @@ internal constructor(
   private val bitmapLoader: BitmapLoader,
   private val pollDispatcher: CoroutineDispatcher,
   private val clockNanos: () -> Long,
+  private val shutdownHookRegistry: ShutdownHookRegistry? = ShutdownHookRegistry.JvmRuntime,
 ) : AutoCloseable {
 
   constructor(
@@ -46,7 +49,15 @@ internal constructor(
     clock: RemoteClock = RemoteClock.SYSTEM,
     bitmapLoader: BitmapLoader = DefaultBitmapLoader,
     pollDispatcher: CoroutineDispatcher = Dispatchers.IO,
-  ) : this(backend, config, clock, bitmapLoader, pollDispatcher, System::nanoTime)
+  ) : this(
+    backend,
+    config,
+    clock,
+    bitmapLoader,
+    pollDispatcher,
+    System::nanoTime,
+    ShutdownHookRegistry.JvmRuntime,
+  )
 
   private val stateLock = ReentrantLock()
   private val running = AtomicBoolean(false)
@@ -78,6 +89,7 @@ internal constructor(
   private var pendingGraphicsClear: Boolean = false
   private var stateGeneration: Long = 0L
   private var enteredModes: EnteredTerminalModes? = null
+  private var vtShutdownHandle: AutoCloseable? = null
   private var enteredRawMode: Boolean = false
   private var activeRouter: InputRouter? = null
 
@@ -260,7 +272,14 @@ internal constructor(
         val modes =
           TerminalSessionVt.resolveModes(config.mode, currentCapabilities, config.protocol)
         val enterSeq = TerminalSessionVt.buildEnterSequence(modes)
-        enteredModes = modes
+        val handle =
+          registerVtShutdownHandle(backend, shutdownHookRegistry) {
+            exitModesSafely(ignoreErrors = true)
+          }
+        stateLock.withLock {
+          enteredModes = modes
+          vtShutdownHandle = handle
+        }
         if (enterSeq.isNotEmpty()) {
           backend.write(enterSeq)
           backend.flush()
@@ -520,7 +539,11 @@ internal constructor(
     try {
       runAll(
         listOf(
-          ::exitModesSafely,
+          { exitModesSafely(ignoreErrors = false) },
+          {
+            stateLock.withLock { vtShutdownHandle.also { vtShutdownHandle = null } }?.close()
+            Unit
+          },
           {
             val router = activeRouter
             activeRouter = null
@@ -545,15 +568,20 @@ internal constructor(
     }
   }
 
-  private fun exitModesSafely() {
-    val modes = enteredModes ?: return
-    enteredModes = null
-    if (backend.isClosed) return
+  private fun exitModesSafely(ignoreErrors: Boolean) {
     val exitSeq = stateLock.withLock {
+      val modes = enteredModes ?: return
+      enteredModes = null
       val clearKitty = profile.capabilities.inlineGraphics && capabilities.kittyGraphics
       TerminalSessionVt.buildExitSequence(modes, config.mode, inlineDrawnRows, clearKitty)
     }
-    if (exitSeq.isNotEmpty()) {
+    if (backend.isClosed || exitSeq.isEmpty()) return
+    if (ignoreErrors) {
+      runIgnoringTeardownIoErrors {
+        backend.write(exitSeq)
+        backend.flush()
+      }
+    } else {
       backend.write(exitSeq)
       backend.flush()
     }
@@ -574,5 +602,34 @@ internal constructor(
 
   companion object {
     private val TEXT_INPUT_PROBE: TerminalInputEvent.Key = TerminalInputEvent.Key(KeyCode.PageUp)
+  }
+}
+
+private fun runIgnoringTeardownIoErrors(block: () -> Unit) {
+  try {
+    block()
+  } catch (_: IOException) {} catch (_: UncheckedIOException) {} catch (_: IOError) {} catch (
+    _: IllegalStateException,) {}
+}
+
+private fun registerVtShutdownHandle(
+  backend: TerminalBackend,
+  registry: ShutdownHookRegistry?,
+  action: () -> Unit,
+): AutoCloseable? {
+  if (backend is JLineTerminalBackend) {
+    return backend.addBeforeCloseHook(action)
+  }
+  if (registry == null) return null
+  val hook = Thread(action, "rcli-vt-shutdown")
+  return try {
+    registry.register(hook)
+    AutoCloseable {
+      try {
+        registry.unregister(hook)
+      } catch (_: IllegalStateException) {}
+    }
+  } catch (_: IllegalStateException) {
+    null
   }
 }

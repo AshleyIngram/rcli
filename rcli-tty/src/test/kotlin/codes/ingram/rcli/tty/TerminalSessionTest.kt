@@ -38,6 +38,9 @@ import codes.ingram.rcli.core.surface.TerminalMetrics
 import com.google.common.truth.Truth.assertThat
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.io.UncheckedIOException
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.time.ZoneOffset
@@ -53,6 +56,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.jline.terminal.impl.DumbTerminal
 import org.junit.jupiter.api.Test
 
 class TerminalSessionTest {
@@ -468,6 +472,189 @@ class TerminalSessionTest {
     }
     assertThat(backend.isRawMode).isFalse()
     assertThat(backend.writtenText()).contains("\u001B[0m\u001B[?25h\u001B[?1049l")
+  }
+
+  @Test
+  fun run_shutdownHookInvokedWhileActive_emitsVtExitSequenceOnceAndDoesNotDoubleEmitOnTeardown() =
+    runBlocking {
+      val registered = mutableListOf<Thread>()
+      val unregistered = mutableListOf<Thread>()
+      val registry =
+        object : ShutdownHookRegistry {
+          override fun register(hook: Thread) {
+            registered.add(hook)
+          }
+
+          override fun unregister(hook: Thread): Boolean {
+            unregistered.add(hook)
+            return true
+          }
+        }
+      val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4))
+      val session =
+        TerminalSession(
+          backend = backend,
+          config = noProbeConfig(),
+          clock = RemoteClock.SYSTEM,
+          bitmapLoader = DefaultBitmapLoader,
+          pollDispatcher = Dispatchers.IO,
+          clockNanos = System::nanoTime,
+          shutdownHookRegistry = registry,
+        )
+      var hookRan = false
+      backend.onWrite = { bytes ->
+        if (!hookRan && bytes.toString(StandardCharsets.UTF_8).contains("LIVE")) {
+          hookRan = true
+          // Simulate unclean JVM shutdown hook firing before teardownAfterRun completes.
+          registered.single().run()
+          session.requestExit()
+        }
+      }
+
+      session.use { it.run(encodeTextDocument("LIVE")) }
+
+      val out = backend.writtenText()
+      val mouseOff = "\u001B[?1006l\u001B[?1002l\u001B[?1000l"
+      val altScreenOff = "\u001B[0m\u001B[?25h\u001B[?1049l"
+      assertThat(hookRan).isTrue()
+      assertThat(registered).hasSize(1)
+      assertThat(unregistered).containsExactly(registered.single())
+      assertThat(out.windowed(mouseOff.length).count { it == mouseOff }).isEqualTo(1)
+      assertThat(out.windowed(altScreenOff.length).count { it == altScreenOff }).isEqualTo(1)
+    }
+
+  @Test
+  fun run_normalExit_unregistersVtShutdownHookWithoutLeaking() = runBlocking {
+    val activeHooks = mutableSetOf<Thread>()
+    val registry =
+      object : ShutdownHookRegistry {
+        override fun register(hook: Thread) {
+          activeHooks.add(hook)
+        }
+
+        override fun unregister(hook: Thread): Boolean = activeHooks.remove(hook)
+      }
+    val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4)).apply { pushEof() }
+    val session =
+      TerminalSession(
+        backend = backend,
+        config = noProbeConfig(protocol = noProbeProtocol(exitOnInterrupt = false)),
+        clock = RemoteClock.SYSTEM,
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+        clockNanos = System::nanoTime,
+        shutdownHookRegistry = registry,
+      )
+
+    session.use { it.run(encodeTextDocument("CLEAN")) }
+
+    assertThat(activeHooks).isEmpty()
+    assertThat(backend.writtenText()).contains("\u001B[?1006l\u001B[?1002l\u001B[?1000l")
+    assertThat(backend.writtenText()).contains("\u001B[0m\u001B[?25h\u001B[?1049l")
+  }
+
+  @Test
+  fun run_jlineBackendShutdownHookFiresWhileActive_writesVtExitSequenceBeforeBackendClose() =
+    runBlocking {
+      val hooks = mutableListOf<Thread>()
+      val registry =
+        object : ShutdownHookRegistry {
+          override fun register(hook: Thread) {
+            hooks.add(hook)
+          }
+
+          override fun unregister(hook: Thread): Boolean = hooks.remove(hook)
+        }
+      val pipedIn = PipedInputStream()
+      val pipedOut = PipedOutputStream(pipedIn)
+      val captured = ByteArrayOutputStream()
+      val renderedLatch = CountDownLatch(1)
+      val interceptOut =
+        object : java.io.OutputStream() {
+          override fun write(b: Int) {
+            synchronized(captured) { captured.write(b) }
+          }
+
+          override fun write(b: ByteArray, off: Int, len: Int) {
+            synchronized(captured) {
+              captured.write(b, off, len)
+              if (captured.toString(StandardCharsets.UTF_8).contains("JLINE")) {
+                renderedLatch.countDown()
+              }
+            }
+          }
+        }
+      val jlineTerminal =
+        DumbTerminal("test", "xterm-256color", pipedIn, interceptOut, StandardCharsets.UTF_8)
+      val backend =
+        JLineTerminalBackend(
+          terminal = jlineTerminal,
+          defaultSize = TerminalSize(20, 4),
+          envLookup = { null },
+          shutdownHookRegistry = registry,
+        )
+      val session =
+        TerminalSession(
+          backend = backend,
+          config = noProbeConfig(),
+          clock = RemoteClock.SYSTEM,
+          bitmapLoader = DefaultBitmapLoader,
+          pollDispatcher = Dispatchers.IO,
+          clockNanos = System::nanoTime,
+          shutdownHookRegistry = registry,
+        )
+
+      val job = launch(Dispatchers.Default) { session.use { it.run(encodeTextDocument("JLINE")) } }
+      assertThat(renderedLatch.await(5, TimeUnit.SECONDS)).isTrue()
+      // Only JLineTerminalBackend's single coordinated shutdown hook is registered.
+      assertThat(hooks).hasSize(1)
+
+      hooks.single().run()
+      pipedOut.close()
+      job.join()
+
+      val wire = synchronized(captured) { captured.toString(StandardCharsets.UTF_8) }
+      assertThat(backend.isClosed).isTrue()
+      assertThat(wire).contains("\u001B[?1006l\u001B[?1002l\u001B[?1000l")
+      assertThat(wire).contains("\u001B[0m\u001B[?25h\u001B[?1049l")
+    }
+
+  @Test
+  fun run_shutdownHookWriteThrowsUncheckedIo_swallowsWithoutPropagating() = runBlocking {
+    val hooks = mutableListOf<Thread>()
+    val registry =
+      object : ShutdownHookRegistry {
+        override fun register(hook: Thread) {
+          hooks.add(hook)
+        }
+
+        override fun unregister(hook: Thread): Boolean = hooks.remove(hook)
+      }
+    val backend = TestTerminalBackend(initialSize = TerminalSize(20, 4))
+    val session =
+      TerminalSession(
+        backend = backend,
+        config = noProbeConfig(),
+        clock = RemoteClock.SYSTEM,
+        bitmapLoader = DefaultBitmapLoader,
+        pollDispatcher = Dispatchers.IO,
+        clockNanos = System::nanoTime,
+        shutdownHookRegistry = registry,
+      )
+    var hookRan = false
+    backend.onWrite = { bytes ->
+      val text = bytes.toString(StandardCharsets.UTF_8)
+      if (!hookRan && text.contains("ERR")) {
+        hookRan = true
+        backend.onWrite = { throw UncheckedIOException(IOException("broken pipe")) }
+        hooks.single().run()
+        backend.onWrite = null
+        session.requestExit()
+      }
+    }
+
+    session.use { it.run(encodeTextDocument("ERR")) }
+    assertThat(hookRan).isTrue()
   }
 }
 
