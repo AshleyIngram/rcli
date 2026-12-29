@@ -32,6 +32,8 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Fetch upstream AndroidX corpus
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew :rcli-conformance:fetchUpstreamCorpus --no-daemon
 
       - name: Run full compliance test suite
