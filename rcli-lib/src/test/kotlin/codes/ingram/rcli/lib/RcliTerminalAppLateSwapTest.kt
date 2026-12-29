@@ -416,8 +416,134 @@ class RcliTerminalAppLateSwapTest {
     }
   }
 
+  @Test
+  fun swapProfile_oldEmitterCloseThrowsDuringProbe_preservesNewProfileAndAvoidsDoubleClose() =
+    runTimed {
+      val p1 = NamedProfile("p1", StandardTerminalProfile())
+      val p2 = NamedProfile("p2", StandardTerminalProfile())
+      val e1 =
+        ProbeGuardEmitter(marker = "[E1]", onClose = { error("simulated old emitter close error") })
+      val e2 = ProbeGuardEmitter(marker = "[E2]")
+      val probeTriggered = AtomicBoolean(false)
+      val closeCountWhileRunning = AtomicInteger(-1)
+      var swapFailure: Throwable? = null
+      val backend =
+        TestTerminalBackend(
+          initialSize = TerminalSize(40, 8),
+          env = mapOf("COLORTERM" to "truecolor"),
+        )
+      lateinit var app: RcliTerminalApp
+      backend.autoResponder = { bytes ->
+        if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+          probeTriggered.set(true)
+          swapFailure = runCatching { app.swapProfile(p2, e2, targetFps = 60) }.exceptionOrNull()
+          "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+            .toByteArray(StandardCharsets.UTF_8)
+        } else {
+          null
+        }
+      }
+      app =
+        RcliTerminalApp(
+          config =
+            RcliTerminalAppConfig(
+              protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+            ),
+          backend = backend,
+          clock = FakeTestClock(1_000L),
+        )
+      app.swapProfile(p1, e1, targetFps = 30)
+      backend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("[E2]")) {
+          closeCountWhileRunning.compareAndSet(-1, e2.closeCount.get())
+          app.stop()
+        }
+      }
+
+      app.use { it.run(initialDocument = encodeGreetingDocument("OldCloseThrows")) }
+
+      assertThat(probeTriggered.get()).isTrue()
+      assertThat(swapFailure).isInstanceOf(IllegalStateException::class.java)
+      assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+      assertThat(app.currentProfile?.id).isEqualTo("p2")
+      assertThat(e1.closeCount.get()).isEqualTo(1)
+      assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+      assertThat(e2.closeCount.get()).isEqualTo(1)
+      assertThat(e2.emitAfterClose.get()).isEqualTo(0)
+    }
+
+  @Test
+  fun swapProfile_concurrentSwapDuringOldEmitterCloseAndProbe_preservesWinningProfile() = runTimed {
+    val p1 = NamedProfile("p1", StandardTerminalProfile())
+    val p2 = NamedProfile("p2", StandardTerminalProfile())
+    val p3 = NamedProfile("p3", StandardTerminalProfile())
+    val e2 = ProbeGuardEmitter(marker = "[E2]")
+    val e3 = ProbeGuardEmitter(marker = "[E3]")
+    val probeTriggered = AtomicBoolean(false)
+    val concurrentSwapCompleted = AtomicBoolean(false)
+    val closeCountWhileRunning = AtomicInteger(-1)
+    lateinit var app: RcliTerminalApp
+    val e1 =
+      ProbeGuardEmitter(
+        marker = "[E1]",
+        onClose = {
+          val worker = Thread {
+            app.swapProfile(p3, e3, targetFps = 60)
+            concurrentSwapCompleted.set(true)
+          }
+          worker.start()
+          worker.join(2_000L)
+        },
+      )
+    val backend =
+      TestTerminalBackend(
+        initialSize = TerminalSize(40, 8),
+        env = mapOf("COLORTERM" to "truecolor"),
+      )
+    backend.autoResponder = { bytes ->
+      if (!probeTriggered.get() && bytes.toString(StandardCharsets.UTF_8).contains("\u001B[c")) {
+        probeTriggered.set(true)
+        app.swapProfile(p2, e2, targetFps = 45)
+        "\u001B[6;16;10t\u001B[?2026;1\$y\u001B[?997;1n\u001B[?62;c"
+          .toByteArray(StandardCharsets.UTF_8)
+      } else {
+        null
+      }
+    }
+    app =
+      RcliTerminalApp(
+        config =
+          RcliTerminalAppConfig(
+            protocol = TerminalProtocolOptions(probeCapabilities = true, probeTimeoutMs = 500L),
+          ),
+        backend = backend,
+        clock = FakeTestClock(1_000L),
+      )
+    app.swapProfile(p1, e1, targetFps = 30)
+    backend.onWrite = { bytes ->
+      if (bytes.toString(StandardCharsets.UTF_8).contains("[E3]")) {
+        closeCountWhileRunning.compareAndSet(-1, e3.closeCount.get())
+        app.stop()
+      }
+    }
+
+    app.use { it.run(initialDocument = encodeGreetingDocument("ConcurrentCloseSwap")) }
+
+    assertThat(probeTriggered.get()).isTrue()
+    assertThat(concurrentSwapCompleted.get()).isTrue()
+    assertThat(closeCountWhileRunning.get()).isEqualTo(0)
+    assertThat(app.currentProfile?.id).isEqualTo("p3")
+    assertThat(e1.closeCount.get()).isEqualTo(1)
+    assertThat(e1.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e2.closeCount.get()).isEqualTo(1)
+    assertThat(e2.emitAfterClose.get()).isEqualTo(0)
+    assertThat(e3.closeCount.get()).isEqualTo(1)
+    assertThat(e3.emitAfterClose.get()).isEqualTo(0)
+  }
+
   private class ProbeGuardEmitter(
     private val marker: String,
+    private val onClose: () -> Unit = {},
     private val delegate: TerminalFrameEmitter =
       StandardFrameEmitter(ansiLevel = AnsiLevel.TRUECOLOR, extendedUnderlines = false),
   ) : TerminalFrameEmitter, AutoCloseable {
@@ -436,6 +562,7 @@ class RcliTerminalAppLateSwapTest {
 
     override fun close() {
       closeCount.incrementAndGet()
+      onClose()
     }
   }
 }
