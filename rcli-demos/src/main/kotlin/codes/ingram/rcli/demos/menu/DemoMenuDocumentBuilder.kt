@@ -1,9 +1,11 @@
 package codes.ingram.rcli.demos.menu
 
+import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.operations.layout.managers.ColumnLayout
 import androidx.compose.remote.core.operations.layout.managers.CoreText
 import androidx.compose.remote.core.operations.layout.managers.RowLayout
 import androidx.compose.remote.core.operations.layout.modifiers.ShapeType
+import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression
 import androidx.compose.remote.creation.RemoteComposeContext
 import androidx.compose.remote.creation.actions.HostAction
 import androidx.compose.remote.creation.modifiers.RecordingModifier
@@ -33,9 +35,9 @@ internal object DemoMenuDocumentBuilder {
 
   private const val KEYBIND_HINT: String =
     "↑↓ Move  Enter Open  Esc Back  t Theme  p Profile  q Quit"
-  private const val CELL_WIDTH_PX: Int = 8
-  private const val CELL_HEIGHT_PX: Int = 16
-  private const val DESCRIPTION_HEIGHT_PX: Int = 32
+  private const val CELL_WIDTH_PX: Float = 8f
+  private const val CELL_HEIGHT_PX: Float = 16f
+  private const val DESCRIPTION_HEIGHT_PX: Float = 32f
   private const val BORDER_RADIUS_PX: Float = 8f
   private const val BORDER_WIDTH_PX: Float = 1f
 
@@ -52,17 +54,17 @@ internal object DemoMenuDocumentBuilder {
       visibleRowRange(screen.category.children.size, screen.selectedIndex, maxVisible)
     return DemoDocumentBuilder.build("rcli Menu: ${screen.category.title}") {
       val palette = MenuPalette(this)
+      val scale = MenuScale(this)
       root {
-        column(
-          mod()
-            .fillMaxSize()
-            .backgroundId(palette.canvasBg)
-            .padding(CELL_WIDTH_PX, 0, CELL_WIDTH_PX, 0),
-        ) {
-          menuHeader(screen, windowRange, palette)
-          menuList(screen, windowRange, palette)
-          descriptionPane(screen.selected, palette)
-          menuFooter(hasParent = screen.breadcrumb.size > 1, palette = palette)
+        row(mod().fillMaxSize().backgroundId(palette.canvasBg), RowLayout.START, RowLayout.TOP) {
+          hSpacer(scale.cellW, scale.cellH)
+          column(mod().horizontalWeight(1f).fillMaxHeight()) {
+            menuHeader(screen, windowRange, palette, scale)
+            menuList(screen, windowRange, palette, scale)
+            descriptionPane(screen.selected, palette, scale)
+            menuFooter(hasParent = screen.breadcrumb.size > 1, palette = palette, scale = scale)
+          }
+          hSpacer(scale.cellW, scale.cellH)
         }
       }
     }
@@ -84,28 +86,28 @@ internal object DemoMenuDocumentBuilder {
     screen: DemoScreen.Menu,
     windowRange: IntRange,
     palette: MenuPalette,
+    scale: MenuScale,
   ) {
     val breadcrumbText = screen.breadcrumb.joinToString(" > ") { it.title }
     val counterText = formatCounter(screen, windowRange)
-    val headerMod =
-      mod()
-        .fillMaxWidth()
-        .height(CELL_HEIGHT_PX)
-        .backgroundId(palette.surfaceBg)
-        .padding(CELL_WIDTH_PX, 0, CELL_WIDTH_PX, 0)
+    val headerMod = mod().fillMaxWidth().height(scale.cellH).backgroundId(palette.surfaceBg)
     row(headerMod, RowLayout.START, RowLayout.CENTER) {
+      hSpacer(scale.cellW, scale.cellH)
       themedText(
         text = breadcrumbText,
         colorId = palette.accent,
-        modifier = mod().horizontalWeight(1f).height(CELL_HEIGHT_PX),
+        modifier = mod().horizontalWeight(1f).height(scale.cellH),
+        fontSize = scale.fontPx,
         bold = true,
         overflow = CoreText.OVERFLOW_START_ELLIPSIS,
       )
       themedText(
         text = counterText,
         colorId = palette.fgMuted,
-        modifier = mod().height(CELL_HEIGHT_PX),
+        modifier = mod().height(scale.cellH),
+        fontSize = scale.fontPx,
       )
+      hSpacer(scale.cellW, scale.cellH)
     }
   }
 
@@ -113,6 +115,7 @@ internal object DemoMenuDocumentBuilder {
     screen: DemoScreen.Menu,
     windowRange: IntRange,
     palette: MenuPalette,
+    scale: MenuScale,
   ) {
     val outerMod =
       mod()
@@ -125,17 +128,27 @@ internal object DemoMenuDocumentBuilder {
           palette.border,
           ShapeType.ROUNDED_RECTANGLE,
         )
-        .padding(CELL_WIDTH_PX, CELL_HEIGHT_PX, CELL_WIDTH_PX, CELL_HEIGHT_PX)
-    box(outerMod) {
-      column(mod().fillMaxSize().verticalScroll(), ColumnLayout.START, ColumnLayout.TOP) {
-        for (index in windowRange) {
-          menuRow(
-            child = screen.category.children[index],
-            isSelected = index == screen.selectedIndex,
-            palette = palette,
-          )
+    column(outerMod, ColumnLayout.START, ColumnLayout.TOP) {
+      box(mod().fillMaxWidth().height(scale.cellH))
+      row(mod().fillMaxWidth().verticalWeight(1f), RowLayout.START, RowLayout.TOP) {
+        hSpacer(scale.cellW, scale.cellH)
+        column(
+          mod().horizontalWeight(1f).fillMaxHeight().verticalScroll(),
+          ColumnLayout.START,
+          ColumnLayout.TOP,
+        ) {
+          for (index in windowRange) {
+            menuRow(
+              child = screen.category.children[index],
+              isSelected = index == screen.selectedIndex,
+              palette = palette,
+              scale = scale,
+            )
+          }
         }
+        hSpacer(scale.cellW, scale.cellH)
       }
+      box(mod().fillMaxWidth().height(scale.cellH))
     }
   }
 
@@ -143,6 +156,7 @@ internal object DemoMenuDocumentBuilder {
     child: DemoNode,
     isSelected: Boolean,
     palette: MenuPalette,
+    scale: MenuScale,
   ) {
     val rowBg = if (isSelected) palette.selectedBg else palette.surfaceBg
     val titleColor = if (isSelected) palette.fgSelected else palette.fgPrimary
@@ -161,21 +175,31 @@ internal object DemoMenuDocumentBuilder {
     val rowMod =
       mod()
         .fillMaxWidth()
-        .height(CELL_HEIGHT_PX)
+        .height(scale.cellH)
         .backgroundId(rowBg)
         .onClick(HostAction(DemoMenuActions.open(child.id)))
     row(rowMod, RowLayout.START, RowLayout.CENTER) {
       themedText(
         text = "$prefix${child.title}",
         colorId = titleColor,
-        modifier = mod().horizontalWeight(1f).height(CELL_HEIGHT_PX),
+        modifier = mod().horizontalWeight(1f).height(scale.cellH),
+        fontSize = scale.fontPx,
         bold = isSelected,
       )
-      themedText(text = badgeText, colorId = badgeColor, modifier = mod().height(CELL_HEIGHT_PX))
+      themedText(
+        text = badgeText,
+        colorId = badgeColor,
+        modifier = mod().height(scale.cellH),
+        fontSize = scale.fontPx,
+      )
     }
   }
 
-  private fun RemoteComposeContext.descriptionPane(selected: DemoNode, palette: MenuPalette) {
+  private fun RemoteComposeContext.descriptionPane(
+    selected: DemoNode,
+    palette: MenuPalette,
+    scale: MenuScale,
+  ) {
     val headline =
       when (selected) {
         is DemoNode.Category -> {
@@ -189,45 +213,48 @@ internal object DemoMenuDocumentBuilder {
             selected.title
           }
       }
-    val paneMod =
-      mod()
-        .fillMaxWidth()
-        .height(DESCRIPTION_HEIGHT_PX)
-        .backgroundId(palette.surfaceBg)
-        .padding(CELL_WIDTH_PX, 0, CELL_WIDTH_PX, 0)
-    column(paneMod) {
-      themedText(
-        text = headline,
-        colorId = palette.accent,
-        modifier = mod().fillMaxWidth().height(CELL_HEIGHT_PX),
-        bold = true,
-      )
-      themedText(
-        text = selected.description,
-        colorId = palette.fgMuted,
-        modifier = mod().fillMaxWidth().height(CELL_HEIGHT_PX),
-      )
+    val paneMod = mod().fillMaxWidth().height(scale.descH).backgroundId(palette.surfaceBg)
+    row(paneMod, RowLayout.START, RowLayout.TOP) {
+      hSpacer(scale.cellW, scale.cellH)
+      column(mod().horizontalWeight(1f).fillMaxHeight()) {
+        themedText(
+          text = headline,
+          colorId = palette.accent,
+          modifier = mod().fillMaxWidth().height(scale.cellH),
+          fontSize = scale.fontPx,
+          bold = true,
+        )
+        themedText(
+          text = selected.description,
+          colorId = palette.fgMuted,
+          modifier = mod().fillMaxWidth().height(scale.cellH),
+          fontSize = scale.fontPx,
+        )
+      }
+      hSpacer(scale.cellW, scale.cellH)
     }
   }
 
-  private fun RemoteComposeContext.menuFooter(hasParent: Boolean, palette: MenuPalette) {
-    val footerMod =
-      mod()
-        .fillMaxWidth()
-        .height(CELL_HEIGHT_PX)
-        .backgroundId(palette.canvasBg)
-        .padding(CELL_WIDTH_PX, 0, CELL_WIDTH_PX, 0)
+  private fun RemoteComposeContext.menuFooter(
+    hasParent: Boolean,
+    palette: MenuPalette,
+    scale: MenuScale,
+  ) {
+    val footerMod = mod().fillMaxWidth().height(scale.cellH).backgroundId(palette.canvasBg)
     row(footerMod, RowLayout.START, RowLayout.CENTER) {
+      hSpacer(scale.cellW, scale.cellH)
       themedText(
         text = KEYBIND_HINT,
         colorId = palette.fgMuted,
-        modifier = mod().horizontalWeight(1f).height(CELL_HEIGHT_PX),
+        modifier = mod().horizontalWeight(1f).height(scale.cellH),
+        fontSize = scale.fontPx,
       )
       if (hasParent) {
-        footerButton("[ Back ]", DemoMenuActions.BACK, palette)
-        box(mod().width(CELL_WIDTH_PX).height(CELL_HEIGHT_PX))
+        footerButton("[ Back ]", DemoMenuActions.BACK, palette, scale)
+        hSpacer(scale.cellW, scale.cellH)
       }
-      footerButton("[ Quit ]", DemoMenuActions.QUIT, palette)
+      footerButton("[ Quit ]", DemoMenuActions.QUIT, palette, scale)
+      hSpacer(scale.cellW, scale.cellH)
     }
   }
 
@@ -235,23 +262,27 @@ internal object DemoMenuDocumentBuilder {
     label: String,
     actionName: String,
     palette: MenuPalette,
+    scale: MenuScale,
   ) {
     val buttonMod =
-      mod().height(CELL_HEIGHT_PX).backgroundId(palette.buttonBg).onClick(HostAction(actionName))
+      mod().height(scale.cellH).backgroundId(palette.buttonBg).onClick(HostAction(actionName))
     box(buttonMod) {
       themedText(
         text = label,
         colorId = palette.fgPrimary,
-        modifier = mod().height(CELL_HEIGHT_PX),
+        modifier = mod().height(scale.cellH),
+        fontSize = scale.fontPx,
         bold = true,
       )
     }
   }
 
+  @Suppress("LongParameterList") // Internal helper grouping text styling parameters.
   private fun RemoteComposeContext.themedText(
     text: String,
     colorId: Short,
     modifier: RecordingModifier,
+    fontSize: Float,
     bold: Boolean = false,
     overflow: Int = CoreText.OVERFLOW_ELLIPSIS,
   ) {
@@ -259,11 +290,34 @@ internal object DemoMenuDocumentBuilder {
       text,
       modifier = modifier,
       colorId = colorId.toInt(),
-      fontSize = FONT_PX,
+      fontSize = fontSize,
       fontWeight = if (bold) 700f else 400f,
       overflow = overflow,
       maxLines = 1,
     )
+  }
+
+  private class MenuScale(context: RemoteComposeContext) {
+    val cellW: Float =
+      context.floatExpression(
+        CELL_WIDTH_PX,
+        RemoteContext.FLOAT_DENSITY,
+        AnimatedFloatExpression.MUL,
+      )
+    val cellH: Float =
+      context.floatExpression(
+        CELL_HEIGHT_PX,
+        RemoteContext.FLOAT_DENSITY,
+        AnimatedFloatExpression.MUL,
+      )
+    val descH: Float =
+      context.floatExpression(
+        DESCRIPTION_HEIGHT_PX,
+        RemoteContext.FLOAT_DENSITY,
+        AnimatedFloatExpression.MUL,
+      )
+    val fontPx: Float =
+      context.floatExpression(FONT_PX, RemoteContext.FLOAT_DENSITY, AnimatedFloatExpression.MUL)
   }
 
   private fun formatCounter(screen: DemoScreen.Menu, windowRange: IntRange): String {
@@ -296,4 +350,8 @@ internal object DemoMenuDocumentBuilder {
     val demoBadge: Short = context.demoThemedColor(0xFF6D28D9.toInt(), 0xFFA78BFA.toInt())
     val buttonBg: Short = context.demoThemedColor(0xFFCBD5E1.toInt(), 0xFF334155.toInt())
   }
+}
+
+private fun RemoteComposeContext.hSpacer(cellW: Float, cellH: Float) {
+  box(mod().width(cellW).height(cellH))
 }
