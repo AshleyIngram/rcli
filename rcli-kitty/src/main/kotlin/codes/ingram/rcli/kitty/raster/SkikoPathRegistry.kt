@@ -87,6 +87,12 @@ class SkikoPathRegistry : AutoCloseable {
     return id in paths
   }
 
+  /** Disposes and removes the compiled path stored under [id], if present. */
+  fun remove(id: Int) {
+    checkNotClosed()
+    paths.remove(id)?.close()
+  }
+
   /** Disposes and removes all stored paths. */
   fun clear() {
     checkNotClosed()
@@ -171,7 +177,7 @@ private fun collectTrimmedContours(
   }
 }
 
-private fun buildPathFromData(data: FloatArray, winding: Int): Path? {
+internal fun buildPathFromData(data: FloatArray, winding: Int = 0): Path? {
   if (data.isEmpty() || data.size > SkikoPathRegistry.MAX_PATH_FLOATS) return null
   return PathBuilder(mapFillMode(winding)).use { builder ->
     var i = 0

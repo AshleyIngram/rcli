@@ -11,7 +11,6 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
-import org.jetbrains.skia.Font
 import org.jetbrains.skia.Path
 import org.jetbrains.skia.PathMeasure
 import org.jetbrains.skia.RRect
@@ -346,44 +345,46 @@ fun SkikoCanvasBackend.drawTextOnPath(
   fontBytes: ByteArray? = null,
 ) {
   checkNotClosed()
-  if (text.isEmpty() || !allFinite(hOffset, vOffset)) return
   val path = paths.get(pathId) ?: return
-  val safeText = sanitizeUtf16(text)
-  withResolvedFont(paint, fontBytes) { font ->
-    buildTextOnPathBlob(safeText, path, hOffset, vOffset, font)?.use { blob ->
-      withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
-        activeCanvas.drawTextBlob(blob, 0f, 0f, skPaint)
-      }
-      val bounds = path.bounds
-      val pad = abs(vOffset).toDouble() + font.size.toDouble() + drawPad(paint).toDouble()
-      if (pad <= MAX_DIRTY_PAD) {
-        markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, pad.toFloat())
-      } else {
-        markDirtyFull()
-      }
-    }
-  }
+  drawTextOnPath(text, path, hOffset, vOffset, paint, fontBytes)
 }
 
-private fun buildTextOnPathBlob(
-  safeText: String,
+internal fun SkikoCanvasBackend.drawTextOnPath(
+  text: String,
   path: Path,
   hOffset: Float,
   vOffset: Float,
-  font: Font,
-): TextBlob? {
-  val glyphs = font.getStringGlyphs(safeText)
-  if (glyphs.isEmpty()) return null
-  val widths = font.getWidths(glyphs)
-  val visibleGlyphs = ArrayList<Short>(glyphs.size)
-  val xforms = ArrayList<RSXform>(glyphs.size)
-  PathMeasure(path, false).use { pm ->
-    collectPathGlyphs(pm, glyphs, widths, hOffset, vOffset, visibleGlyphs, xforms)
-  }
-  return if (visibleGlyphs.isEmpty()) {
-    null
-  } else {
-    TextBlob.makeFromRSXform(visibleGlyphs.toShortArray(), xforms.toTypedArray(), font)
+  paint: PaintState,
+  fontBytes: ByteArray? = null,
+) {
+  checkNotClosed()
+  if (text.isEmpty() || !allFinite(hOffset, vOffset)) return
+  val safeText = sanitizeUtf16(text)
+  withResolvedFont(paint, fontBytes) { font ->
+    val glyphs = font.getStringGlyphs(safeText)
+    if (glyphs.isNotEmpty()) {
+      val widths = font.getWidths(glyphs)
+      val visibleGlyphs = ArrayList<Short>(glyphs.size)
+      val xforms = ArrayList<RSXform>(glyphs.size)
+      PathMeasure(path, false).use { pm ->
+        collectPathGlyphs(pm, glyphs, widths, hOffset, vOffset, visibleGlyphs, xforms)
+      }
+      if (visibleGlyphs.isNotEmpty()) {
+        TextBlob.makeFromRSXform(visibleGlyphs.toShortArray(), xforms.toTypedArray(), font)?.use {
+          blob ->
+          withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+            activeCanvas.drawTextBlob(blob, 0f, 0f, skPaint)
+          }
+          val bounds = path.bounds
+          val pad = abs(vOffset).toDouble() + font.size.toDouble() + drawPad(paint).toDouble()
+          if (pad <= MAX_DIRTY_PAD) {
+            markDirtyLocalRect(bounds.left, bounds.top, bounds.right, bounds.bottom, pad.toFloat())
+          } else {
+            markDirtyFull()
+          }
+        }
+      }
+    }
   }
 }
 
