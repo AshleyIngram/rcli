@@ -30,8 +30,8 @@ import java.util.concurrent.atomic.AtomicReference
  * [Channels.newInputStream] and [Channels.newOutputStream].
  */
 public object UnixDomainSocketSupport {
-  /** Portable `sun_path` UTF-8 byte limit (104 - 1 for NUL) across macOS, BSD, and Linux. */
-  public const val MAX_UNIX_SOCKET_PATH_BYTES: Int = 103
+  /** Portable `sun_path` UTF-8 byte limit (OpenJDK `sizeof(sun_path) - 2` = 102 on macOS/BSD). */
+  public const val MAX_UNIX_SOCKET_PATH_BYTES: Int = 102
 
   private const val POSIX_FILE_TYPE_MASK: Int = 0xF000
   private const val POSIX_SOCKET_TYPE: Int = 0xC000
