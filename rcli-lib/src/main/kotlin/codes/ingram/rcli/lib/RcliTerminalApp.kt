@@ -147,9 +147,11 @@ internal constructor(
     val shouldExit: Boolean = false,
   )
 
-  private class OnceCloseableEmitter(private val delegate: TerminalFrameEmitter) :
+  private class OnceCloseableEmitter(val delegate: TerminalFrameEmitter) :
     TerminalFrameEmitter by delegate, AutoCloseable {
     private val closed = AtomicBoolean(false)
+
+    fun isClosed(): Boolean = closed.get()
 
     override fun close() {
       if (closed.compareAndSet(false, true)) (delegate as? AutoCloseable)?.close()
@@ -163,6 +165,7 @@ internal constructor(
   private val closed = AtomicBoolean(false)
 
   private var activeSession: TerminalSession? = null
+  @Volatile private var activeWrappedEmitter: OnceCloseableEmitter? = null
   private var lastCapabilities: TerminalCapabilities? = null
   private var lastMetrics: TerminalMetrics? = null
   private var lastTheme: TerminalTheme? = null
@@ -175,11 +178,7 @@ internal constructor(
 
   /** Most recent terminal capabilities (live while running, or last probed / configured). */
   public val currentCapabilities: TerminalCapabilities
-    get() =
-      readSessionOr(
-        { lastCapabilities ?: config.capabilities ?: TerminalCapabilities.DEFAULT },
-        TerminalSession::currentCapabilities,
-      )
+    get() = readSessionOr(::fallbackCapabilities, TerminalSession::currentCapabilities)
 
   /** Most recent viewport [TerminalMetrics], or `null` before the first [run]. */
   public val currentMetrics: TerminalMetrics?
@@ -189,12 +188,7 @@ internal constructor(
   public val currentTheme: TerminalTheme
     get() =
       readSessionOr(
-        {
-          pendingTheme
-            ?: lastTheme
-            ?: config.initialTheme
-            ?: (lastCapabilities ?: config.capabilities ?: TerminalCapabilities.DEFAULT).theme
-        },
+        { pendingTheme ?: lastTheme ?: config.initialTheme ?: fallbackCapabilities().theme },
         TerminalSession::currentTheme,
       )
 
@@ -234,10 +228,8 @@ internal constructor(
     emitter: TerminalFrameEmitter,
     targetFps: Int? = null,
   ): ProfileCompatibilityReport? {
-    if (targetFps != null) {
-      require(targetFps in 1..FrameScheduler.MAX_TARGET_FPS) {
-        "targetFps must be in 1..${FrameScheduler.MAX_TARGET_FPS}, was $targetFps"
-      }
+    require(targetFps == null || targetFps in 1..FrameScheduler.MAX_TARGET_FPS) {
+      "targetFps must be in 1..${FrameScheduler.MAX_TARGET_FPS}, was $targetFps"
     }
     var replacedStagedEmitter: TerminalFrameEmitter? = null
     val report =
@@ -248,7 +240,7 @@ internal constructor(
           pendingProfileSwap = PendingProfileSwap(profile, emitter, targetFps)
         }
       }) {
-        it.swapProfile(profile, emitter, targetFps)
+        it.swapProfile(profile, resolveLiveEmitter(emitter), targetFps)
       }
     (replacedStagedEmitter as? AutoCloseable)?.close()
     return report
@@ -387,17 +379,18 @@ internal constructor(
                 drainPendingLocked()
               }
               val swap = late.profileSwap
-              if (
-                swap != null && swap.emitter !== initialEmitter && swap.emitter is AutoCloseable
-              ) {
-                guardedSwapEmitter = OnceCloseableEmitter(swap.emitter)
-              }
+              guardedSwapEmitter =
+                swap
+                  ?.emitter
+                  ?.takeIf { it !== initialEmitter && it is AutoCloseable }
+                  ?.let(::OnceCloseableEmitter)
               if (late.shouldExit) {
                 liveSession.requestExit()
               } else {
                 applyLateStagedMutations(liveSession, initialVariables, late)
                 if (swap != null) {
                   val nextEmitter: TerminalFrameEmitter = guardedSwapEmitter ?: swap.emitter
+                  activeWrappedEmitter = guardedSwapEmitter
                   liveSession.swapProfile(swap.profile, nextEmitter, swap.targetFps)
                   lateSwapInstalled = true
                 }
@@ -417,24 +410,24 @@ internal constructor(
         lastTheme = finalTheme
         lastProfile = finalProfile
         activeSession = null
+        activeWrappedEmitter = null
       }
       sessionUseLock.writeLock().withLock {}
     }
   }
 
   private fun applyLateStagedMutations(
-    liveSession: TerminalSession,
-    initialVariables: Map<String, Any>,
+    session: TerminalSession,
+    initialVars: Map<String, Any>,
     late: StagedState,
   ) {
-    for (name in initialVariables.keys) {
-      if (name !in late.variables) liveSession.clearVariableOverride(name)
-    }
-    for ((name, value) in late.variables) {
-      if (initialVariables[name] != value) liveSession.setVariableOverride(name, value)
-    }
-    if (late.theme != null) liveSession.setTheme(late.theme)
+    initialVars.keys.filter { it !in late.variables }.forEach(session::clearVariableOverride)
+    late.variables.forEach { (k, v) -> if (initialVars[k] != v) session.setVariableOverride(k, v) }
+    late.theme?.let(session::setTheme)
   }
+
+  private fun fallbackCapabilities(): TerminalCapabilities =
+    lastCapabilities ?: config.capabilities ?: TerminalCapabilities.DEFAULT
 
   private inline fun <T> readSessionOr(fallback: () -> T, read: (TerminalSession) -> T): T {
     val (session, cached) = stateLock.withLock { activeSession to fallback() }
@@ -468,9 +461,14 @@ internal constructor(
         )
       } ?: config.rendererFactory
     return TerminalRendererFactory { caps, mode ->
-      base.create(caps, mode).also { onEmitterCreated(it.emitter) }
+      val r = base.create(caps, mode)
+      val emitter = resolveLiveEmitter(r.emitter).also(onEmitterCreated)
+      if (emitter === r.emitter) r else TerminalRenderer(r.profile, emitter, r.targetFps)
     }
   }
+
+  private fun resolveLiveEmitter(emitter: TerminalFrameEmitter): TerminalFrameEmitter =
+    activeWrappedEmitter?.takeIf { !it.isClosed() && emitter === it.delegate } ?: emitter
 
   private suspend inline fun withOwnedBackend(
     backend: TerminalBackend,
