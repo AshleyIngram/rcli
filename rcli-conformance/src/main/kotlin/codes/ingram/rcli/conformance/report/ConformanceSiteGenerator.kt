@@ -2,6 +2,7 @@ package codes.ingram.rcli.conformance.report
 
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.core.profile.SupportLevel
+import codes.ingram.rcli.kitty.KittyTerminalProfile
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
@@ -90,22 +91,30 @@ object ConformanceSiteGenerator {
     outputDir: Path,
     previews: List<StandardPreviewSpec> = StandardPreviewGallery.DEFAULT_PREVIEWS,
     profile: StandardTerminalProfile = StandardTerminalProfile(),
+    kittyPreviews: List<StandardPreviewSpec> = KittyPreviewGallery.DEFAULT_PREVIEWS,
+    kittyProfile: KittyTerminalProfile = KittyTerminalProfile(),
   ) {
     ConformanceReportGenerator.writeReportBundle(
       report = report,
       outputDir = outputDir,
       previews = previews,
       profile = profile,
+      kittyPreviews = kittyPreviews,
+      kittyProfile = kittyProfile,
     )
-    Files.writeString(outputDir.resolve("index.html"), renderHtml(report, previews))
+    Files.writeString(
+      outputDir.resolve("index.html"),
+      renderHtml(report = report, previews = previews, kittyPreviews = kittyPreviews),
+    )
   }
 
   /** Renders a self-contained HTML dashboard with strict HTML escaping on all dynamic fields. */
   fun renderHtml(
     report: ConformanceReport,
     previews: List<StandardPreviewSpec> = StandardPreviewGallery.DEFAULT_PREVIEWS,
+    kittyPreviews: List<StandardPreviewSpec> = KittyPreviewGallery.DEFAULT_PREVIEWS,
   ): String {
-    StandardPreviewGallery.requireUniqueFileNames(previews)
+    StandardPreviewGallery.requireUniqueFileNames(previews + kittyPreviews)
     return buildString {
       appendLine("<!DOCTYPE html>")
       appendLine("<html lang=\"en\">")
@@ -120,7 +129,8 @@ object ConformanceSiteGenerator {
       appendHeaderMeta(report)
       appendProfileCards(report)
       appendTierTable(report)
-      appendPreviewGallery(previews)
+      appendPreviewGallery("Visual Previews (Standard Profile)", previews)
+      appendPreviewGallery("Visual Previews (Kitty Hybrid Profile)", kittyPreviews)
       appendLine("  <h2>Upstream Opcode Matrix (${report.totalSchemaOpcodes} opcodes)</h2>")
       appendOpcodeTable(report)
       appendLine("</body>")
@@ -179,9 +189,12 @@ object ConformanceSiteGenerator {
     appendLine("  </tbody></table>")
   }
 
-  private fun StringBuilder.appendPreviewGallery(previews: List<StandardPreviewSpec>) {
+  private fun StringBuilder.appendPreviewGallery(
+    heading: String,
+    previews: List<StandardPreviewSpec>,
+  ) {
     if (previews.isEmpty()) return
-    appendLine("  <h2>Visual Previews (Standard Profile)</h2>")
+    appendLine("  <h2>${escapeHtml(heading)}</h2>")
     appendLine("  <div class=\"previews\">")
     for (preview in previews) {
       val fileName = escapeHtml(preview.fileName)

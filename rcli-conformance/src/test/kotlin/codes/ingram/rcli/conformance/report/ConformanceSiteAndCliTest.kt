@@ -28,7 +28,9 @@ class ConformanceSiteAndCliTest {
     assertThat(Files.isRegularFile(tempDir.resolve("CONFORMANCE_MATRIX.md"))).isTrue()
 
     val html = Files.readString(tempDir.resolve("index.html"))
-    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS) {
+    assertThat(html).contains("Visual Previews (Standard Profile)")
+    assertThat(html).contains("Visual Previews (Kitty Hybrid Profile)")
+    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS + KittyPreviewGallery.DEFAULT_PREVIEWS) {
       assertThat(Files.isRegularFile(tempDir.resolve("screenshots").resolve(spec.fileName)))
         .isTrue()
       assertThat(html).contains("src=\"screenshots/${spec.fileName}\"")
@@ -73,19 +75,42 @@ class ConformanceSiteAndCliTest {
         metrics = TerminalMetrics(columns = 20, rows = 8),
       )
 
-    val xssHtml = ConformanceSiteGenerator.renderHtml(report, listOf(xssPreview))
+    val xssHtml =
+      ConformanceSiteGenerator.renderHtml(
+        report = report,
+        previews = listOf(xssPreview),
+        kittyPreviews = emptyList(),
+      )
     assertThat(xssHtml).contains("&lt;img src=x onerror=alert(1)&gt;")
     assertThat(xssHtml).doesNotContain("<img src=x")
+    assertThat(xssHtml).contains("Visual Previews (Standard Profile)")
+    assertThat(xssHtml).doesNotContain("Visual Previews (Kitty Hybrid Profile)")
     assertThat(xssHtml).contains("<span class=\"badge FAIL\">FAIL (1 failed)</span>")
     assertThat(xssHtml).contains("<span class=\"badge UNSUPPORTED\">PENDING</span>")
 
-    val emptyPreviewHtml = ConformanceSiteGenerator.renderHtml(report, emptyList())
+    val emptyPreviewHtml =
+      ConformanceSiteGenerator.renderHtml(
+        report = report,
+        previews = emptyList(),
+        kittyPreviews = emptyList(),
+      )
     assertThat(emptyPreviewHtml).doesNotContain("class=\"previews\"")
     assertThat(emptyPreviewHtml).doesNotContain("<img ")
 
     val dupPreview = xssPreview.copy(id = "xss2", title = "Second")
     assertFailsWith<IllegalArgumentException> {
-      ConformanceSiteGenerator.renderHtml(report, listOf(xssPreview, dupPreview))
+      ConformanceSiteGenerator.renderHtml(
+        report = report,
+        previews = listOf(xssPreview, dupPreview),
+        kittyPreviews = emptyList(),
+      )
+    }
+    assertFailsWith<IllegalArgumentException> {
+      ConformanceSiteGenerator.renderHtml(
+        report = report,
+        previews = listOf(xssPreview),
+        kittyPreviews = listOf(dupPreview),
+      )
     }
   }
 
@@ -104,11 +129,16 @@ class ConformanceSiteAndCliTest {
     assertThat(standard.supportedCount).isEqualTo(113)
     assertThat(standard.approximatedCount).isEqualTo(45)
     assertThat(standard.unsupportedCount).isEqualTo(16)
+    val kitty = liveReport.profiles.first { it.profileId == "kitty" }
+    assertThat(kitty.supportedCount).isEqualTo(163)
+    assertThat(kitty.approximatedCount).isEqualTo(3)
+    assertThat(kitty.unsupportedCount).isEqualTo(8)
     val tiers = liveReport.tiers.associateBy { it.tierId }
-    assertThat(tiers.getValue("Tier 0").passed).isEqualTo(184)
+    assertThat(tiers.getValue("Tier 0").passed).isEqualTo(368)
+    assertThat(tiers.getValue("Tier 0").total).isEqualTo(368)
     assertThat(tiers.getValue("Tier 1").passed).isEqualTo(81)
     assertThat(tiers.getValue("Tier 2").passed).isEqualTo(81)
-    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS) {
+    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS + KittyPreviewGallery.DEFAULT_PREVIEWS) {
       assertThat(Files.isRegularFile(reportDir.resolve("screenshots").resolve(spec.fileName)))
         .isTrue()
     }
@@ -122,7 +152,7 @@ class ConformanceSiteAndCliTest {
 
     main(arrayOf("site", siteDir.toString(), "sha111"))
     val siteHtml = Files.readString(siteDir.resolve("index.html"))
-    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS) {
+    for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS + KittyPreviewGallery.DEFAULT_PREVIEWS) {
       assertThat(Files.isRegularFile(siteDir.resolve("screenshots").resolve(spec.fileName)))
         .isTrue()
       assertThat(siteHtml).contains("screenshots/${spec.fileName}")
