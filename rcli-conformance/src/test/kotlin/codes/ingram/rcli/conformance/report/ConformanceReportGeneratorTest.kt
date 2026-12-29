@@ -16,6 +16,12 @@ import codes.ingram.rcli.conformance.tier1.StateTraceSuiteResult
 import codes.ingram.rcli.conformance.tier1.TestNoOpPaintContext
 import codes.ingram.rcli.conformance.tier2.LayoutBoundsRunner
 import codes.ingram.rcli.conformance.tier2.LayoutBoundsSuiteResult
+import codes.ingram.rcli.conformance.tier3.ImageParityResult
+import codes.ingram.rcli.conformance.tier3.KittyTier3Result
+import codes.ingram.rcli.conformance.tier3.StandardTier3Runner
+import codes.ingram.rcli.conformance.tier3.StandardTier3SuiteResult
+import codes.ingram.rcli.conformance.tier4.Tier4CheckResult
+import codes.ingram.rcli.conformance.tier4.Tier4SuiteResult
 import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.surface.TerminalMetrics
@@ -104,7 +110,7 @@ class ConformanceReportGeneratorTest {
   }
 
   @Test
-  fun buildReport_defaultParameters_wiresLiveStandardAndKittyProfilesAndTiersZeroToTwo() {
+  fun buildReport_defaultParameters_wiresLiveStandardAndKittyProfilesAndTiersZeroToFour() {
     val report =
       ConformanceReportGenerator.buildReport(
         gitSha = "live123",
@@ -150,10 +156,14 @@ class ConformanceReportGeneratorTest {
       .isEqualTo(
         TierSummary("Tier 2", "Layout-Tree Bounds", 81, 81, "PASS (79 exact, 2 approx)"),
       )
-    assertThat(tiersById.getValue("Tier 3"))
-      .isEqualTo(TierSummary("Tier 3", "Visual & VT100 Parity", 0, 0, "PENDING (Wave 3)"))
+    val tier3 = tiersById.getValue("Tier 3")
+    assertThat(tier3.name).isEqualTo("Visual & VT100 Parity")
+    assertThat(tier3.passed).isEqualTo(92)
+    assertThat(tier3.total).isEqualTo(92)
+    assertThat(tier3.status).startsWith("PASS (std 81/81, kitty 11/11, min SSIM ")
     assertThat(tiersById.getValue("Tier 4"))
-      .isEqualTo(TierSummary("Tier 4", "Interactive Input & Focus", 0, 0, "PENDING (Wave 3)"))
+      .isEqualTo(TierSummary("Tier 4", "Interactive Input & Focus", 5, 5, "PASS"))
+    assertThat(markdown).doesNotContain("PENDING")
   }
 
   @Test
@@ -328,6 +338,57 @@ class ConformanceReportGeneratorTest {
       )
     assertThat(noAuditsSummary[0])
       .isEqualTo(TierSummary("Tier 0", "Schema & Opcode Audit", 0, 0, "FAIL"))
+  }
+
+  @Test
+  fun buildTierSummaries_failingTierThreeAndFour_propagatesFailStatusAndReducedPassedCount() {
+    val schema = OperationsSchemaLoader.load()
+    val profile = StandardTerminalProfile()
+    val tier0 = SchemaAuditor.audit(profile = profile, schema = schema)
+    val textFixture = CuratedCorpusLoader.loadById("c_text")
+    val tier1 =
+      StateTraceSuiteResult(profile.id, listOf(StateTraceRunner.runCuratedFixture(textFixture)))
+    val tier2 =
+      LayoutBoundsSuiteResult(profile.id, listOf(LayoutBoundsRunner.runCuratedFixture(textFixture)))
+    val passStd3 = StandardTier3Runner.runCuratedFixture(textFixture, profile)
+    val failStd3 = passStd3.copy(malformedSequences = listOf("bad CSI"))
+    val failKitty3 =
+      KittyTier3Result(
+        fixtureId = "bad_kitty",
+        wireByteCount = 12,
+        malformedSequences = emptyList(),
+        activePlacementCount = 0,
+        parity = ImageParityResult(0.42, 0.5, 0.5, 8, 8),
+        referencePng = ByteArray(0),
+        compositedPng = ByteArray(0),
+      )
+    val mixedTier4 =
+      Tier4SuiteResult(
+        listOf(
+          Tier4CheckResult("focus", passed = true),
+          Tier4CheckResult("mouse", passed = false, detail = "missed click"),
+        ),
+      )
+
+    val mixed =
+      ConformanceReportGenerator.buildTierSummaries(
+        tier0Audit = tier0,
+        tier1Suite = tier1,
+        tier2Suite = tier2,
+        tier3StandardSuite = StandardTier3SuiteResult(profile.id, listOf(passStd3, failStd3)),
+        tier3KittyResults = listOf(failKitty3),
+        tier4Suite = mixedTier4,
+      )
+    assertThat(mixed[3])
+      .isEqualTo(TierSummary("Tier 3", "Visual & VT100 Parity", 1, 3, "FAIL (2 failed)"))
+    assertThat(mixed[4])
+      .isEqualTo(TierSummary("Tier 4", "Interactive Input & Focus", 1, 2, "FAIL (1 failed)"))
+
+    val empty = ConformanceReportGenerator.buildTierSummaries(tier0, tier1, tier2)
+    assertThat(empty[3])
+      .isEqualTo(TierSummary("Tier 3", "Visual & VT100 Parity", 0, 0, "FAIL (0 fixtures)"))
+    assertThat(empty[4])
+      .isEqualTo(TierSummary("Tier 4", "Interactive Input & Focus", 0, 0, "FAIL (0 checks)"))
   }
 
   @Test

@@ -1,6 +1,8 @@
 package codes.ingram.rcli.conformance.report
 
 import codes.ingram.rcli.ansi.StandardTerminalProfile
+import codes.ingram.rcli.conformance.corpus.CuratedCorpusLoader
+import codes.ingram.rcli.conformance.corpus.SyntheticFixtureCatalog
 import codes.ingram.rcli.conformance.schema.OperationsSchema
 import codes.ingram.rcli.conformance.schema.OperationsSchemaLoader
 import codes.ingram.rcli.conformance.schema.SchemaAuditResult
@@ -9,6 +11,12 @@ import codes.ingram.rcli.conformance.tier1.StateTraceRunner
 import codes.ingram.rcli.conformance.tier1.StateTraceSuiteResult
 import codes.ingram.rcli.conformance.tier2.LayoutBoundsRunner
 import codes.ingram.rcli.conformance.tier2.LayoutBoundsSuiteResult
+import codes.ingram.rcli.conformance.tier3.ImageParityMetrics
+import codes.ingram.rcli.conformance.tier3.KittyTier3Result
+import codes.ingram.rcli.conformance.tier3.StandardTier3Runner
+import codes.ingram.rcli.conformance.tier3.StandardTier3SuiteResult
+import codes.ingram.rcli.conformance.tier4.Tier4SuiteResult
+import codes.ingram.rcli.conformance.tier4.Tier4SuiteRunner
 import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.kitty.KittyTerminalProfile
 import java.nio.file.Files
@@ -48,9 +56,10 @@ object ConformanceReportGenerator {
     )
 
   /**
-   * Executes the live Tier 0 (`SchemaAuditor` across both [standardProfile] and [kittyProfile]),
-   * Tier 1 (`StateTraceRunner`), and Tier 2 (`LayoutBoundsRunner`) conformance suites and
-   * summarizes all tiers.
+   * Executes all live conformance suites: Tier 0 (`SchemaAuditor` across both [standardProfile] and
+   * [kittyProfile]), Tier 1 (`StateTraceRunner`), Tier 2 (`LayoutBoundsRunner`), Tier 3
+   * (`StandardTier3Runner` + representative `ImageParityMetrics.runKittyTier3` SSIM sweep), and
+   * Tier 4 (`Tier4SuiteRunner`).
    */
   fun evaluateLiveTiers(
     schema: OperationsSchema = OperationsSchemaLoader.load(),
@@ -65,34 +74,46 @@ object ConformanceReportGenerator {
         ),
       tier1Suite = StateTraceRunner.runFullCorpus(standardProfile),
       tier2Suite = LayoutBoundsRunner.runFullCorpus(standardProfile),
+      tier3StandardSuite = StandardTier3Runner.runFullCorpus(standardProfile),
+      tier3KittyResults = runRepresentativeKittyTier3(kittyProfile),
+      tier4Suite = Tier4SuiteRunner.runSuite(),
     )
 
-  /** Converts live Tier 0, Tier 1, and Tier 2 runner outputs into ordered [TierSummary] rows. */
+  /** Converts live Tier 0–4 runner outputs into ordered [TierSummary] rows. */
   internal fun buildTierSummaries(
     tier0Audit: SchemaAuditResult,
     tier1Suite: StateTraceSuiteResult,
     tier2Suite: LayoutBoundsSuiteResult,
+    tier3StandardSuite: StandardTier3SuiteResult =
+      StandardTier3SuiteResult("standard", emptyList()),
+    tier3KittyResults: List<KittyTier3Result> = emptyList(),
+    tier4Suite: Tier4SuiteResult = Tier4SuiteResult(emptyList()),
   ): List<TierSummary> =
     buildTierSummaries(
       tier0Audits = listOf(tier0Audit),
       tier1Suite = tier1Suite,
       tier2Suite = tier2Suite,
+      tier3StandardSuite = tier3StandardSuite,
+      tier3KittyResults = tier3KittyResults,
+      tier4Suite = tier4Suite,
     )
 
-  /**
-   * Converts multi-profile Tier 0 plus Tier 1 and Tier 2 outputs into ordered [TierSummary] rows.
-   */
+  /** Converts multi-profile Tier 0 plus Tier 1–4 outputs into ordered [TierSummary] rows. */
   internal fun buildTierSummaries(
     tier0Audits: List<SchemaAuditResult>,
     tier1Suite: StateTraceSuiteResult,
     tier2Suite: LayoutBoundsSuiteResult,
+    tier3StandardSuite: StandardTier3SuiteResult =
+      StandardTier3SuiteResult("standard", emptyList()),
+    tier3KittyResults: List<KittyTier3Result> = emptyList(),
+    tier4Suite: Tier4SuiteResult = Tier4SuiteResult(emptyList()),
   ): List<TierSummary> =
     listOf(
       tier0Summary(tier0Audits),
       tier1Summary(tier1Suite),
       tier2Summary(tier2Suite),
-      TierSummary("Tier 3", "Visual & VT100 Parity", 0, 0, "PENDING (Wave 3)"),
-      TierSummary("Tier 4", "Interactive Input & Focus", 0, 0, "PENDING (Wave 3)"),
+      tier3Summary(tier3StandardSuite, tier3KittyResults),
+      tier4Summary(tier4Suite),
     )
 
   /**
@@ -290,6 +311,104 @@ private fun tier2Summary(suite: LayoutBoundsSuiteResult): TierSummary {
   return TierSummary(
     "Tier 2",
     "Layout-Tree Bounds",
+    passed = suite.passedCount,
+    total = suite.totalCount,
+    status = status,
+  )
+}
+
+private val KITTY_TIER3_CURATED_IDS: List<String> =
+  listOf(
+    "c_text",
+    "c_box",
+    "c_column",
+    "c_row",
+    "c_modifier_background",
+    "c_modifier_border",
+    "pie_chart",
+  )
+
+private val KITTY_TIER3_SYNTHETIC_IDS: List<String> =
+  listOf(
+    "canvas_shapes_primitives",
+    "canvas_path_triangle_closed",
+    "layout_box_centered",
+    "text_align_center",
+  )
+
+private fun runRepresentativeKittyTier3(profile: KittyTerminalProfile): List<KittyTier3Result> =
+  buildList {
+    for (id in KITTY_TIER3_CURATED_IDS) {
+      val fixture = CuratedCorpusLoader.loadById(id)
+      add(
+        ImageParityMetrics.runKittyTier3(
+          fixtureId = id,
+          bytes = fixture.bytes(),
+          metrics = StateTraceRunner.DEFAULT_METRICS,
+          profile = profile,
+        ),
+      )
+    }
+    for (id in KITTY_TIER3_SYNTHETIC_IDS) {
+      val fixture = SyntheticFixtureCatalog.byId(id)
+      val metrics = StateTraceRunner.metricsForViewport(fixture.width, fixture.height)
+      add(
+        ImageParityMetrics.runKittyTier3(
+          fixtureId = id,
+          bytes = fixture.buildBytes(),
+          metrics = metrics,
+          profile = profile,
+        ),
+      )
+    }
+  }
+
+private fun tier3Summary(
+  standardSuite: StandardTier3SuiteResult,
+  kittyResults: List<KittyTier3Result>,
+): TierSummary {
+  val kittyPassed = kittyResults.count { it.passed() }
+  val kittyTotal = kittyResults.size
+  val total = standardSuite.totalCount + kittyTotal
+  val passed = standardSuite.passedCount + kittyPassed
+  val failed = total - passed
+  val minSsim = kittyResults.minOfOrNull { it.parity.ssim }
+  val status =
+    when {
+      total == 0 -> "FAIL (0 fixtures)"
+      failed == 0 && minSsim != null ->
+        String.format(
+          Locale.ROOT,
+          "PASS (std %d/%d, kitty %d/%d, min SSIM %.3f)",
+          standardSuite.passedCount,
+          standardSuite.totalCount,
+          kittyPassed,
+          kittyTotal,
+          minSsim,
+        )
+      failed == 0 ->
+        "PASS (std ${standardSuite.passedCount}/${standardSuite.totalCount}, kitty 0/0)"
+      else -> "FAIL ($failed failed)"
+    }
+  return TierSummary(
+    "Tier 3",
+    "Visual & VT100 Parity",
+    passed = passed,
+    total = total,
+    status = status,
+  )
+}
+
+private fun tier4Summary(suite: Tier4SuiteResult): TierSummary {
+  val status =
+    when {
+      suite.totalCount == 0 -> "FAIL (0 checks)"
+      suite.passed -> "PASS"
+      else -> "FAIL (${suite.failedCount} failed)"
+    }
+  return TierSummary(
+    "Tier 4",
+    "Interactive Input & Focus",
     passed = suite.passedCount,
     total = suite.totalCount,
     status = status,

@@ -138,6 +138,12 @@ class ConformanceSiteAndCliTest {
     assertThat(tiers.getValue("Tier 0").total).isEqualTo(368)
     assertThat(tiers.getValue("Tier 1").passed).isEqualTo(81)
     assertThat(tiers.getValue("Tier 2").passed).isEqualTo(81)
+    assertThat(tiers.getValue("Tier 3").passed).isEqualTo(92)
+    assertThat(tiers.getValue("Tier 3").total).isEqualTo(92)
+    assertThat(tiers.getValue("Tier 3").status).startsWith("PASS (std 81/81, kitty 11/11")
+    assertThat(tiers.getValue("Tier 4").passed).isEqualTo(5)
+    assertThat(tiers.getValue("Tier 4").total).isEqualTo(5)
+    assertThat(tiers.getValue("Tier 4").status).isEqualTo("PASS")
     for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS + KittyPreviewGallery.DEFAULT_PREVIEWS) {
       assertThat(Files.isRegularFile(reportDir.resolve("screenshots").resolve(spec.fileName)))
         .isTrue()
@@ -150,8 +156,30 @@ class ConformanceSiteAndCliTest {
     assertThat(Files.readString(diffWithBase))
       .contains("Comparing `sha111` against baseline `sha111`")
 
+    // Diffing live Tiers 0-4 against legacy main baseline (Tier 3/4 PENDING 0/0) has no
+    // regressions.
+    val legacyBaseline =
+      liveReport.copy(
+        gitSha = "base000",
+        tiers =
+          liveReport.tiers.map { t ->
+            if (t.tierId == "Tier 3" || t.tierId == "Tier 4") {
+              t.copy(passed = 0, total = 0, status = "PENDING (Wave 3)")
+            } else {
+              t
+            }
+          },
+      )
+    val upgradeDelta = ConformanceDiffTool.diff(legacyBaseline, liveReport)
+    assertThat(upgradeDelta.hasRegressions).isFalse()
+    val upgradeByTier = upgradeDelta.tierDeltas.associateBy { it.tierId }
+    assertThat(upgradeByTier.getValue("Tier 3").passedDelta).isEqualTo(92)
+    assertThat(upgradeByTier.getValue("Tier 4").passedDelta).isEqualTo(5)
+
     main(arrayOf("site", siteDir.toString(), "sha111"))
     val siteHtml = Files.readString(siteDir.resolve("index.html"))
+    assertThat(siteHtml).contains("<span class=\"badge SUPPORTED\">PASS (std 81/81, kitty 11/11")
+    assertThat(siteHtml).doesNotContain("PENDING (Wave 3)")
     for (spec in StandardPreviewGallery.DEFAULT_PREVIEWS + KittyPreviewGallery.DEFAULT_PREVIEWS) {
       assertThat(Files.isRegularFile(siteDir.resolve("screenshots").resolve(spec.fileName)))
         .isTrue()
