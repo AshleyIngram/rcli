@@ -16,6 +16,8 @@ import codes.ingram.rcli.tty.TerminalSessionMode
 import codes.ingram.rcli.tty.TerminalSize
 import codes.ingram.rcli.tty.TestTerminalBackend
 import com.google.common.truth.Truth.assertThat
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -493,6 +495,77 @@ class RcliTerminalAppTest {
       app.swapProfile(StandardTerminalProfile(), TrackingEmitter(), targetFps = 0)
     }
     app.close()
+  }
+
+  @Test
+  fun run_ownedBackend_suppressesSystemOutDuringSessionAndRestoresOnExit() = runTimed {
+    val originalOut = System.out
+    val captured = ByteArrayOutputStream()
+    val testOut = PrintStream(captured, true, StandardCharsets.UTF_8)
+    System.setOut(testOut)
+    try {
+      val ownedBackend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+      var sawUnsuppressedInFactory = false
+      lateinit var app: RcliTerminalApp
+      app =
+        RcliTerminalApp(
+          config = noProbeConfig(),
+          providedBackend = null,
+          backendFactory = {
+            sawUnsuppressedInFactory = System.out === testOut
+            ownedBackend
+          },
+          clock = FakeTestClock(1_000L),
+          bitmapLoader = codes.ingram.rcli.core.context.DefaultBitmapLoader,
+          pollDispatcher = Dispatchers.IO,
+        )
+      ownedBackend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("Hello")) {
+          System.out.println("leaked-remote-core-log")
+          app.stop()
+        }
+      }
+
+      app.use { it.run(initialDocument = encodeGreetingDocument("Hello")) }
+
+      assertThat(sawUnsuppressedInFactory).isTrue()
+      assertThat(System.out).isSameInstanceAs(testOut)
+      assertThat(captured.toString(StandardCharsets.UTF_8)).doesNotContain("leaked-remote-core-log")
+      System.out.println("after-exit-log")
+      assertThat(captured.toString(StandardCharsets.UTF_8)).contains("after-exit-log")
+    } finally {
+      System.setOut(originalOut)
+    }
+  }
+
+  @Test
+  fun run_borrowedBackend_doesNotRedirectSystemOut() = runTimed {
+    val originalOut = System.out
+    val captured = ByteArrayOutputStream()
+    val testOut = PrintStream(captured, true, StandardCharsets.UTF_8)
+    System.setOut(testOut)
+    try {
+      val borrowedBackend = TestTerminalBackend(initialSize = TerminalSize(40, 8))
+      val app =
+        RcliTerminalApp(
+          config = noProbeConfig(),
+          backend = borrowedBackend,
+          clock = FakeTestClock(1_000L),
+        )
+      borrowedBackend.onWrite = { bytes ->
+        if (bytes.toString(StandardCharsets.UTF_8).contains("Hello")) {
+          System.out.println("borrowed-backend-stdout")
+          app.stop()
+        }
+      }
+
+      app.use { it.run(initialDocument = encodeGreetingDocument("Hello")) }
+
+      assertThat(System.out).isSameInstanceAs(testOut)
+      assertThat(captured.toString(StandardCharsets.UTF_8)).contains("borrowed-backend-stdout")
+    } finally {
+      System.setOut(originalOut)
+    }
   }
 }
 
