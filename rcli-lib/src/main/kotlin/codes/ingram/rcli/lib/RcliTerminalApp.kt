@@ -25,6 +25,9 @@ import codes.ingram.rcli.tty.TerminalRendererFactory
 import codes.ingram.rcli.tty.TerminalSession
 import codes.ingram.rcli.tty.TerminalSessionConfig
 import codes.ingram.rcli.tty.TerminalSessionMode
+import java.io.OutputStream
+import java.io.PrintStream
+import java.nio.charset.StandardCharsets
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -314,10 +317,12 @@ internal constructor(
             )
           val b = providedBackend ?: backendFactory()
           withOwnedBackend(b, providedBackend == null) {
-            TerminalSession(b, cfg, clock, bitmapLoader, pollDispatcher).use { s ->
-              unownedStaged = null
-              staged.vars.forEach(s::setVariableOverride)
-              runLive(s, staged, initialEmitter)
+            SystemOutSuppressor.runSuppressed(enabled = providedBackend == null) {
+              TerminalSession(b, cfg, clock, bitmapLoader, pollDispatcher).use { s ->
+                unownedStaged = null
+                staged.vars.forEach(s::setVariableOverride)
+                runLive(s, staged, initialEmitter)
+              }
             }
           }
         }
@@ -505,4 +510,43 @@ internal constructor(
       "Unsupported variable override type for '$name': ${v::class.qualifiedName}"
     }
   }
+}
+
+/**
+ * Reference-counted `System.out` silencer active while an owned system-TTY session runs, preventing
+ * upstream `androidx.compose.remote.core.operations.Utils.log` calls (e.g. `ColorTheme.setTheme`)
+ * from writing debug lines over the live terminal viewport.
+ */
+private object SystemOutSuppressor {
+  private val lock = Any()
+  private var depth: Int = 0
+  private var savedOut: PrintStream? = null
+
+  inline fun <T> runSuppressed(enabled: Boolean, block: () -> T): T {
+    if (!enabled) return block()
+    acquire()
+    return try {
+      block()
+    } finally {
+      release()
+    }
+  }
+
+  fun acquire() =
+    synchronized(lock) {
+      if (depth == 0) {
+        val prev = System.out
+        System.setOut(PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8))
+        savedOut = prev
+      }
+      depth++
+    }
+
+  fun release() =
+    synchronized(lock) {
+      if (depth > 0 && --depth == 0) {
+        savedOut?.let(System::setOut)
+        savedOut = null
+      }
+    }
 }
