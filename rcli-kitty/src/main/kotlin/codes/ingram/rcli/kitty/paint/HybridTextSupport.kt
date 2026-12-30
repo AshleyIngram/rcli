@@ -494,9 +494,13 @@ internal data class NativeTextBoundsMeasurement(
   val textId: Int,
   val text: String,
   val textSize: Float,
+  val left: Float,
   val top: Float,
+  val right: Float,
   val bottom: Float,
 )
+
+internal data class FallbackTextOrigin(val x: Float, val y: Float)
 
 internal fun measureHybridTextBounds(
   input: TextBoundsInput,
@@ -530,32 +534,47 @@ internal fun measureHybridTextBounds(
 }
 
 /**
- * Adjusts [y] when `DrawTextAnchored` measured native terminal cell bounds in `getTextBounds` and
- * the immediately following `drawTextRun` fell back to Skiko (due to clip-edge or foreground-plane
- * overlap), aligning Skiko's vertical midpoint with the native cell box midpoint.
+ * Adjusts `([x], [y])` when `DrawTextAnchored` measured native terminal cell bounds in
+ * `getTextBounds` and the immediately following `drawTextRun` fell back to Skiko (due to clip-edge
+ * or foreground-plane overlap), aligning Skiko's horizontal and vertical midpoints with the native
+ * cell box midpoints.
  */
-internal fun adjustFallbackBaselineY(
+internal fun adjustFallbackOrigin(
+  x: Float,
   y: Float,
   textId: Int,
   text: String,
   paint: PaintState,
   fontBytes: ByteArray?,
   lastNativeMeasurement: NativeTextBoundsMeasurement?,
-): Float {
-  val prev = lastNativeMeasurement ?: return y
-  if (prev.textId != textId || prev.text != text || prev.textSize != paint.textSize) return y
+): FallbackTextOrigin {
+  val prev = lastNativeMeasurement ?: return FallbackTextOrigin(x, y)
+  if (prev.textId != textId || prev.text != text || prev.textSize != paint.textSize) {
+    return FallbackTextOrigin(x, y)
+  }
   val skikoBounds = FloatArray(4)
   measureTextWithSkiko(text, paint, fontBytes, skikoBounds)
+  val adjustedX = alignAxisMidpoint(x, prev.left, prev.right, skikoBounds[0], skikoBounds[2])
+  val adjustedY = alignAxisMidpoint(y, prev.top, prev.bottom, skikoBounds[1], skikoBounds[3])
+  return FallbackTextOrigin(adjustedX, adjustedY)
+}
+
+private fun alignAxisMidpoint(
+  coord: Float,
+  nativeMin: Float,
+  nativeMax: Float,
+  skikoMin: Float,
+  skikoMax: Float,
+): Float {
   if (
-    skikoBounds[3] <= skikoBounds[1] ||
-      !allFinite(prev.top, prev.bottom, skikoBounds[1], skikoBounds[3])
+    nativeMax <= nativeMin ||
+      skikoMax <= skikoMin ||
+      !allFinite(nativeMin, nativeMax, skikoMin, skikoMax)
   ) {
-    return y
+    return coord
   }
-  val nativeMid = (prev.top + prev.bottom) * 0.5f
-  val skikoMid = (skikoBounds[1] + skikoBounds[3]) * 0.5f
-  val adjusted = y + (nativeMid - skikoMid)
-  return if (adjusted.isFinite()) adjusted else y
+  val adjusted = coord + ((nativeMin + nativeMax) - (skikoMin + skikoMax)) * 0.5f
+  return if (adjusted.isFinite()) adjusted else coord
 }
 
 internal fun KittyHybridPaintContext.executeGetTextBounds(
@@ -586,7 +605,15 @@ internal fun KittyHybridPaintContext.executeGetTextBounds(
     )
   if (usedNative) {
     lastNativeTextBounds =
-      NativeTextBoundsMeasurement(textId, sliced, paint.textSize, bounds[1], bounds[3])
+      NativeTextBoundsMeasurement(
+        textId = textId,
+        text = sliced,
+        textSize = paint.textSize,
+        left = bounds[0],
+        top = bounds[1],
+        right = bounds[2],
+        bottom = bounds[3],
+      )
   }
 }
 
@@ -615,15 +642,15 @@ internal fun KittyHybridPaintContext.executeDrawTextRun(
   ) {
     return
   }
-  val drawY =
+  val origin =
     if (nativeEligible) {
-      adjustFallbackBaselineY(y, textID, sliced, paint, fontBytes, priorNativeBounds)
+      adjustFallbackOrigin(x, y, textID, sliced, paint, fontBytes, priorNativeBounds)
     } else {
-      y
+      FallbackTextOrigin(x, y)
     }
-  val tb = computeTextRunFallbackBounds(sliced, x, drawY, paint, fontBytes, metrics)
+  val tb = computeTextRunFallbackBounds(sliced, origin.x, origin.y, paint, fontBytes, metrics)
   drawVector(mapDrawBounds(tb.left, tb.top, tb.right, tb.bottom, strokePad(paint)), paint) {
-    it.drawText(sliced, x, drawY, paint, fontBytes)
+    it.drawText(sliced, origin.x, origin.y, paint, fontBytes)
   }
 }
 

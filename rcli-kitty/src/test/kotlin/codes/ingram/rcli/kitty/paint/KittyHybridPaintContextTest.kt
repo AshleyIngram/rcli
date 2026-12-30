@@ -526,30 +526,36 @@ class KittyHybridPaintContextTest {
   }
 
   @Test
-  fun drawTextRun_skikoFallbackAfterNativeGetTextBounds_alignsVerticalMidpointWithDirectSkiko() {
+  fun drawTextRun_skikoFallbackAfterNativeGetTextBounds_alignsOriginMidpointWithDirectSkiko() {
     val metrics =
       TerminalMetrics(columns = 20, rows = 8, cellPixelWidth = 10f, cellPixelHeight = 20f)
+    val anchorX = 30f
     val anchorY = 80f
     val label = "CONFIRM"
 
     // Fixture A: DrawTextAnchored-style flow — getTextBounds returns native cellSpan=2 bounds
-    // [-40, 0], then drawTextRun at x = -10f overflows clip.left and falls back to Skiko.
+    // [0, -40, 140, 0], then drawTextRun at anchoredX = -40f overflows clip.left and falls back to
+    // Skiko.
+    var anchoredX = 0f
     val remoteA = TerminalRemoteContext().apply { loadText(1, label) }
     val surfaceA = MutableTerminalSurface(metrics.columns, metrics.rows)
     KittyHybridPaintContext(remoteA, metrics, surfaceA).use { ctx ->
       applySolidColor(ctx, 0xFFFFFFFF.toInt(), textSize = 32f)
       val nativeBounds = FloatArray(4)
       ctx.getTextBounds(1, 0, -1, 0, nativeBounds)
+      assertEquals(0f, nativeBounds[0])
       assertEquals(-40f, nativeBounds[1])
+      assertEquals(140f, nativeBounds[2])
       assertEquals(0f, nativeBounds[3])
+      anchoredX = anchorX - (nativeBounds[0] + nativeBounds[2]) * 0.5f
       val anchoredY = anchorY - (nativeBounds[1] + nativeBounds[3]) * 0.5f
-      ctx.drawTextRun(1, 0, label.length, 0, label.length, -10f, anchoredY, false)
+      ctx.drawTextRun(1, 0, label.length, 0, label.length, anchoredX, anchoredY, false)
       ctx.endFrame()
     }
     val layerA = surfaceA.buildFrame().graphicsLayers.single()
 
     // Fixture B (reference + negative control): direct drawTextRun without getTextBounds uses the
-    // caller's Skiko-anchored baseline unmodified.
+    // caller's Skiko-anchored origin unmodified.
     val skikoBounds = FloatArray(4)
     measureTextWithSkiko(
       label,
@@ -557,12 +563,15 @@ class KittyHybridPaintContextTest {
       fontBytes = null,
       outBounds = skikoBounds,
     )
+    val skikoX = anchorX - (skikoBounds[0] + skikoBounds[2]) * 0.5f
     val skikoY = anchorY - (skikoBounds[1] + skikoBounds[3]) * 0.5f
+    // Ensure a non-trivial horizontal delta is actually exercised by adjustFallbackOrigin.
+    assertTrue(kotlin.math.abs(anchoredX - skikoX) > 1f)
     val remoteB = TerminalRemoteContext().apply { loadText(1, label) }
     val surfaceB = MutableTerminalSurface(metrics.columns, metrics.rows)
     KittyHybridPaintContext(remoteB, metrics, surfaceB).use { ctx ->
       applySolidColor(ctx, 0xFFFFFFFF.toInt(), textSize = 32f)
-      ctx.drawTextRun(1, 0, label.length, 0, label.length, -10f, skikoY, false)
+      ctx.drawTextRun(1, 0, label.length, 0, label.length, skikoX, skikoY, false)
       ctx.endFrame()
     }
     val layerB = surfaceB.buildFrame().graphicsLayers.single()
@@ -573,31 +582,33 @@ class KittyHybridPaintContextTest {
   }
 
   @Test
-  fun adjustFallbackBaselineY_mismatchedOrClearedMeasurement_returnsUnchangedBaseline() {
+  fun adjustFallbackOrigin_mismatchedOrClearedMeasurement_returnsUnchangedOrigin() {
     val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 32f)
-    val measurement = NativeTextBoundsMeasurement(1, "HELLO", 32f, -40f, 0f)
-    assertEquals(100f, adjustFallbackBaselineY(100f, 1, "HELLO", paint, null, null))
-    assertEquals(100f, adjustFallbackBaselineY(100f, 2, "HELLO", paint, null, measurement))
-    assertEquals(100f, adjustFallbackBaselineY(100f, 1, "WORLD", paint, null, measurement))
+    val measurement = NativeTextBoundsMeasurement(1, "HELLO", 32f, 0f, -40f, 160f, 0f)
+    val unchanged = FallbackTextOrigin(50f, 100f)
+    assertEquals(unchanged, adjustFallbackOrigin(50f, 100f, 1, "HELLO", paint, null, null))
+    assertEquals(unchanged, adjustFallbackOrigin(50f, 100f, 2, "HELLO", paint, null, measurement))
+    assertEquals(unchanged, adjustFallbackOrigin(50f, 100f, 1, "WORLD", paint, null, measurement))
     assertEquals(
-      100f,
-      adjustFallbackBaselineY(100f, 1, "HELLO", paint.copy(textSize = 24f), null, measurement),
+      unchanged,
+      adjustFallbackOrigin(50f, 100f, 1, "HELLO", paint.copy(textSize = 24f), null, measurement),
     )
+    val nonFinite = measurement.copy(left = Float.NaN, top = Float.NaN)
+    val degenerate = measurement.copy(left = 0f, right = 0f, top = -40f, bottom = -40f)
+    assertEquals(unchanged, adjustFallbackOrigin(50f, 100f, 1, "HELLO", paint, null, nonFinite))
+    assertEquals(unchanged, adjustFallbackOrigin(50f, 100f, 1, "HELLO", paint, null, degenerate))
     assertEquals(
-      100f,
-      adjustFallbackBaselineY(
-        100f,
-        1,
-        "HELLO",
-        paint,
-        null,
-        measurement.copy(top = Float.NaN),
-      ),
+      unchanged,
+      adjustFallbackOrigin(50f, 100f, 1, "", paint, null, measurement.copy(text = "")),
     )
-    assertEquals(
-      100f,
-      adjustFallbackBaselineY(100f, 1, "", paint, null, measurement.copy(text = "")),
-    )
+    // Positive control: matching measurement aligns both X and Y midpoints with Skiko bounds.
+    val skiko = FloatArray(4)
+    measureTextWithSkiko("HELLO", paint, null, skiko)
+    val adjusted = adjustFallbackOrigin(50f, 100f, 1, "HELLO", paint, null, measurement)
+    val expectedX = 50f + ((0f + 160f) - (skiko[0] + skiko[2])) * 0.5f
+    val expectedY = 100f + ((-40f + 0f) - (skiko[1] + skiko[3])) * 0.5f
+    assertEquals(expectedX, adjusted.x, 1e-4f)
+    assertEquals(expectedY, adjusted.y, 1e-4f)
 
     val (remote, _, ctx) = newFixture()
     remote.loadText(1, "HELLO")
