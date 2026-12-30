@@ -17,6 +17,10 @@ internal object BitmapsDemos {
   const val SWEEP_GRAD_ID = 2203
   const val SPECTRUM_BMP_ID = 2204
   const val EMBLEM_BMP_ID = 2205
+  const val TINT_CYAN_ID = 2206
+  const val TINT_AMBER_ID = 2207
+  const val TINT_ROSE_ID = 2208
+  const val OVERLAY_CANVAS_ID = 2209
 
   private val SPECTRUM_PNG: ByteArray by lazy {
     encodeArgbPng(BITMAP_SIZE, BITMAP_SIZE) { x, y ->
@@ -33,6 +37,16 @@ internal object BitmapsDemos {
         manhattanDistance <= 22 -> if ((x + y) % 2 == 0) CYAN else EMERALD
         else -> if (y < 16) ROSE else VIOLET
       }
+    }
+  }
+
+  private val BADGE_MASK_PNG: ByteArray by lazy {
+    encodeArgbPng(BITMAP_SIZE, BITMAP_SIZE) { x, y ->
+      val dx = abs(x * 2 - 31)
+      val dy = abs(y * 2 - 31)
+      val diamond = dx + dy <= 28
+      val hole = dx + dy <= 10
+      if (diamond && !hole) 0xFFFFFFFF.toInt() else TRANSPARENT
     }
   }
 
@@ -53,11 +67,19 @@ internal object BitmapsDemos {
         "bitmaps,png",
         ::bitmaps,
       )
+    val tintAndOverlaysEntry =
+      entry(
+        "bitmaps-tint-and-overlays",
+        "Tinted Icons & Overlays",
+        "SRC_IN ColorFilter icon tinting & translucent overlays over gradients.",
+        "bitmaps,tint,alpha",
+        ::tintAndOverlays,
+      )
     return Category(
       id = "bitmaps",
       title = "Bitmaps & Color",
-      description = "Gradients, ramps & RGB bitmaps.",
-      children = listOf(gradientsEntry, bitmapsEntry),
+      description = "Gradients, ramps, tinted icons & bitmaps.",
+      children = listOf(gradientsEntry, bitmapsEntry, tintAndOverlaysEntry),
     )
   }
 
@@ -93,6 +115,20 @@ internal object BitmapsDemos {
         }
       }
     }
+
+  private fun tintAndOverlays(): ByteArray =
+    build("Tinted Icons & Overlays") {
+      val badgeId = writer.addBitmap(BITMAP_SIZE, BITMAP_SIZE, BADGE_MASK_PNG)
+      page("Tinted Icons & Overlays", "SRC_IN ColorFilter tinting & alpha-blended cards") {
+        gap()
+        tintedBadgeRow(badgeId)
+        gap()
+        column(mod().fillMaxWidth().verticalWeight(1f).card(EMERALD)) {
+          demoText("Translucent Overlays", EMERALD, bold = true)
+          clipCanvas(OVERLAY_CANVAS_ID) { width, height -> drawTranslucentOverlay(width, height) }
+        }
+      }
+    }
 }
 
 private fun RemoteComposeContext.gradientRow() =
@@ -123,3 +159,54 @@ private fun RemoteComposeContext.gradientRow() =
       drawRect(0f, 0f, width, height)
     }
   }
+
+private fun RemoteComposeContext.tintedBadgeRow(badgeId: Int) =
+  row(mod().fillMaxWidth().verticalWeight(1f)) {
+    tintedBadgeCard("Cyan Tint", CYAN, BitmapsDemos.TINT_CYAN_ID, badgeId)
+    tintedBadgeCard("Amber Tint", AMBER, BitmapsDemos.TINT_AMBER_ID, badgeId)
+    tintedBadgeCard("Rose Tint", ROSE, BitmapsDemos.TINT_ROSE_ID, badgeId)
+  }
+
+private fun RemoteComposeContext.tintedBadgeCard(
+  title: String,
+  tint: Int,
+  canvasId: Int,
+  badgeId: Int,
+) =
+  cardCanvas(title, tint, canvasId) { width, height ->
+    writer.rcPaint.setPorterDuffColorFilter(tint, PaintBundle.BLEND_MODE_SRC_IN).commit()
+    drawBitmap(badgeId, 0f, 0f, width, height, title)
+    writer.rcPaint.clearColorFilter().commit()
+  }
+
+private const val OVERLAY_SLATE = 0x660F172A
+private const val OVERLAY_EMERALD = 0x7734D399
+
+private fun RemoteComposeContext.drawTranslucentOverlay(width: Float, height: Float) {
+  val backdropColors = intArrayOf(CYAN, VIOLET, ROSE)
+  writer.rcPaint
+    .setStyle(PaintBundle.STYLE_FILL)
+    .setLinearGradient(0f, 0f, width, 0f, backdropColors, null, 0)
+    .commit()
+  drawRect(0f, 0f, width, height)
+
+  writer.rcPaint
+    .setStyle(PaintBundle.STYLE_FILL_AND_STROKE)
+    .setShader(0)
+    .setColor(OVERLAY_SLATE)
+    .commit()
+  drawRect(
+    multiply(width, 0.08f),
+    multiply(height, 0.16f),
+    multiply(width, 0.56f),
+    multiply(height, 0.84f),
+  )
+
+  writer.rcPaint.setColor(OVERLAY_EMERALD).commit()
+  drawRect(
+    multiply(width, 0.44f),
+    multiply(height, 0.24f),
+    multiply(width, 0.92f),
+    multiply(height, 0.90f),
+  )
+}
