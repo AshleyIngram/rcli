@@ -20,6 +20,7 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.validate
 import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
+import com.github.ajalt.clikt.parameters.types.long
 import com.github.ajalt.clikt.parameters.types.path
 import com.github.ajalt.clikt.parameters.types.restrictTo
 import java.io.FileDescriptor
@@ -67,6 +68,11 @@ public class PlayCommand(
     option("--animate", help = "With --pipe, play for this many seconds, not a single frame")
       .int()
       .restrictTo(1..MAX_ANIMATE_SECONDS)
+
+  private val timeMs: Long? by
+    option("--time-ms", help = "With --pipe, fixed document clock timestamp in milliseconds")
+      .long()
+      .validate { require(it >= 0L) { "--time-ms must be >= 0, was $it" } }
 
   private val cols: Int? by
     option("--cols", help = "With --pipe, picture width in terminal columns (default: 80)")
@@ -119,18 +125,32 @@ public class PlayCommand(
   }
 
   private fun checkPipeOptions() {
-    val problem =
-      when {
-        pipe && (inline || debugHud) -> "--pipe cannot be combined with --inline or --debug-hud"
-        pipe && (rows ?: 0) > MAX_PIPE_CELLS -> "--rows must be at most $MAX_PIPE_CELLS with --pipe"
-        !pipe && (animateSeconds != null || cols != null) -> "--animate and --cols need --pipe"
-        else -> null
-      }
+    val problem = if (pipe) findPipeOptionProblem() else findTerminalOptionProblem()
     if (problem != null) throw UsageError(problem)
   }
 
+  private fun findPipeOptionProblem(): String? =
+    when {
+      inline || debugHud -> "--pipe cannot be combined with --inline or --debug-hud"
+      (rows ?: 0) > MAX_PIPE_CELLS -> "--rows must be at most $MAX_PIPE_CELLS with --pipe"
+      animateSeconds != null && timeMs != null ->
+        "--time-ms cannot be combined with --animate in --pipe mode"
+      animateSeconds == null && fps != null -> "--fps with --pipe requires --animate"
+      else -> null
+    }
+
+  private fun findTerminalOptionProblem(): String? =
+    when {
+      animateSeconds != null || cols != null || timeMs != null ->
+        "--animate, --cols, and --time-ms need --pipe"
+      !inline && rows != null -> "--rows requires --inline or --pipe"
+      else -> null
+    }
+
   private fun playToPipe(bytes: ByteArray, overrides: Map<String, Any>) {
-    val clock = SystemClock()
+    val fixedTime = timeMs
+    val manualClock = if (fixedTime != null) ManualRemoteClock(initialMillis = 0L) else null
+    val clock = manualClock ?: SystemClock()
     val player =
       if (profileName.equals("kitty", ignoreCase = true)) createKittyPlayer(clock)
       else RcliPlayer.standard(clock = clock)
@@ -148,7 +168,18 @@ public class PlayCommand(
         variableOverrides = overrides,
       )
     try {
-      PipedPlayback(player, playbackConfig, pipeOutput(), clock).play(bytes)
+      PipedPlayback(
+          player = player,
+          config = playbackConfig,
+          stream = pipeOutput(),
+          clock = clock,
+          onDocumentLoaded = {
+            if (manualClock != null && fixedTime != null) {
+              manualClock.setMillis(fixedTime)
+            }
+          },
+        )
+        .play(bytes)
     } catch (e: IllegalArgumentException) {
       throw cliError(message = "Failed to play '$file': ${e.message}", cause = e)
     } catch (e: IOException) {
