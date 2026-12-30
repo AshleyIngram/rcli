@@ -8,6 +8,7 @@ internal data class DemosOptions(
   val demoId: String? = null,
   val theme: TerminalTheme? = null,
   val profile: DemosProfileMode = DemosProfileMode.AUTO,
+  val listDemos: Boolean = false,
   val showHelp: Boolean = false,
 )
 
@@ -45,6 +46,7 @@ internal object DemosCliArgs {
       --demo <id>                        Launch directly into a demo or category ID
       --theme <light|dark>               Force initial theme (default: auto-detect)
       --profile <auto|standard|kitty>    Select terminal profile (default: auto)
+      -l, --list                         List all available category and demo IDs and exit
       -h, --help                         Show this help message and exit
 
     Keybindings:
@@ -67,6 +69,7 @@ internal object DemosCliArgs {
     val arg = args[index]
     return when {
       arg == "-h" || arg == "--help" -> ParseStep.Advance(current.copy(showHelp = true), index + 1)
+      arg == "-l" || arg == "--list" -> ParseStep.Advance(current.copy(listDemos = true), index + 1)
       arg == "--demo" || arg.startsWith("--demo=") -> parseDemoFlag(args, index, current)
       arg == "--theme" || arg.startsWith("--theme=") -> parseThemeFlag(args, index, current)
       arg == "--profile" || arg.startsWith("--profile=") -> parseProfileFlag(args, index, current)

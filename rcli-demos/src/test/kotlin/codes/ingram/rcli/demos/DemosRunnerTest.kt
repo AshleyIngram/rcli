@@ -34,11 +34,45 @@ class DemosRunnerTest {
     assertThat(outBuf.toString(StandardCharsets.UTF_8)).contains("--demo <id>")
     assertThat(outBuf.toString(StandardCharsets.UTF_8)).contains("--theme <light|dark>")
     assertThat(outBuf.toString(StandardCharsets.UTF_8)).contains("--profile <auto|standard|kitty>")
+    assertThat(outBuf.toString(StandardCharsets.UTF_8)).contains("-l, --list")
     assertThat(outBuf.toString(StandardCharsets.UTF_8))
       .contains("Toggle Standard/Kitty profile live")
     assertThat(errBuf.toString(StandardCharsets.UTF_8)).isEmpty()
     assertThat(backend.rawModeTransitions).isEqualTo(0)
     assertThat(backend.writtenText()).isEmpty()
+  }
+
+  @Test
+  fun run_listFlag_printsAllCategoriesAndDemosWithoutTouchingBackend() = runTimed {
+    val backend = TestTerminalBackend(initialSize = TerminalSize(80, 24))
+    val outBuf = ByteArrayOutputStream()
+    val errBuf = ByteArrayOutputStream()
+    val runner = createRunner(backend, outBuf, errBuf)
+
+    val exitCode = runner.run(arrayOf("--list"))
+
+    assertThat(exitCode).isEqualTo(DemosRunner.EXIT_OK)
+    val listing = outBuf.toString(StandardCharsets.UTF_8)
+    assertThat(listing).contains("Available demos (${DemoCatalog.default.allDemos().size}):")
+    for (category in DemoCatalog.default.allCategories()) {
+      if (category.id == DemoCatalog.ROOT_ID) continue
+      assertThat(listing)
+        .contains("${category.id} — ${category.title} [category, ${category.totalDemoCount}]")
+    }
+    for (demo in DemoCatalog.default.allDemos()) {
+      assertThat(listing).contains("    ${demo.id} — ${demo.title}")
+    }
+    assertThat(errBuf.toString(StandardCharsets.UTF_8)).isEmpty()
+    assertThat(backend.rawModeTransitions).isEqualTo(0)
+    assertThat(backend.writtenText()).isEmpty()
+
+    // Negative control: --help takes precedence over --list and suppresses the catalog listing.
+    outBuf.reset()
+    assertThat(runner.run(arrayOf("--list", "--help"))).isEqualTo(DemosRunner.EXIT_OK)
+    val helpOut = outBuf.toString(StandardCharsets.UTF_8)
+    assertThat(helpOut).contains("Usage: rcli-demos")
+    assertThat(helpOut).doesNotContain("Available demos")
+    assertThat(backend.rawModeTransitions).isEqualTo(0)
   }
 
   @Test
@@ -61,6 +95,7 @@ class DemosRunnerTest {
       val errText = errBuf.toString(StandardCharsets.UTF_8)
       assertThat(errText).contains("Unknown demo or category ID 'does-not-exist'")
       assertThat(errText).contains("layouts")
+      assertThat(errText).contains("--list")
       assertThat(errText).contains("--help")
       assertThat(outBuf.toString(StandardCharsets.UTF_8)).isEmpty()
       assertThat(backend.rawModeTransitions).isEqualTo(0)
