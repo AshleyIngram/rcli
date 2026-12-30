@@ -1,7 +1,9 @@
 package codes.ingram.rcli.ansi.paint
 
+import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.context.TerminalRemoteContext
+import codes.ingram.rcli.core.paint.ColorFilterSpec
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellGrid
@@ -92,10 +94,16 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
   }
 
   private fun drawSampled(bitmap: DecodedBitmap, src: BitmapSourceRect, dst: BitmapDestRect) {
-    val paintAlpha = owner.paintStateStack.current.alpha
+    val paint = owner.paintStateStack.current
+    val paintAlpha = paint.alpha
     val matrix = owner.matrixStack.current
     val grid = owner.surface.grid
-    val validAlpha = paintAlpha.isFinite() && paintAlpha > 0f
+    val colorFilter = paint.colorFilter
+    val srcFilterOpaque =
+      colorFilter != null &&
+        colorFilter.mode == PaintBundle.BLEND_MODE_SRC &&
+        ArgbBlending.alpha(colorFilter.color) > 0
+    val validAlpha = paintAlpha.isFinite() && (paintAlpha > 0f || srcFilterOpaque)
     val canDraw =
       validAlpha &&
         !StandardPaintSupport.isSingular(matrix) &&
@@ -106,7 +114,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     val visible = destCells.intersect(grid.currentClip)
     if (visible.isEmpty) return
 
-    val sampler = InverseBitmapSampler(matrix, bitmap, src, dst, paintAlpha.toDouble())
+    val sampler = InverseBitmapSampler(matrix, bitmap, src, dst, paintAlpha.toDouble(), colorFilter)
     for (row in visible.top until visible.bottom) {
       paintRow(grid, visible.left until visible.right, row, sampler)
     }
@@ -240,6 +248,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     private val src: BitmapSourceRect,
     private val dst: BitmapDestRect,
     private val paintAlpha: Double,
+    private val colorFilter: ColorFilterSpec?,
   ) {
     private val m00 = matrix.m00.toDouble()
     private val m01 = matrix.m01.toDouble()
@@ -264,10 +273,13 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
       if (!u.isFinite() || !v.isFinite()) return null
       val sx = (src.left + floor(u * srcWidth).toInt()).coerceIn(src.left, src.right - 1)
       val sy = (src.top + floor(v * srcHeight).toInt()).coerceIn(src.top, src.bottom - 1)
-      val argb = bitmap.getPixel(sx, sy)
-      val pixelAlpha = (argb ushr ALPHA_SHIFT) and CHANNEL_MASK
-      val effAlpha = (pixelAlpha * paintAlpha).roundToInt().coerceIn(0, CHANNEL_MASK)
-      return if (effAlpha == 0) null else AlphaSample(argb and RGB_MASK, effAlpha)
+      val rawArgb = bitmap.getPixel(sx, sy)
+      val rawAlpha = (rawArgb ushr ALPHA_SHIFT) and CHANNEL_MASK
+      val modulatedAlpha = (rawAlpha * paintAlpha).roundToInt().coerceIn(0, CHANNEL_MASK)
+      val modulatedArgb = (modulatedAlpha shl ALPHA_SHIFT) or (rawArgb and RGB_MASK)
+      val filteredArgb = colorFilter?.let { ArgbBlending.tint(modulatedArgb, it) } ?: modulatedArgb
+      val effAlpha = ArgbBlending.alpha(filteredArgb)
+      return if (effAlpha == 0) null else AlphaSample(filteredArgb and RGB_MASK, effAlpha)
     }
   }
 
