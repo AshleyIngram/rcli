@@ -72,7 +72,9 @@ fun SkikoCanvasBackend.skew(kx: Float, ky: Float) {
   concatMatrix(Matrix2D.IDENTITY.skew(kx, ky))
 }
 
-/** Draws an axis-aligned rectangle `[left, right) x [top, bottom)`. */
+/**
+ * Draws an axis-aligned rectangle, normalizing inverted edge pairs to match Skia/Android Canvas.
+ */
 fun SkikoCanvasBackend.drawRect(
   left: Float,
   top: Float,
@@ -81,14 +83,17 @@ fun SkikoCanvasBackend.drawRect(
   paint: PaintState,
 ) {
   checkNotClosed()
-  if (!FloatRect(left, top, right, bottom).isValid) return
+  val rect = FloatRect.normalizedOrNull(left, top, right, bottom) ?: return
   withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
-    activeCanvas.drawRect(Rect.makeLTRB(left, top, right, bottom), skPaint)
+    activeCanvas.drawRect(Rect.makeLTRB(rect.left, rect.top, rect.right, rect.bottom), skPaint)
   }
-  markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
+  markDirtyLocalRect(rect.left, rect.top, rect.right, rect.bottom, drawPad(paint))
 }
 
-/** Draws a rounded rectangle with uniform `(radiusX, radiusY)` corner radii. */
+/**
+ * Draws a rounded rectangle with uniform `(radiusX, radiusY)` corner radii, normalizing inverted
+ * edges.
+ */
 fun SkikoCanvasBackend.drawRoundRect(
   left: Float,
   top: Float,
@@ -99,13 +104,21 @@ fun SkikoCanvasBackend.drawRoundRect(
   paint: PaintState,
 ) {
   checkNotClosed()
-  if (!FloatRect(left, top, right, bottom).isValid || !allFinite(radiusX, radiusY)) return
+  val rect = FloatRect.normalizedOrNull(left, top, right, bottom) ?: return
+  if (!allFinite(radiusX, radiusY)) return
   val rrect =
-    RRect.makeLTRB(left, top, right, bottom, radiusX.coerceAtLeast(0f), radiusY.coerceAtLeast(0f))
+    RRect.makeLTRB(
+      rect.left,
+      rect.top,
+      rect.right,
+      rect.bottom,
+      radiusX.coerceAtLeast(0f),
+      radiusY.coerceAtLeast(0f),
+    )
   withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
     activeCanvas.drawRRect(rrect, skPaint)
   }
-  markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
+  markDirtyLocalRect(rect.left, rect.top, rect.right, rect.bottom, drawPad(paint))
 }
 
 /** Draws an oval inscribed inside `[left, right) x [top, bottom)`. */

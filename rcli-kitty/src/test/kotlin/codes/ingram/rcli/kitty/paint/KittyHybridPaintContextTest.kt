@@ -582,6 +582,66 @@ class KittyHybridPaintContextTest {
   }
 
   @Test
+  fun drawRectAndRoundRect_invertedCoordinates_matchesCanonicalGraphicsLayer() {
+    val metrics =
+      TerminalMetrics(columns = 12, rows = 6, cellPixelWidth = 10f, cellPixelHeight = 20f)
+    fun render(draw: (KittyHybridPaintContext) -> Unit) =
+      MutableTerminalSurface(metrics.columns, metrics.rows)
+        .also { surface ->
+          KittyHybridPaintContext(TerminalRemoteContext(), metrics, surface).use { ctx ->
+            applySolidColor(ctx, 0xFF33AA55.toInt())
+            draw(ctx)
+            ctx.endFrame()
+          }
+        }
+        .buildFrame()
+
+    val canonicalRect = render { it.drawRect(10f, 20f, 90f, 80f) }
+    val invertedRect = render { it.drawRect(10f, 80f, 90f, 20f) }
+    assertEquals(
+      canonicalRect.graphicsLayers.single().bounds,
+      invertedRect.graphicsLayers.single().bounds,
+    )
+    assertTrue(
+      canonicalRect.graphicsLayers
+        .single()
+        .copyRgbaPixels()
+        .contentEquals(invertedRect.graphicsLayers.single().copyRgbaPixels()),
+    )
+
+    val canonicalRound = render { it.drawRoundRect(10f, 20f, 90f, 80f, 8f, 8f) }
+    val invertedRound = render { it.drawRoundRect(90f, 80f, 10f, 20f, 8f, 8f) }
+    assertEquals(
+      canonicalRound.graphicsLayers.single().bounds,
+      invertedRound.graphicsLayers.single().bounds,
+    )
+    assertTrue(
+      canonicalRound.graphicsLayers
+        .single()
+        .copyRgbaPixels()
+        .contentEquals(invertedRound.graphicsLayers.single().copyRgbaPixels()),
+    )
+
+    // Negative control: zero-area and non-finite bounds emit no graphics layers, and a closed
+    // context still throws even for degenerate rects.
+    val empty = render {
+      it.drawRect(20f, 20f, 20f, 80f)
+      it.drawRoundRect(10f, 40f, 90f, 40f, 4f, 4f)
+      it.drawRect(Float.NaN, 20f, 90f, 80f)
+    }
+    assertTrue(empty.graphicsLayers.isEmpty())
+    val closed =
+      KittyHybridPaintContext(
+        TerminalRemoteContext(),
+        metrics,
+        MutableTerminalSurface(metrics.columns, metrics.rows),
+      )
+    closed.close()
+    assertFailsWith<IllegalStateException> { closed.drawRect(20f, 20f, 20f, 80f) }
+    assertFailsWith<IllegalStateException> { closed.drawRoundRect(10f, 40f, 90f, 40f, 4f, 4f) }
+  }
+
+  @Test
   fun adjustFallbackOrigin_mismatchedOrClearedMeasurement_returnsUnchangedOrigin() {
     val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 32f)
     val measurement = NativeTextBoundsMeasurement(1, "HELLO", 32f, 0f, -40f, 160f, 0f)

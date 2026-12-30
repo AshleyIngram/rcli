@@ -240,8 +240,13 @@ class KittyHybridPaintContext(
   }
 
   override fun drawRect(x: Float, y: Float, w: Float, h: Float) {
+    compositor.checkNotClosed()
+    lastNativeTextBounds = null
+    val rect = FloatRect.normalizedOrNull(x, y, w, h) ?: return
     val paint = paintStack.current
-    drawShapeVector(x, y, w, h, paint) { it.drawRect(x, y, w, h, paint) }
+    drawShapeVector(rect.left, rect.top, rect.right, rect.bottom, paint) {
+      it.drawRect(rect.left, rect.top, rect.right, rect.bottom, paint)
+    }
   }
 
   override fun drawRoundRect(
@@ -252,9 +257,12 @@ class KittyHybridPaintContext(
     radiusX: Float,
     radiusY: Float,
   ) {
+    compositor.checkNotClosed()
+    lastNativeTextBounds = null
+    val rect = FloatRect.normalizedOrNull(left, top, right, bottom) ?: return
     val paint = paintStack.current
-    drawShapeVector(left, top, right, bottom, paint) {
-      it.drawRoundRect(left, top, right, bottom, radiusX, radiusY, paint)
+    drawShapeVector(rect.left, rect.top, rect.right, rect.bottom, paint) {
+      it.drawRoundRect(rect.left, rect.top, rect.right, rect.bottom, radiusX, radiusY, paint)
     }
   }
 

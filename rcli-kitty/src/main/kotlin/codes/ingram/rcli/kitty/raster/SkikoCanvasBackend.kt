@@ -77,6 +77,17 @@ data class FloatRect(val left: Float, val top: Float, val right: Float, val bott
   /** Whether all coordinates are finite and define a positive area. */
   val isValid: Boolean
     get() = allFinite(left, top, right, bottom) && right > left && bottom > top
+
+  companion object {
+    /**
+     * Returns a positive-area [FloatRect] with sorted edges (`left < right`, `top < bottom`), or
+     * `null` when any coordinate is non-finite or the rectangle has zero width/height.
+     */
+    fun normalizedOrNull(left: Float, top: Float, right: Float, bottom: Float): FloatRect? {
+      if (!allFinite(left, top, right, bottom) || left == right || top == bottom) return null
+      return FloatRect(min(left, right), min(top, bottom), max(left, right), max(top, bottom))
+    }
+  }
 }
 
 /** Per-corner radii for rounded rectangle clipping (negative values clamp to `0f`). */
