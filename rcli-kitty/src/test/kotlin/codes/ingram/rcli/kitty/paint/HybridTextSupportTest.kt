@@ -202,6 +202,51 @@ class HybridTextSupportTest {
   }
 
   @Test
+  fun canUseNativeText_translucentAlpha_returnsFalseAndAllowsOpaqueOrTransparent() {
+    val translucentPaints =
+      listOf(
+        PaintState(color = 0x80FFFFFF.toInt(), alpha = 1f),
+        PaintState(color = 0xFFFFFFFF.toInt(), alpha = 0.3f),
+        PaintState(color = 0xFE0000FF.toInt(), alpha = 1f),
+        PaintState(color = 0x010000FF, alpha = 1f),
+      )
+    for (paint in translucentPaints) {
+      assertThat(
+          HybridTextSupport.canUseNativeText(
+            matrix = Matrix2D.IDENTITY,
+            paint = paint,
+            hasNonRectClip = false,
+            insideGraphicsLayer = false,
+            hasCustomFont = false,
+          ),
+        )
+        .isFalse()
+    }
+
+    // Negative controls: fully opaque and fully transparent stay on the native fast path
+    // (transparent text is skipped natively without allocating a Skiko backend).
+    val nativePaints =
+      listOf(
+        PaintState(color = 0xFFFFFFFF.toInt(), alpha = 1f),
+        PaintState(color = 0x00FFFFFF, alpha = 1f),
+        PaintState(color = 0xFFFFFFFF.toInt(), alpha = 0f),
+        PaintState(color = 0x01FFFFFF, alpha = 0.1f),
+      )
+    for (paint in nativePaints) {
+      assertThat(
+          HybridTextSupport.canUseNativeText(
+            matrix = Matrix2D.IDENTITY,
+            paint = paint,
+            hasNonRectClip = false,
+            insideGraphicsLayer = false,
+            hasCustomFont = false,
+          ),
+        )
+        .isTrue()
+    }
+  }
+
+  @Test
   fun drawComplexTextLinesOnSkiko_oversizedForceSkikoText_rendersUnclippedPixelsWithinBounds() {
     val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 140f)
     val sizing =
