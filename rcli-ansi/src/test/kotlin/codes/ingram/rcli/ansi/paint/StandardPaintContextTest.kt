@@ -633,19 +633,24 @@ class StandardPaintContextEdgeCaseTest {
   }
 
   @Test
-  fun drawRect_gradientPaintWithZeroAlpha_usesFirstStopAndRespectsAlpha() {
+  fun drawRect_gradientPaintWithZeroAlpha_interpolatesPerCellAndRespectsAlpha() {
     val harness = createHarness(columns = 4, rows = 2)
     val stopColor = 0xFFAA22CC.toInt()
     harness.applyPaint {
       setLinearGradient(intArrayOf(stopColor, 0xFF000000.toInt()), 0, null, 0f, 0f, 32f, 0f, 0)
     }
-    harness.paint.drawRect(0f, 0f, 16f, 16f)
-    assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(stopColor))
+    harness.paint.drawRect(0f, 0f, 32f, 16f)
+    val c0 = harness.grid[0, 0].bg as TerminalColor.Rgb
+    val c1 = harness.grid[1, 0].bg as TerminalColor.Rgb
+    val c3 = harness.grid[3, 0].bg as TerminalColor.Rgb
+    assertThat(c0.red).isGreaterThan(c1.red)
+    assertThat(c1.red).isGreaterThan(c3.red)
+    assertThat(c0.blue).isGreaterThan(c3.blue)
 
     // Negative control: setting alpha = 0f suppresses gradient fills as well.
     harness.applyPaint { setAlpha(0f) }
-    harness.paint.drawRect(16f, 0f, 32f, 16f)
-    assertThat(harness.grid[2, 0]).isEqualTo(Cell.EMPTY)
+    harness.paint.drawRect(0f, 16f, 32f, 32f)
+    assertThat(harness.grid[0, 1]).isEqualTo(Cell.EMPTY)
   }
 
   @Test
