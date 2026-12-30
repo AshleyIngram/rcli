@@ -30,6 +30,7 @@ internal class PipedPlayback(
   private val stream: OutputStream,
   private val clock: RemoteClock,
   private val sleepNanos: (Long) -> Unit = TimeUnit.NANOSECONDS::sleep,
+  private val onDocumentLoaded: () -> Unit = {},
 ) {
   /**
    * Draws [document], returning early if the reader has gone, as when piped to `head`.
@@ -45,6 +46,7 @@ internal class PipedPlayback(
             view.setVariable(name, value)
           }
           view.loadDocument(document)
+          onDocumentLoaded()
           InlineOutput(stream).use { output -> play(view, output) }
         }
       } catch (e: IOException) {

@@ -70,7 +70,29 @@ class PipedPlaybackTest {
       assertThat(result.stderr).contains("--pipe")
       assertThat(result.statusCode).isEqualTo(1)
     }
+    val negativeTime = PlayCommand(pipeOutput = { output }).test("--pipe --time-ms -1 $file")
+    assertThat(negativeTime.statusCode).isNotEqualTo(0)
+    assertThat(negativeTime.stderr).contains("--time-ms")
     assertThat(output.size()).isEqualTo(0)
+  }
+
+  @Test
+  fun playPipe_timeMsOption_rendersDeterministicFrameAtTimestamp() {
+    val file = writeFixtureFile(tempDir, "running.rc", encodeRunningTextDocument())
+    fun renderAt(ms: Long): String {
+      val buf = ByteArrayOutputStream()
+      val res =
+        PlayCommand(pipeOutput = { buf }).test("--pipe --cols 20 --rows 5 --time-ms $ms $file")
+      assertThat(res.statusCode).isEqualTo(0)
+      return buf.toString(Charsets.UTF_8)
+    }
+
+    val t0 = renderAt(0L)
+    val t2500a = renderAt(2500L)
+    val t2500b = renderAt(2500L)
+
+    assertThat(t2500a).isEqualTo(t2500b)
+    assertThat(t2500a).isNotEqualTo(t0)
   }
 
   @Test
@@ -271,8 +293,12 @@ class PipedPlaybackTest {
         "--pipe --inline",
         "--pipe --debug-hud",
         "--pipe --rows 1001",
+        "--pipe --fps 10",
+        "--pipe --animate 2 --time-ms 100",
         "--animate 2",
         "--cols 20",
+        "--time-ms 100",
+        "--rows 10",
       )
     val ESCAPE = Regex("\u001b\\[[0-9;:?<>=]*[@-~]")
   }
