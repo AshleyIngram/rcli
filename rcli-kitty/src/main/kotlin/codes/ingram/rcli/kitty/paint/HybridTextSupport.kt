@@ -79,6 +79,8 @@ internal object HybridTextSupport {
   private const val ALPHA_SHIFT: Int = 24
   private const val ALPHA_MASK: Int = 0xFF
   private const val RGB_MASK: Int = 0x00FFFFFF
+  private val NATIVE_TEXT_BLEND_MODES =
+    intArrayOf(PaintBundle.BLEND_MODE_SRC_OVER, PaintBundle.BLEND_MODE_NULL)
   private const val SINGULAR_DET_EPSILON: Double = 1e-6
   private const val CELL_SNAP_EPSILON: Double = 1e-5
   private const val MAX_CELL_SNAP_EPSILON: Double = 1e-2
@@ -154,8 +156,9 @@ internal object HybridTextSupport {
     hasNonRectClip: Boolean,
     insideGraphicsLayer: Boolean,
     hasCustomFont: Boolean,
-  ): Boolean =
-    matrix.isAxisAlignedTranslation &&
+  ): Boolean {
+    val alpha = ((resolveEffectiveColor(paint)?.argb ?: 0) ushr ALPHA_SHIFT) and ALPHA_MASK
+    return matrix.isAxisAlignedTranslation &&
       !hasNonRectClip &&
       !insideGraphicsLayer &&
       !hasCustomFont &&
@@ -165,8 +168,9 @@ internal object HybridTextSupport {
       paint.pathEffect == null &&
       paint.colorFilter == null &&
       paint.style == PaintBundle.STYLE_FILL &&
-      (paint.blendMode == PaintBundle.BLEND_MODE_SRC_OVER ||
-        paint.blendMode == PaintBundle.BLEND_MODE_NULL)
+      paint.blendMode in NATIVE_TEXT_BLEND_MODES &&
+      alpha !in 1 until ALPHA_MASK
+  }
 
   /** Combines paint color alpha and `paint.alpha`, returning `null` when fully transparent. */
   fun resolveEffectiveColor(paint: PaintState): TerminalColor.Rgb? {

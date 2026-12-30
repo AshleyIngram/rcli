@@ -286,6 +286,49 @@ class KittyHybridPaintContextTest {
   }
 
   @Test
+  fun drawTextRun_translucentAlpha_fallsBackToSkikoAndBlendsOverBackground() {
+    val (remote, surface, ctx) = newFixture()
+    remote.loadText(1, "500")
+    ctx.use {
+      // Draw an opaque green background rect first so translucent blue text blends onto it.
+      applySolidColor(it, 0xFF00FF00.toInt(), textSize = 16f)
+      it.drawRect(0f, 0f, 80f, 32f)
+
+      val bundle = PaintBundle()
+      bundle.setColor(0xFF0000FF.toInt())
+      bundle.setAlpha(0.3f)
+      bundle.setTextSize(16f)
+      it.replacePaint(bundle)
+      it.drawTextRun(1, 0, 3, 0, 3, 8f, 20f, false)
+      it.endFrame()
+      assertTrue(it.compositor.hasBackgroundBackend)
+    }
+    val frame = surface.buildFrame()
+    // Text must not be emitted into native cells (where ANSI SGR drops alpha).
+    assertEquals(" ", frame.grid[1, 0].grapheme)
+    assertEquals(1, frame.graphicsLayers.size)
+    val rgba = frame.graphicsLayers.single().copyRgbaPixels()
+    var hasBlendedBlueGreen = false
+    var hasPureOpaqueBlue = false
+    for (i in rgba.indices step 4) {
+      val r = rgba[i].toInt() and 0xFF
+      val g = rgba[i + 1].toInt() and 0xFF
+      val b = rgba[i + 2].toInt() and 0xFF
+      val a = rgba[i + 3].toInt() and 0xFF
+      if (a == 255 && r == 0) {
+        if (g in 100..230 && b in 20..120) {
+          hasBlendedBlueGreen = true
+        }
+        if (g == 0 && b > 200) {
+          hasPureOpaqueBlue = true
+        }
+      }
+    }
+    assertTrue(hasBlendedBlueGreen)
+    assertFalse(hasPureOpaqueBlue)
+  }
+
+  @Test
   fun drawComplexText_multiLinePlainText_writesNativeCellsWithDecorations() {
     val (remote, surface, ctx) = newFixture()
     remote.loadText(1, "Hello World")
