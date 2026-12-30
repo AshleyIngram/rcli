@@ -60,7 +60,8 @@ class PaintStateStackTest {
     assertThat(state1.strokeJoin).isEqualTo(1)
     assertThat(state1.strokeMiter).isWithin(1e-6f).of(8f)
     assertThat(state1.textSize).isWithin(1e-6f).of(24f)
-    assertThat(state1.shaderId).isEqualTo(19)
+    // setTextureShader after setShader(19) replaces the active shader slot.
+    assertThat(state1.shaderId).isEqualTo(0)
     assertThat(Utils.isNanId(state1.shaderMatrix)).isTrue()
     assertThat(Utils.idFromNan(state1.shaderMatrix)).isEqualTo(77)
     assertThat(state1.colorFilter)
@@ -164,8 +165,12 @@ class PaintStateStackTest {
 
   @Test
   fun clear_clearRadientMask_resetsGradientOnly() {
-    val stack = createFullyPopulatedStack()
+    val stack =
+      createFullyPopulatedStack().apply {
+        setLinearGradient(intArrayOf(1, 2), floatArrayOf(0f, 1f), 0f, 0f, 20f, 20f, 1)
+      }
     val before = stack.current
+    assertThat(before.gradient).isNotNull()
 
     // Negative control: empty mask changes nothing.
     stack.clear(0L)
@@ -174,6 +179,68 @@ class PaintStateStackTest {
     stack.clear(PaintChanges.CLEAR_RADIENT.toLong())
     assertThat(stack.current.gradient).isNull()
     assertThat(stack.current).isEqualTo(before.copy(gradient = null))
+  }
+
+  @Test
+  fun setShaderAndGradient_mutuallyExclusiveSlot_clearsPreviousShaderAndGradient() {
+    val stack = PaintStateStack()
+
+    // Linear gradient -> setShader(0) clears gradient (PaintBundle.setShader(0) pattern).
+    stack.setLinearGradient(intArrayOf(1, 2), null, 0f, 0f, 10f, 10f, 0)
+    assertThat(stack.current.gradient).isNotNull()
+    stack.setShader(0)
+    assertThat(stack.current.gradient).isNull()
+    assertThat(stack.current.shaderId).isEqualTo(0)
+
+    // Sweep gradient -> non-zero runtime shader replaces gradient.
+    stack.setSweepGradient(intArrayOf(1, 2), null, 5f, 5f)
+    assertThat(stack.current.gradient).isNotNull()
+    stack.setShader(7)
+    assertThat(stack.current.shaderId).isEqualTo(7)
+    assertThat(stack.current.gradient).isNull()
+
+    // Negative control: invalid gradient (empty colors) does not clobber active runtime shader.
+    stack.setLinearGradient(intArrayOf(), null, 0f, 0f, 10f, 10f, 0)
+    assertThat(stack.current.shaderId).isEqualTo(7)
+
+    // Valid radial gradient replaces runtime shader.
+    stack.setRadialGradient(intArrayOf(1, 2), null, 5f, 5f, 10f, 0)
+    assertThat(stack.current.gradient).isNotNull()
+    assertThat(stack.current.shaderId).isEqualTo(0)
+
+    // Texture shader replaces gradient; 9-arg two-point radial gradient replaces texture shader.
+    stack.setTextureShader(3, 1, 1, 1, 2)
+    assertThat(stack.current.textureShader).isNotNull()
+    assertThat(stack.current.gradient).isNull()
+    stack.setRadialGradient(intArrayOf(1, 2), null, 0f, 0f, 1f, 5f, 5f, 10f, 0)
+    assertThat(stack.current.gradient).isNotNull()
+    assertThat(stack.current.textureShader).isNull()
+
+    // Texture shader -> setShader(0) clears texture shader.
+    stack.setTextureShader(3, 1, 1, 1, 2)
+    assertThat(stack.current.textureShader).isNotNull()
+    stack.setShader(0)
+    assertThat(stack.current.textureShader).isNull()
+
+    // CLEAR_SHADER clears an active gradient as well as a non-zero runtime shaderId.
+    stack.setLinearGradient(intArrayOf(1, 2), null, 0f, 0f, 10f, 10f, 0)
+    stack.clear(PaintChanges.CLEAR_SHADER.toLong())
+    assertThat(stack.current.gradient).isNull()
+
+    stack.setShader(12)
+    stack.setShaderMatrix(Utils.asNan(5))
+    stack.clear(PaintChanges.CLEAR_SHADER.toLong())
+    assertThat(stack.current.shaderId).isEqualTo(0)
+    assertThat(stack.current.shaderMatrix).isEqualTo(0f)
+
+    // Negative control: CLEAR_RADIENT does not clear an active shaderId or textureShader.
+    stack.setShader(12)
+    stack.clear(PaintChanges.CLEAR_RADIENT.toLong())
+    assertThat(stack.current.shaderId).isEqualTo(12)
+
+    stack.setTextureShader(3, 1, 1, 1, 2)
+    stack.clear(PaintChanges.CLEAR_RADIENT.toLong())
+    assertThat(stack.current.textureShader).isNotNull()
   }
 
   @Test
@@ -205,6 +272,7 @@ class PaintStateStackTest {
         shaderId = defaults.shaderId,
         shaderMatrix = defaults.shaderMatrix,
         textureShader = defaults.textureShader,
+        gradient = defaults.gradient,
       )
     }
     verifySingleFlag(PaintChanges.CLEAR_IMAGE_FILTER_QUALITY.toLong()) {
@@ -479,8 +547,6 @@ class PaintStateStackTest {
       setTypeFace("Fira Code", 600, true)
       setFallbackTypeFace(PaintBundle.FONT_TYPE_SANS_SERIF, 400, false)
       setFontVariationAxes(arrayOf("wght"), floatArrayOf(600f))
-      setLinearGradient(intArrayOf(1, 2), floatArrayOf(0f, 1f), 0f, 0f, 20f, 20f, 1)
-      setShader(12)
       setShaderMatrix(Utils.asNan(5))
       setTextureShader(3, 1, 1, 1, 2)
       setColorFilter(0xFF00FF00.toInt(), PaintBundle.BLEND_MODE_SRC_IN)

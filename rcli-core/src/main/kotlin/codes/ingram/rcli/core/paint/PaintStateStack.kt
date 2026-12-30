@@ -19,6 +19,9 @@ import androidx.compose.remote.core.operations.paint.PaintChanges
  * - [setShaderMatrix]: stored verbatim because RemoteCompose encodes matrix IDs as `NaN` payloads.
  * - Gradient setters: empty color arrays, mismatched/non-finite stops, or non-finite/negative
  *   geometry arguments are ignored; `-0.0f` values in coordinates and stops are normalized.
+ * - Shader slot: [PaintState.shaderId], [PaintState.gradient], and [PaintState.textureShader] share
+ *   a single mutually exclusive shader slot (matching Skia/Android `Paint.setShader`);
+ *   `setShader(0)` and `clear(CLEAR_SHADER)` clear all three.
  *
  * All array inputs are defensively copied into immutable lists so subsequent caller mutations never
  * affect [current] or saved stack entries.
@@ -93,7 +96,7 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
   }
 
   override fun setShader(shader: Int) {
-    current = current.copy(shaderId = shader)
+    current = current.copy(shaderId = shader, gradient = null, textureShader = null)
   }
 
   override fun setImageFilterQuality(quality: Int) {
@@ -133,6 +136,7 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
     val d = PaintState.DEFAULT
     val c = current
     val shaderFlag = PaintChanges.CLEAR_SHADER.toLong()
+    val gradientClearMask = PaintChanges.CLEAR_RADIENT.toLong() or shaderFlag
     val textStyleFlag = PaintChanges.CLEAR_TEXT_STYLE.toLong()
     current =
       c.copy(
@@ -154,7 +158,7 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
             d.imageFilterQuality,
             c.imageFilterQuality,
           ),
-        gradient = pick(mask, PaintChanges.CLEAR_RADIENT.toLong(), d.gradient, c.gradient),
+        gradient = pick(mask, gradientClearMask, d.gradient, c.gradient),
         alpha = pick(mask, PaintChanges.CLEAR_ALPHA.toLong(), d.alpha, c.alpha),
         colorFilter = pick(mask, CLEAR_COLOR_FILTER_MASK, d.colorFilter, c.colorFilter),
         typeface = pick(mask, textStyleFlag, d.typeface, c.typeface),
@@ -186,6 +190,8 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
             endY = normalizeZero(endY),
             tileMode = tileMode,
           ),
+        shaderId = 0,
+        textureShader = null,
       )
   }
 
@@ -210,6 +216,8 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
             radius = normalizeZero(radius),
             tileMode = tileMode,
           ),
+        shaderId = 0,
+        textureShader = null,
       )
   }
 
@@ -242,6 +250,8 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
             endRadius = normalizeZero(endRadius),
             tileMode = tileMode,
           ),
+        shaderId = 0,
+        textureShader = null,
       )
   }
 
@@ -265,6 +275,8 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
             centerX = normalizeZero(centerX),
             centerY = normalizeZero(centerY),
           ),
+        shaderId = 0,
+        textureShader = null,
       )
   }
 
@@ -333,6 +345,8 @@ public class PaintStateStack : NullSafePaintChangeAdapter() {
             filterMode = filterMode,
             maxAnisotropy = maxAnisotropy,
           ),
+        shaderId = 0,
+        gradient = null,
       )
   }
 
