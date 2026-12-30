@@ -627,6 +627,50 @@ class SkikoCanvasBackendTest {
       }
     }
   }
+
+  @Test
+  fun drawRectAndRoundRect_invertedCoordinates_normalizesBoundsAndMatchesCanonical() {
+    val red = fillPaint(0xFFFF0000.toInt())
+    SkikoCanvasBackend(64, 64).use { canonical ->
+      SkikoCanvasBackend(64, 64).use { inverted ->
+        canonical.drawRect(10f, 12f, 42f, 36f, red)
+        for (rect in
+          listOf(
+            FloatRect(42f, 36f, 10f, 12f),
+            FloatRect(10f, 36f, 42f, 12f),
+            FloatRect(42f, 12f, 10f, 36f),
+          )) {
+          inverted.clear(0)
+          inverted.drawRect(rect.left, rect.top, rect.right, rect.bottom, red)
+          assertThat(inverted.dirtyBounds).isEqualTo(canonical.dirtyBounds)
+          assertThat(inverted.readRgbaRegion()).isEqualTo(canonical.readRgbaRegion())
+        }
+
+        canonical.clear(0)
+        canonical.drawRoundRect(8f, 14f, 48f, 44f, 6f, 6f, red)
+        for (rect in
+          listOf(
+            FloatRect(48f, 44f, 8f, 14f),
+            FloatRect(8f, 44f, 48f, 14f),
+            FloatRect(48f, 14f, 8f, 44f),
+          )) {
+          inverted.clear(0)
+          inverted.drawRoundRect(rect.left, rect.top, rect.right, rect.bottom, 6f, 6f, red)
+          assertThat(inverted.dirtyBounds).isEqualTo(canonical.dirtyBounds)
+          assertThat(inverted.readRgbaRegion()).isEqualTo(canonical.readRgbaRegion())
+        }
+
+        // Negative controls: zero-area and non-finite bounds remain no-ops.
+        inverted.clear(0)
+        inverted.drawRect(10f, 10f, 10f, 30f, red)
+        inverted.drawRect(Float.NaN, 10f, 30f, 30f, red)
+        inverted.drawRoundRect(10f, 20f, 30f, 20f, 4f, 4f, red)
+        inverted.drawRoundRect(10f, 10f, Float.POSITIVE_INFINITY, 30f, 4f, 4f, red)
+        assertThat(inverted.dirtyBounds).isNull()
+        assertThat(inverted.readRgbaRegion().all { it == 0.toByte() }).isTrue()
+      }
+    }
+  }
 }
 
 private fun fillPaint(argb: Int, alpha: Float = 1f): PaintState =
