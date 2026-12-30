@@ -633,6 +633,72 @@ class StandardPaintContextEdgeCaseTest {
   }
 
   @Test
+  fun drawTextRun_subCellPixelClipRect_drawsInsideAndCullsOutsideMidpoint() {
+    val harness = createHarness(columns = 12, rows = 4)
+    harness.remoteContext.loadText(1, "Keep")
+    harness.remoteContext.loadText(2, "Clip")
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+
+    // Clip vertically to [4f, 22f): rounds out to cell rows 0..2, so row 1 is inside CellGrid clip
+    // even though pixel y=22..32 is outside the pixel clip.
+    harness.paint.save()
+    harness.paint.clipRect(0f, 4f, 96f, 22f)
+    // "Keep" baseline y=18 -> vertical midpoint y=10 (inside [4, 22)) -> rendered on row 0.
+    harness.paint.drawTextRun(1, 0, 4, 0, 4, 0f, 18f, false)
+    // "Clip" baseline y=34 -> vertical midpoint y=26 (outside [4, 22)) -> culled despite row 1
+    // being inside CellGrid's rounded clip.
+    harness.paint.drawTextRun(2, 0, 4, 0, 4, 0f, 34f, false)
+    harness.paint.restore()
+
+    assertThat(harness.grid[0, 0].grapheme).isEqualTo("K")
+    assertThat(harness.grid[0, 1]).isEqualTo(Cell.EMPTY)
+
+    // Negative control: after restore(), pixel clip is popped and "Clip" renders at row 1.
+    harness.paint.drawTextRun(2, 0, 4, 0, 4, 0f, 34f, false)
+    assertThat(harness.grid[0, 1].grapheme).isEqualTo("C")
+  }
+
+  @Test
+  fun drawTextRun_nestedTranslatedAndResetPixelClips_respectsIntersectionBoundariesAndReset() {
+    val harness = createHarness(columns = 12, rows = 4)
+    harness.remoteContext.loadText(1, "Top")
+    harness.remoteContext.loadText(2, "Bot")
+    harness.remoteContext.loadText(3, "Out")
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+
+    // Outer translated clip: local [0, 0, 48, 16) translated by (0, 10) -> world y in [10, 26).
+    harness.paint.save()
+    harness.paint.translate(0f, 10f)
+    harness.paint.clipRect(0f, 0f, 48f, 16f)
+
+    // Half-open boundary: local y=8 -> world midY=10 (== top) renders; local y=24 -> world
+    // midY=26 (== bottom) is culled.
+    harness.paint.drawTextRun(1, 0, 3, 0, 3, 0f, 8f, false)
+    harness.paint.drawTextRun(2, 0, 3, 0, 3, 0f, 24f, false)
+    assertThat(harness.grid[0, 0].grapheme).isEqualTo("T")
+    assertThat(harness.grid[0, 1]).isEqualTo(Cell.EMPTY)
+
+    // Inner horizontally disjoint clip collapses intersection to EMPTY, culling text inside outer.
+    harness.paint.save()
+    harness.paint.clipRect(64f, 0f, 96f, 16f)
+    harness.paint.drawTextRun(3, 0, 3, 0, 3, 24f, 8f, false)
+    assertThat(harness.grid[3, 0]).isEqualTo(Cell.EMPTY)
+    harness.paint.restore()
+
+    // Inner restore() keeps the outer pixel clip active: midY=26 is still culled, midY=10 renders.
+    harness.paint.drawTextRun(2, 0, 3, 0, 3, 0f, 24f, false)
+    assertThat(harness.grid[0, 1]).isEqualTo(Cell.EMPTY)
+    harness.paint.drawTextRun(3, 0, 3, 0, 3, 24f, 8f, false)
+    assertThat(harness.grid[3, 0].grapheme).isEqualTo("O")
+
+    // reset() clears pixelClipStack so subsequent text outside the old clip renders.
+    harness.paint.reset()
+    harness.paint.applyPaint(PaintBundle().apply { setColor(0xFFFFFFFF.toInt()) })
+    harness.paint.drawTextRun(2, 0, 3, 0, 3, 0f, 40f, false)
+    assertThat(harness.grid[0, 1].grapheme).isEqualTo("B")
+  }
+
+  @Test
   fun drawRect_gradientPaintWithZeroAlpha_interpolatesPerCellAndRespectsAlpha() {
     val harness = createHarness(columns = 4, rows = 2)
     val stopColor = 0xFFAA22CC.toInt()
