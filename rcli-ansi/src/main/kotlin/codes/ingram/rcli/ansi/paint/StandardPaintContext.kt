@@ -340,12 +340,13 @@ class StandardPaintContext(
         )
       }
       PaintBundle.STYLE_FILL_AND_STROKE -> {
-        BoxDrawingPainter.drawFilledBox(
+        fillBlended(cellRect, color)
+        BoxDrawingPainter.drawBorder(
           grid = surface.grid,
           rect = cellRect,
           style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
-          borderFg = color,
-          fillBg = color,
+          fg = color,
+          bg = null,
         )
       }
       else -> {
