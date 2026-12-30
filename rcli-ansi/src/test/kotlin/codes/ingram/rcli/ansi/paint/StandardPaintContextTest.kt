@@ -1223,6 +1223,82 @@ class StandardPaintContextEdgeCaseTest {
     assertThat(harness.grid[2, 1].bg).isEqualTo(fill)
     assertThat(rowText(harness.grid, row = 1, startCol = 4, endCol = 6)).isEqualTo("Hi")
   }
+
+  @Test
+  fun drawTextRun_translucentForegroundOverRgbBackground_blendsOverCellBackground() {
+    val harness = createHarness(columns = 10, rows = 3)
+    val green = 0xFF00FF00.toInt()
+    val blue = 0xFF0000FF.toInt()
+    harness.remoteContext.loadText(1, "500  X")
+    harness.remoteContext.loadText(2, "OK")
+
+    // Paint an opaque green backdrop across cols 0..3, row 0; leave cols 4..9 default.
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(green)
+    }
+    harness.paint.drawRect(0f, 0f, 32f, 16f)
+
+    // Translucent blue text (alpha 0.3 -> 77 = 0x4D) spanning both RGB and Default backdrops.
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(blue)
+      setAlpha(0.3f)
+    }
+    harness.paint.drawTextRun(1, 0, -1, 0, -1, 0f, 16f, false)
+
+    val translucentBlue = 0x4D0000FF
+    val expectedBlended = TerminalColor.Rgb(ArgbBlending.over(translucentBlue, green))
+    assertThat(harness.grid[0, 0].grapheme).isEqualTo("5")
+    assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(green))
+    assertThat(harness.grid[0, 0].fg).isEqualTo(expectedBlended)
+    assertThat(harness.grid[2, 0].grapheme).isEqualTo("0")
+    assertThat(harness.grid[2, 0].fg).isEqualTo(expectedBlended)
+
+    // Over TerminalColor.Default backdrop, translucent fg is preserved unblended.
+    assertThat(harness.grid[5, 0].grapheme).isEqualTo("X")
+    assertThat(harness.grid[5, 0].bg).isEqualTo(TerminalColor.Default)
+    assertThat(harness.grid[5, 0].fg).isEqualTo(TerminalColor.Rgb(translucentBlue))
+
+    // Negative control: opaque text over the RGB backdrop keeps its exact foreground color.
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(blue)
+      setAlpha(1f)
+    }
+    harness.paint.drawTextRun(2, 0, -1, 0, -1, 0f, 16f, false)
+    assertThat(harness.grid[0, 0].grapheme).isEqualTo("O")
+    assertThat(harness.grid[0, 0].fg).isEqualTo(TerminalColor.Rgb(blue))
+    assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(green))
+  }
+
+  @Test
+  fun drawComplexText_translucentColorAlphaOverRgbBackground_blendsOverCellBackground() {
+    val harness = createHarness(columns = 10, rows = 3)
+    val red = 0xFFFF0000.toInt()
+    val translucentBlue = 0x800000FF.toInt()
+    harness.remoteContext.loadText(1, "Hi")
+
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(red)
+    }
+    harness.paint.drawRect(0f, 0f, 32f, 16f)
+
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(translucentBlue)
+    }
+    val layout = layoutComplex(harness, textId = 1, maxLines = 1)
+    harness.paint.drawComplexText(layout)
+
+    val expectedBlended = TerminalColor.Rgb(ArgbBlending.over(translucentBlue, red))
+    assertThat(harness.grid[0, 0].grapheme).isEqualTo("H")
+    assertThat(harness.grid[0, 0].bg).isEqualTo(TerminalColor.Rgb(red))
+    assertThat(harness.grid[0, 0].fg).isEqualTo(expectedBlended)
+    assertThat(harness.grid[1, 0].grapheme).isEqualTo("i")
+    assertThat(harness.grid[1, 0].fg).isEqualTo(expectedBlended)
+  }
 }
 
 private class TestSurfaceWriter(columns: Int, rows: Int) : TerminalSurfaceWriter {
