@@ -5,6 +5,7 @@ import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.WireBuffer
 import androidx.compose.remote.core.operations.FloatExpression
 import androidx.compose.remote.core.operations.RootContentBehavior
+import androidx.compose.remote.core.operations.utilities.AnimatedFloatExpression
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import com.google.common.truth.Truth.assertThat
 import org.junit.jupiter.api.Test
@@ -92,6 +93,54 @@ class TerminalDocumentPlayerSizingScaleTest {
     player.renderFrame()
     assertThat(player.activeContext!!.getFloat(RemoteContext.ID_WINDOW_WIDTH)).isEqualTo(600f)
     assertThat(player.activeContext!!.getFloat(RemoteContext.ID_WINDOW_HEIGHT)).isEqualTo(480f)
+  }
+
+  @Test
+  fun renderFrame_defaultFontSizeSystemVariable_scalesWithDensityAndComputesUnitFontScale() {
+    val player = TerminalDocumentPlayer(RecordingProfile())
+    val fontSizeDoc = encodeDocument { wb ->
+      writeV8Header(wb, width = 400, height = 300)
+      FloatExpression.apply(
+        wb,
+        50,
+        floatArrayOf(
+          RemoteContext.FLOAT_FONT_SIZE,
+          RemoteContext.FLOAT_DENSITY,
+          AnimatedFloatExpression.DIV,
+          14f,
+          AnimatedFloatExpression.DIV,
+        ),
+        null,
+      )
+    }
+
+    player.setViewport(defaultMetrics)
+    player.load(fontSizeDoc)
+    player.renderFrame()
+    assertThat(player.activeContext!!.getFloat(RemoteContext.ID_FONT_SIZE)).isEqualTo(14f)
+    assertThat(player.snapshotState()[50]).isEqualTo(1f)
+
+    // Updating viewport density must scale ID_FONT_SIZE proportionally while keeping fontScale=1.
+    player.setViewport(defaultMetrics.copy(density = 2.5f))
+    player.renderFrame()
+    assertThat(player.activeContext!!.getFloat(RemoteContext.ID_FONT_SIZE)).isEqualTo(35f)
+    assertThat(player.snapshotState()[50]).isEqualTo(1f)
+
+    // Negative control: an explicit host override on ID_FONT_SIZE is preserved across viewport
+    // updates and renderFrame() calls.
+    player.activeContext!!.overrideFloat(RemoteContext.ID_FONT_SIZE, 28f)
+    player.setViewport(defaultMetrics.copy(density = 1.5f))
+    player.renderFrame()
+    assertThat(player.activeContext!!.getFloat(RemoteContext.ID_FONT_SIZE)).isEqualTo(28f)
+    assertThat(player.snapshotState()[50] as Float).isWithin(0.001f).of(28f / 1.5f / 14f)
+
+    // load() before setViewport() must also initialize ID_FONT_SIZE and compute fontScale=1.
+    val loadFirstPlayer = TerminalDocumentPlayer(RecordingProfile())
+    loadFirstPlayer.load(fontSizeDoc)
+    loadFirstPlayer.setViewport(defaultMetrics.copy(density = 2f))
+    loadFirstPlayer.renderFrame()
+    assertThat(loadFirstPlayer.activeContext!!.getFloat(RemoteContext.ID_FONT_SIZE)).isEqualTo(28f)
+    assertThat(loadFirstPlayer.snapshotState()[50]).isEqualTo(1f)
   }
 
   private fun encodeV6RootBehaviorDocument(

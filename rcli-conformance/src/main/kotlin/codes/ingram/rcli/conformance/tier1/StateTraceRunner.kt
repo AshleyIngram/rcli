@@ -450,6 +450,7 @@ private class ReferenceSession(bytes: ByteArray, private val config: StateTraceC
     context.mViewportHeight = h
     context.density = config.metrics.density
     context.loadFloat(RemoteContext.ID_DENSITY, config.metrics.density)
+    context.loadFloat(RemoteContext.ID_FONT_SIZE, DEFAULT_FONT_SIZE_SP * config.metrics.density)
     context.mRemoteComposeState.setWindowWidth(w)
     context.mRemoteComposeState.setWindowHeight(h)
   }
@@ -480,6 +481,7 @@ private class ReferenceSession(bytes: ByteArray, private val config: StateTraceC
 }
 
 private const val MILLIS_PER_SECOND: Float = 1000f
+private const val DEFAULT_FONT_SIZE_SP: Float = 14f
 
 private fun validateOverrideEntry(name: String, value: Any) {
   require(name.isNotBlank()) { "Override variable name must not be blank" }
