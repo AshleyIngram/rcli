@@ -663,6 +663,31 @@ class StandardPaintContextEdgeCaseTest {
   }
 
   @Test
+  fun drawRect_translucentFillAndStroke_blendsInteriorAndBorderOverBackdrop() {
+    val harness = createHarness(columns = 6, rows = 3)
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    harness.paint.drawRect(0f, 0f, 24f, 48f)
+
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL_AND_STROKE)
+      setColor(0x33FF0000)
+      setStrokeWidth(1f)
+    }
+    harness.paint.drawRect(0f, 0f, 40f, 48f)
+
+    val blended = TerminalColor.Rgb(0xFFFFCCCC.toInt())
+    // Border corner over white backdrop has box-drawing glyph and blended background.
+    assertThat(harness.grid[0, 0].grapheme).isEqualTo("┌")
+    assertThat(harness.grid[0, 0].bg).isEqualTo(blended)
+    // Interior cell over white backdrop has blended background.
+    assertThat(harness.grid[1, 1].grapheme).isEqualTo(" ")
+    assertThat(harness.grid[1, 1].bg).isEqualTo(blended)
+    // Negative control: border cell over unknown terminal default background keeps source color.
+    assertThat(harness.grid[4, 0].grapheme).isEqualTo("┐")
+    assertThat(harness.grid[4, 0].bg).isEqualTo(TerminalColor.Rgb(0x33FF0000))
+  }
+
+  @Test
   fun drawRect_tintColorFilter_blendsTheTintByMode() {
     val halfBlue = 0x800000FF.toInt()
     val red = 0xFFFF0000.toInt()
