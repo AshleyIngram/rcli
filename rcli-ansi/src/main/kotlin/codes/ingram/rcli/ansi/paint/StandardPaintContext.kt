@@ -10,6 +10,7 @@ import codes.ingram.rcli.ansi.text.TerminalTextLayout
 import codes.ingram.rcli.ansi.text.TextDecoration
 import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
+import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.MatrixStack
 import codes.ingram.rcli.core.paint.PaintState
 import codes.ingram.rcli.core.paint.PaintStateStack
@@ -39,6 +40,7 @@ class StandardPaintContext(
   internal val matrixStack: MatrixStack = MatrixStack()
 
   private val clipDepthStack: ArrayDeque<Int> = ArrayDeque()
+  private val pixelClipStack: ArrayDeque<PixelClipRect> = ArrayDeque()
   private var currentClipDepth: Int = 0
   private val vectorDrawer: StandardVectorDrawer = StandardVectorDrawer(this)
   private val bitmapDrawer: HalfBlockBitmapDrawer = HalfBlockBitmapDrawer(this)
@@ -77,6 +79,7 @@ class StandardPaintContext(
       }
     }
     clipDepthStack.clear()
+    pixelClipStack.clear()
     matrixStack.reset()
     paintStateStack.reset()
   }
@@ -91,6 +94,7 @@ class StandardPaintContext(
     val savedClipDepth = clipDepthStack.removeLast()
     while (currentClipDepth > savedClipDepth) {
       surface.grid.popClip()
+      if (pixelClipStack.isNotEmpty()) pixelClipStack.removeLast()
       currentClipDepth--
     }
     matrixStack.restore()
@@ -141,6 +145,9 @@ class StandardPaintContext(
         bottom = bottom,
       )
     surface.grid.pushClip(clipCellRect)
+    val mappedPx = mapRectToPixelClip(matrixStack.current, left, top, right, bottom)
+    val nextPx = pixelClipStack.lastOrNull()?.intersect(mappedPx) ?: mappedPx
+    pixelClipStack.addLast(nextPx)
     currentClipDepth++
   }
 
@@ -224,7 +231,9 @@ class StandardPaintContext(
     val matrix = matrixStack.current
     val mappedX = matrix.mapX(x, topY)
     val mappedY = matrix.mapY(x, topY)
-    if (StandardPaintSupport.allFinite(mappedX, mappedY)) {
+    val midY = matrix.mapY(x, y - metrics.cellPixelHeight * 0.5f).toDouble()
+    val insidePixelClip = pixelClipStack.lastOrNull()?.containsY(midY) ?: true
+    if (insidePixelClip && StandardPaintSupport.allFinite(mappedX, mappedY)) {
       val graphemes =
         StandardPaintSupport.reorderForDisplay(UnicodeTextMeasurer.graphemes(sliced), rtl)
       StandardPaintSupport.paintGraphemeRow(
@@ -580,4 +589,62 @@ class StandardPaintContext(
   override fun setGraphicsLayer(attributes: HashMap<Int, Any>) = Unit
 
   override fun endGraphicsLayer() = Unit
+}
+
+private data class PixelClipRect(
+  val left: Double,
+  val top: Double,
+  val right: Double,
+  val bottom: Double,
+) {
+  val isEmpty: Boolean
+    get() = left >= right || top >= bottom
+
+  fun containsY(y: Double): Boolean = !isEmpty && y.isFinite() && y >= top && y < bottom
+
+  fun intersect(other: PixelClipRect): PixelClipRect =
+    if (isEmpty || other.isEmpty) {
+      EMPTY
+    } else {
+      val l = maxOf(left, other.left)
+      val t = maxOf(top, other.top)
+      val r = minOf(right, other.right)
+      val b = minOf(bottom, other.bottom)
+      if (l >= r || t >= b) EMPTY else PixelClipRect(l, t, r, b)
+    }
+
+  companion object {
+    val EMPTY: PixelClipRect = PixelClipRect(0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+private fun mapRectToPixelClip(
+  matrix: Matrix2D,
+  left: Float,
+  top: Float,
+  right: Float,
+  bottom: Float,
+): PixelClipRect {
+  if (StandardPaintSupport.isSingular(matrix)) return PixelClipRect.EMPTY
+  if (!StandardPaintSupport.allFinite(left, top, right, bottom) || left >= right || top >= bottom) {
+    return PixelClipRect.EMPTY
+  }
+  val x0 = matrix.mapX(left, top).toDouble()
+  val y0 = matrix.mapY(left, top).toDouble()
+  val x1 = matrix.mapX(right, top).toDouble()
+  val y1 = matrix.mapY(right, top).toDouble()
+  val x2 = matrix.mapX(right, bottom).toDouble()
+  val y2 = matrix.mapY(right, bottom).toDouble()
+  val x3 = matrix.mapX(left, bottom).toDouble()
+  val y3 = matrix.mapY(left, bottom).toDouble()
+  val minX = minOf(x0, x1, x2, x3)
+  val minY = minOf(y0, y1, y2, y3)
+  val maxX = maxOf(x0, x1, x2, x3)
+  val maxY = maxOf(y0, y1, y2, y3)
+  val finite = minX.isFinite() && minY.isFinite() && maxX.isFinite() && maxY.isFinite()
+  return if (!finite || minX >= maxX || minY >= maxY) {
+    PixelClipRect.EMPTY
+  } else {
+    PixelClipRect(minX, minY, maxX, maxY)
+  }
 }
