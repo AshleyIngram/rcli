@@ -15,6 +15,7 @@ import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.flag
+import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.validate
 import com.github.ajalt.clikt.parameters.types.choice
@@ -96,13 +97,25 @@ public class PlayCommand(
   private val debugHud: Boolean by
     option("--debug-hud", help = "Start with the compact debug HUD overlay enabled").flag()
 
+  private val rawVars: List<String> by
+    option(
+        "--var",
+        help = "Override a named variable (name=value, or name=str:|int:|long:|float:|bool:value)",
+      )
+      .multiple()
+
+  private val rawColors: List<String> by
+    option("--color", help = "Override a named color variable (name=#RRGGBB or name=#AARRGGBB)")
+      .multiple()
+
   override fun help(context: Context): String =
     "Play a RemoteCompose (.rc) document in the terminal, or with --pipe to any output."
 
   override fun run() {
     checkPipeOptions()
+    val overrides = parseVariableOverrides(rawVars, rawColors)
     val bytes = readDocumentBytes(file)
-    if (pipe) playToPipe(bytes) else playInTerminal(bytes)
+    if (pipe) playToPipe(bytes, overrides) else playInTerminal(bytes, overrides)
   }
 
   private fun checkPipeOptions() {
@@ -116,7 +129,7 @@ public class PlayCommand(
     if (problem != null) throw UsageError(problem)
   }
 
-  private fun playToPipe(bytes: ByteArray) {
+  private fun playToPipe(bytes: ByteArray, overrides: Map<String, Any>) {
     val clock = SystemClock()
     val player =
       if (profileName.equals("kitty", ignoreCase = true)) createKittyPlayer(clock)
@@ -132,6 +145,7 @@ public class PlayCommand(
         theme = resolveOptionalTheme(themeName) ?: TerminalTheme.UNKNOWN,
         seconds = animateSeconds ?: 0,
         fps = fps ?: DEFAULT_PIPE_FPS,
+        variableOverrides = overrides,
       )
     try {
       PipedPlayback(player, playbackConfig, pipeOutput(), clock).play(bytes)
@@ -142,7 +156,7 @@ public class PlayCommand(
     }
   }
 
-  private fun playInTerminal(bytes: ByteArray) {
+  private fun playInTerminal(bytes: ByteArray, overrides: Map<String, Any>) {
     val hudEnabled = AtomicBoolean(debugHud)
     val config =
       RcliTerminalAppConfig(
@@ -159,6 +173,9 @@ public class PlayCommand(
       )
     try {
       RcliTerminalApp(config = config, backend = backendProvider()).use { app ->
+        for ((name, value) in overrides) {
+          app.setVariableOverride(name, value)
+        }
         runBlocking {
           app.run(
             initialDocument = bytes,

@@ -15,6 +15,7 @@ internal data class PipedPlaybackConfig(
   val theme: TerminalTheme,
   val seconds: Int,
   val fps: Int,
+  val variableOverrides: Map<String, Any> = emptyMap(),
 )
 
 /**
@@ -40,6 +41,9 @@ internal class PipedPlayback(
     withDebugOutputOnStderr {
       try {
         player.openEmbeddedView(config.viewport, config.theme).use { view ->
+          for ((name, value) in config.variableOverrides) {
+            view.setVariable(name, value)
+          }
           view.loadDocument(document)
           InlineOutput(stream).use { output -> play(view, output) }
         }

@@ -9,6 +9,7 @@ import com.github.ajalt.clikt.core.Context
 import com.github.ajalt.clikt.core.terminal
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.default
+import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.validate
 import com.github.ajalt.clikt.parameters.types.choice
@@ -61,10 +62,22 @@ public class RenderCommand : CliktCommand(name = "render") {
     option("--out", help = "Write rendered output to a file instead of stdout")
       .path(canBeDir = false)
 
+  private val rawVars: List<String> by
+    option(
+        "--var",
+        help = "Override a named variable (name=value, or name=str:|int:|long:|float:|bool:value)",
+      )
+      .multiple()
+
+  private val rawColors: List<String> by
+    option("--color", help = "Override a named color variable (name=#RRGGBB or name=#AARRGGBB)")
+      .multiple()
+
   override fun help(context: Context): String =
     "Render a single deterministic frame of a RemoteCompose (.rc) document headlessly."
 
   override fun run() {
+    val overrides = parseVariableOverrides(rawVars, rawColors)
     val bytes = readDocumentBytes(file)
     val renderProfile = RenderProfile.fromCliValue(profileName)
     val theme = resolveTheme(themeName)
@@ -75,6 +88,9 @@ public class RenderCommand : CliktCommand(name = "render") {
         val viewport = EmbeddedViewport.of(columns = cols, rows = rows)
         withDebugOutputOnStderr {
           player.openEmbeddedView(viewport = viewport, initialTheme = theme).use { view ->
+            for ((name, value) in overrides) {
+              view.setVariable(name, value)
+            }
             view.loadDocument(bytes)
             clock.setMillis(timeMs)
             when (renderProfile) {
