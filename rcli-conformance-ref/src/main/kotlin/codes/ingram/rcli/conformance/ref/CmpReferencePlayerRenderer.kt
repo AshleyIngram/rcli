@@ -5,8 +5,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
@@ -22,14 +20,17 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.math.roundToInt
 import org.jetbrains.skia.EncodedImageFormat
+import org.jetbrains.skia.Image
+import org.jetbrains.skia.Surface
 
 /**
  * Headless JVM reference renderer backed by `yschimke/rc-players` (`rc-player-compose`) over
  * Compose Desktop's [ImageComposeScene].
  *
  * Isolated in `:rcli-conformance-ref` so Compose Multiplatform's Skiko runtime (`0.150.2`) never
- * collides with `:rcli-kitty`'s Skiko runtime (`0.158.0`). Uses the same dark/light backdrop RGB as
- * `AnsiToPngRenderer` so transparent `.rc` documents compare cleanly pixel-for-pixel.
+ * collides with `:rcli-kitty`'s Skiko runtime (`0.158.0`). Composites the rendered document over
+ * the same opaque dark/light backdrop RGB as `AnsiToPngRenderer` after `scene.render()` so
+ * transparent documents and `SRC_OUT`/`CLEAR` blend modes compare cleanly pixel-for-pixel.
  */
 object CmpReferencePlayerRenderer {
   const val DEFAULT_EPOCH_MILLIS: Long = 1_700_000_000_000L
@@ -65,7 +66,7 @@ object CmpReferencePlayerRenderer {
 
     val document = RcDocumentCodec.decode(bytes)
     val playerTheme = if (darkTheme) RcPlayerTheme.Dark else RcPlayerTheme.Light
-    val backdropColor = Color(if (darkTheme) DARK_BG_ARGB else LIGHT_BG_ARGB)
+    val backdropArgb = (if (darkTheme) DARK_BG_ARGB else LIGHT_BG_ARGB).toInt()
     val elapsed = mutableFloatStateOf(0f)
     val clock = RcAnimationClock { elapsed.floatValue }
     val timeSource =
@@ -73,12 +74,10 @@ object CmpReferencePlayerRenderer {
         override fun currentTimeMillis(): Long = initialEpochMillis
       }
 
-    val fixedSizeModifier =
-      Modifier.drawBehind { drawRect(backdropColor) }
-        .layout { measurable, _ ->
-          val placeable = measurable.measure(Constraints.fixed(widthPx, heightPx))
-          layout(widthPx, heightPx) { placeable.place(0, 0) }
-        }
+    val fixedSizeModifier = Modifier.layout { measurable, _ ->
+      val placeable = measurable.measure(Constraints.fixed(widthPx, heightPx))
+      layout(widthPx, heightPx) { placeable.place(0, 0) }
+    }
 
     val scene =
       ImageComposeScene(width = widthPx, height = heightPx, density = Density(density)) {
@@ -105,14 +104,28 @@ object CmpReferencePlayerRenderer {
       elapsed.floatValue = elapsedSeconds
       Snapshot.sendApplyNotifications()
       scene.render(frames * FRAME_NANOS).use { image ->
-        val data =
-          requireNotNull(image.encodeToData(EncodedImageFormat.PNG)) { "PNG encoding failed" }
-        data.use { it.bytes }
+        compositeOverOpaqueBackdrop(image, widthPx, heightPx, backdropArgb)
       }
     } finally {
       scene.close()
     }
   }
+
+  private fun compositeOverOpaqueBackdrop(
+    foreground: Image,
+    widthPx: Int,
+    heightPx: Int,
+    backdropArgb: Int,
+  ): ByteArray =
+    Surface.makeRasterN32Premul(widthPx, heightPx).use { surface ->
+      surface.canvas.clear(backdropArgb)
+      surface.canvas.drawImage(foreground, 0f, 0f)
+      surface.makeImageSnapshot().use { composited ->
+        val data =
+          requireNotNull(composited.encodeToData(EncodedImageFormat.PNG)) { "PNG encoding failed" }
+        data.use { it.bytes }
+      }
+    }
 
   /**
    * Executes a TSV batch manifest (rendered at `density = 1f`) where each non-blank line has 8
