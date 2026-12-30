@@ -393,6 +393,10 @@ public class TerminalDocumentPlayer(
     targetContext.mViewportHeight = heightPx
     targetContext.density = targetMetrics.density
     targetContext.loadFloat(RemoteContext.ID_DENSITY, targetMetrics.density)
+    targetContext.loadFloat(
+      RemoteContext.ID_FONT_SIZE,
+      DEFAULT_FONT_SIZE_SP * targetMetrics.density,
+    )
     val useNominalWindowSize =
       targetDocument != null &&
         targetDocument.contentSizing == RootContentBehavior.SIZING_SCALE &&
@@ -438,6 +442,7 @@ public class TerminalDocumentPlayer(
 
   private companion object {
     private const val MILLIS_PER_SECOND: Float = 1000f
+    private const val DEFAULT_FONT_SIZE_SP: Float = 14f
   }
 }
 

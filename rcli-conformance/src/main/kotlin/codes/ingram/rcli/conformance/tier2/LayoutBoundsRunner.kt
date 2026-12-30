@@ -377,9 +377,12 @@ private fun RemoteContext.applyViewport(metrics: TerminalMetrics) {
   mViewportHeight = h
   density = metrics.density
   loadFloat(RemoteContext.ID_DENSITY, metrics.density)
+  loadFloat(RemoteContext.ID_FONT_SIZE, DEFAULT_FONT_SIZE_SP * metrics.density)
   mRemoteComposeState.setWindowWidth(w)
   mRemoteComposeState.setWindowHeight(h)
 }
+
+private const val DEFAULT_FONT_SIZE_SP: Float = 14f
 
 private fun applyOrValidateOverride(
   ctx: ReferenceHeadlessRemoteContext?,
