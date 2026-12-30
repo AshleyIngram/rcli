@@ -328,16 +328,25 @@ class StandardPaintContext(
     bottom: Float,
     rounded: Boolean,
   ) {
+    if (
+      !StandardPaintSupport.allFinite(left, top, right, bottom) || left == right || top == bottom
+    ) {
+      return
+    }
+    val normLeft = minOf(left, right)
+    val normTop = minOf(top, bottom)
+    val normRight = maxOf(left, right)
+    val normBottom = maxOf(top, bottom)
     val paint = paintStateStack.current
     val gradient = paint.gradient
     val cellRect =
       StandardPaintSupport.mapRectToCellRect(
         matrix = matrixStack.current,
         metrics = metrics,
-        left = left,
-        top = top,
-        right = right,
-        bottom = bottom,
+        left = normLeft,
+        top = normTop,
+        right = normRight,
+        bottom = normBottom,
       )
     if (cellRect.isEmpty) return
 

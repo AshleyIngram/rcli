@@ -54,7 +54,7 @@ class StandardPaintContextTest {
       }
     }
 
-    // Negative controls: zero alpha, transparent ARGB, non-finite, zero-area, and inverted rects.
+    // Negative controls: zero alpha, transparent ARGB, non-finite, and zero-area rects.
     val snapshotBefore = harness.grid.snapshot()
     harness.applyPaint { setAlpha(0f) }
     harness.paint.drawRect(0f, 0f, 80f, 96f)
@@ -67,9 +67,56 @@ class StandardPaintContextTest {
     harness.paint.drawRect(Float.NaN, 0f, 40f, 32f)
     harness.paint.drawRect(0f, Float.POSITIVE_INFINITY, 40f, 32f)
     harness.paint.drawRect(16f, 16f, 16f, 48f)
-    harness.paint.drawRect(40f, 16f, 8f, 48f)
+    harness.paint.drawRect(8f, 32f, 40f, 32f)
 
     assertThat(harness.grid.snapshot()).isEqualTo(snapshotBefore)
+  }
+
+  @Test
+  fun drawRectAndRoundRect_invertedCoordinates_normalizesBoundsAndMatchesCanonical() {
+    val fill = 0xFF33AA55.toInt()
+    val stroke = 0xFF00D4FF.toInt()
+    fun render(style: Int, color: Int, draw: (StandardPaintContext) -> Unit) =
+      createHarness(columns = 10, rows = 6)
+        .also { h ->
+          h.applyPaint {
+            setStyle(style)
+            setColor(color)
+          }
+          draw(h.paint)
+        }
+        .grid
+        .snapshot()
+
+    val canonicalRect = render(PaintBundle.STYLE_FILL, fill) { it.drawRect(8f, 16f, 40f, 48f) }
+    assertThat(render(PaintBundle.STYLE_FILL, fill) { it.drawRect(40f, 48f, 8f, 16f) })
+      .isEqualTo(canonicalRect)
+    assertThat(render(PaintBundle.STYLE_FILL, fill) { it.drawRect(8f, 48f, 40f, 16f) })
+      .isEqualTo(canonicalRect)
+    assertThat(render(PaintBundle.STYLE_FILL, fill) { it.drawRect(40f, 16f, 8f, 48f) })
+      .isEqualTo(canonicalRect)
+
+    val canonicalRound =
+      render(PaintBundle.STYLE_STROKE, stroke) { it.drawRoundRect(8f, 16f, 48f, 64f, 6f, 6f) }
+    assertThat(
+        render(PaintBundle.STYLE_STROKE, stroke) { it.drawRoundRect(48f, 64f, 8f, 16f, 6f, 6f) },
+      )
+      .isEqualTo(canonicalRound)
+    assertThat(
+        render(PaintBundle.STYLE_STROKE, stroke) { it.drawRoundRect(8f, 64f, 48f, 16f, 6f, 6f) },
+      )
+      .isEqualTo(canonicalRound)
+
+    // Negative controls: zero-area and non-finite bounds remain no-ops.
+    val empty = createHarness(columns = 10, rows = 6).grid.snapshot()
+    assertThat(
+        render(PaintBundle.STYLE_FILL, fill) {
+          it.drawRect(16f, 16f, 16f, 48f)
+          it.drawRoundRect(8f, 32f, 48f, 32f, 6f, 6f)
+          it.drawRect(Float.NaN, 16f, 40f, 48f)
+        },
+      )
+      .isEqualTo(empty)
   }
 
   @Test
