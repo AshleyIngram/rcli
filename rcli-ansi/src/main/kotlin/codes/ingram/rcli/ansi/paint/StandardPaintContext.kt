@@ -3,6 +3,7 @@ package codes.ingram.rcli.ansi.paint
 import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.RcPlatformServices
 import androidx.compose.remote.core.RemoteContext
+import androidx.compose.remote.core.operations.MatrixFromPath
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.ansi.canvas.BoxDrawingPainter
 import codes.ingram.rcli.ansi.text.TerminalTextLayout
@@ -18,6 +19,7 @@ import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import java.util.HashMap
+import kotlin.math.atan2
 
 /**
  * Standard ANSI [PaintContext] rendering RemoteCompose drawing commands onto a
@@ -184,7 +186,7 @@ class StandardPaintContext(
     val sliced = rawText?.let { UnicodeTextMeasurer.sliceText(it, start, end) }.orEmpty()
     if (sliced.isEmpty()) {
       bounds[0] = 0f
-      bounds[1] = 0f
+      bounds[1] = if ((flags and TEXT_MEASURE_FONT_HEIGHT) != 0) -metrics.cellPixelHeight else 0f
       bounds[2] = 0f
       bounds[3] = 0f
       return
@@ -552,7 +554,24 @@ class StandardPaintContext(
 
   override fun clipPath(pathId: Int, regionOp: Int) = Unit
 
-  override fun matrixFromPath(pathId: Int, fraction: Float, vOffset: Float, flags: Int) = Unit
+  override fun matrixFromPath(pathId: Int, fraction: Float, vOffset: Float, flags: Int) {
+    if (!StandardPaintSupport.allFinite(fraction, vOffset)) return
+    val data = context.getPathData(pathId) ?: return
+    val contours = StandardPathCodec.parseContours(data) ?: return
+    val sample = StandardPathCodec.samplePosTan(contours, fraction) ?: return
+    val hasPos = (flags and MatrixFromPath.POSITION_MATRIX_FLAG) != 0
+    val hasTan = (flags and MatrixFromPath.TANGENT_MATRIX_FLAG) != 0
+    val tx = ((if (hasPos) sample.x else 0.0) - sample.tanY * vOffset.toDouble()).toFloat()
+    val ty = ((if (hasPos) sample.y else 0.0) + sample.tanX * vOffset.toDouble()).toFloat()
+    val degrees = if (hasTan) Math.toDegrees(atan2(sample.tanY, sample.tanX)).toFloat() else 0f
+    if (!StandardPaintSupport.allFinite(tx, ty, degrees)) return
+    tryUpdateMatrix {
+      val preview = matrixStack.current.translate(tx, ty)
+      if (hasTan) preview.rotate(degrees)
+      matrixStack.translate(tx, ty)
+      if (hasTan) matrixStack.rotate(degrees)
+    }
+  }
 
   override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) = Unit
 

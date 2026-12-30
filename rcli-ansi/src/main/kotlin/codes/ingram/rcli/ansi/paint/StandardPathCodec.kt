@@ -287,6 +287,48 @@ internal object StandardPathCodec {
       }
     }
   }
+
+  /**
+   * Samples position and unit tangent along [contours] at normalized arc-length [fraction]
+   * (`0f..1f`), returning `null` if [fraction] is non-finite or total path length is zero.
+   */
+  fun samplePosTan(contours: List<PathContour>, fraction: Float): PathPosTan? {
+    if (!fraction.isFinite()) return null
+    val totalLength = computeTotalLength(contours)
+    if (!totalLength.isFinite() || totalLength <= 0.0) return null
+    val target = fraction.coerceIn(0f, 1f).toDouble() * totalLength
+    return findPosTanAtDistance(contours, target)
+  }
+}
+
+/** Sampled point and unit tangent vector along a parsed path contour. */
+internal data class PathPosTan(
+  val x: Double,
+  val y: Double,
+  val tanX: Double,
+  val tanY: Double,
+)
+
+private fun findPosTanAtDistance(contours: List<PathContour>, target: Double): PathPosTan? {
+  var cursor = 0.0
+  var lastValid: PathPosTan? = null
+  for (c in contours) {
+    for (i in 0 until c.size - 1) {
+      val dx = c.xs[i + 1] - c.xs[i]
+      val dy = c.ys[i + 1] - c.ys[i]
+      val segLen = hypot(dx, dy)
+      if (!segLen.isFinite() || segLen <= 0.0) continue
+      val tanX = dx / segLen
+      val tanY = dy / segLen
+      if (target <= cursor + segLen) {
+        val t = ((target - cursor) / segLen).coerceIn(0.0, 1.0)
+        return PathPosTan(c.xs[i] + dx * t, c.ys[i] + dy * t, tanX, tanY)
+      }
+      cursor += segLen
+      lastValid = PathPosTan(c.xs[i + 1], c.ys[i + 1], tanX, tanY)
+    }
+  }
+  return lastValid
 }
 
 private const val MAX_PATH_FLOATS = 100_000
