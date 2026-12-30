@@ -121,9 +121,20 @@ internal fun encodeThemedDocument(): ByteArray = encodeDocument { wb ->
 }
 
 /** Encodes a document that draws the current animation time (in seconds) as text. */
-internal fun encodeTimedTextDocument(): ByteArray = encodeDocument { wb ->
+internal fun encodeTimedTextDocument(): ByteArray =
+  encodeTimeTextDocument(RemoteContext.FLOAT_ANIMATION_TIME)
+
+/** Encodes a document that draws the running time as text, so it asks to be drawn all the time. */
+internal fun encodeRunningTextDocument(): ByteArray =
+  encodeTimeTextDocument(RemoteContext.FLOAT_CONTINUOUS_SEC)
+
+/** Encodes a document that draws the clock's seconds as text, so it changes once a second. */
+internal fun encodeSecondsTextDocument(): ByteArray =
+  encodeTimeTextDocument(RemoteContext.FLOAT_TIME_IN_SEC)
+
+private fun encodeTimeTextDocument(timeVariable: Float): ByteArray = encodeDocument { wb ->
   writeV8Header(wb, width = 160, height = 40)
-  FloatExpression.apply(wb, 50, floatArrayOf(RemoteContext.FLOAT_ANIMATION_TIME), null)
+  FloatExpression.apply(wb, 50, floatArrayOf(timeVariable), null)
   TextFromFloat.apply(
     wb,
     51,

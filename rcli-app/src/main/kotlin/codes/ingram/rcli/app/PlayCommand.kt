@@ -1,5 +1,9 @@
 package codes.ingram.rcli.app
 
+import androidx.compose.remote.core.SystemClock
+import codes.ingram.rcli.core.profile.TerminalTheme
+import codes.ingram.rcli.lib.EmbeddedViewport
+import codes.ingram.rcli.lib.RcliPlayer
 import codes.ingram.rcli.lib.RcliTerminalApp
 import codes.ingram.rcli.lib.RcliTerminalAppConfig
 import codes.ingram.rcli.tty.FrameScheduler
@@ -7,6 +11,7 @@ import codes.ingram.rcli.tty.TerminalBackend
 import codes.ingram.rcli.tty.TerminalCapabilities
 import com.github.ajalt.clikt.core.CliktCommand
 import com.github.ajalt.clikt.core.Context
+import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.flag
@@ -15,7 +20,11 @@ import com.github.ajalt.clikt.parameters.options.validate
 import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.path
+import com.github.ajalt.clikt.parameters.types.restrictTo
+import java.io.FileDescriptor
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.runBlocking
@@ -24,17 +33,24 @@ import kotlinx.coroutines.runBlocking
  * Interactive terminal player subcommand (`rcli play <file.rc>`) backed by [RcliTerminalApp],
  * supporting auto/standard/kitty profiles, fullscreen or inline modes, FPS/theme overrides, a live
  * `Ctrl+D` debug HUD toggle, and clean exit via `Esc`, `Ctrl+Q`, or `Ctrl+C`.
+ *
+ * With `--pipe` it needs no terminal: it writes inline frames to standard output and reads no
+ * input, so the output can go through a pipe, a file, or a network response.
  */
 public class PlayCommand(
   private val backendProvider: () -> TerminalBackend? = { null },
   private val capabilitiesOverride: TerminalCapabilities? = null,
+  private val pipeOutput: () -> OutputStream = { FileOutputStream(FileDescriptor.out) },
 ) : CliktCommand(name = "play") {
   private val file: Path by
     argument(name = "file", help = "Path to a RemoteCompose .rc document")
       .path(mustExist = true, canBeDir = false, mustBeReadable = true)
 
   private val profileName: String by
-    option("--profile", help = "Terminal profile (auto, standard, or kitty)")
+    option(
+        "--profile",
+        help = "Terminal profile (auto, standard, or kitty); auto is standard with --pipe",
+      )
       .choice("auto", "standard", "kitty", ignoreCase = true)
       .default("auto")
 
@@ -42,10 +58,26 @@ public class PlayCommand(
     option("--inline", help = "Render inline at the current cursor instead of alternate screen")
       .flag()
 
+  private val pipe: Boolean by
+    option("--pipe", help = "Write inline frames to stdout without a terminal, reading no input")
+      .flag()
+
+  private val animateSeconds: Int? by
+    option("--animate", help = "With --pipe, play for this many seconds, not a single frame")
+      .int()
+      .restrictTo(1..MAX_ANIMATE_SECONDS)
+
+  private val cols: Int? by
+    option("--cols", help = "With --pipe, picture width in terminal columns (default: 80)")
+      .int()
+      .restrictTo(1..MAX_PIPE_CELLS)
+
   private val rows: Int? by
-    option("--rows", help = "Inline viewport height in terminal rows").int().validate {
-      require(it > 0) { "--rows must be > 0, was $it" }
-    }
+    option("--rows", help = "Viewport height in terminal rows with --inline or --pipe")
+      .int()
+      .validate {
+        require(it > 0) { "--rows must be > 0, was $it" }
+      }
 
   private val fps: Int? by
     option("--fps", help = "Target frame rate cap (1..${FrameScheduler.MAX_TARGET_FPS})")
@@ -65,10 +97,52 @@ public class PlayCommand(
     option("--debug-hud", help = "Start with the compact debug HUD overlay enabled").flag()
 
   override fun help(context: Context): String =
-    "Play a RemoteCompose (.rc) document interactively in the terminal."
+    "Play a RemoteCompose (.rc) document in the terminal, or with --pipe to any output."
 
   override fun run() {
+    checkPipeOptions()
     val bytes = readDocumentBytes(file)
+    if (pipe) playToPipe(bytes) else playInTerminal(bytes)
+  }
+
+  private fun checkPipeOptions() {
+    val problem =
+      when {
+        pipe && (inline || debugHud) -> "--pipe cannot be combined with --inline or --debug-hud"
+        pipe && (rows ?: 0) > MAX_PIPE_CELLS -> "--rows must be at most $MAX_PIPE_CELLS with --pipe"
+        !pipe && (animateSeconds != null || cols != null) -> "--animate and --cols need --pipe"
+        else -> null
+      }
+    if (problem != null) throw UsageError(problem)
+  }
+
+  private fun playToPipe(bytes: ByteArray) {
+    val clock = SystemClock()
+    val player =
+      if (profileName.equals("kitty", ignoreCase = true)) createKittyPlayer(clock)
+      else RcliPlayer.standard(clock = clock)
+    val playbackConfig =
+      PipedPlaybackConfig(
+        viewport =
+          EmbeddedViewport.of(
+            columns = cols ?: DEFAULT_PIPE_COLS,
+            rows = rows ?: DEFAULT_INLINE_ROWS,
+            inlineMode = true,
+          ),
+        theme = resolveOptionalTheme(themeName) ?: TerminalTheme.UNKNOWN,
+        seconds = animateSeconds ?: 0,
+        fps = fps ?: DEFAULT_PIPE_FPS,
+      )
+    try {
+      PipedPlayback(player, playbackConfig, pipeOutput(), clock).play(bytes)
+    } catch (e: IllegalArgumentException) {
+      throw cliError(message = "Failed to play '$file': ${e.message}", cause = e)
+    } catch (e: IOException) {
+      throw cliError(message = "Could not write '$file': ${e.message}", cause = e)
+    }
+  }
+
+  private fun playInTerminal(bytes: ByteArray) {
     val hudEnabled = AtomicBoolean(debugHud)
     val config =
       RcliTerminalAppConfig(
@@ -100,5 +174,12 @@ public class PlayCommand(
         cause = e,
       )
     }
+  }
+
+  private companion object {
+    private const val DEFAULT_PIPE_COLS: Int = 80
+    private const val DEFAULT_PIPE_FPS: Int = 10
+    private const val MAX_PIPE_CELLS: Int = 1000
+    private const val MAX_ANIMATE_SECONDS: Int = 3600
   }
 }
