@@ -37,18 +37,15 @@ internal class PipedPlayback(
    * @throws IOException if writing fails for any other reason.
    */
   fun play(document: ByteArray) {
-    val standardOutput = System.out
-    // Upstream prints a document's debug messages there, which would land in the picture.
-    System.setOut(System.err)
-    try {
-      player.openEmbeddedView(config.viewport, config.theme).use { view ->
-        view.loadDocument(document)
-        InlineOutput(stream).use { output -> play(view, output) }
+    withDebugOutputOnStderr {
+      try {
+        player.openEmbeddedView(config.viewport, config.theme).use { view ->
+          view.loadDocument(document)
+          InlineOutput(stream).use { output -> play(view, output) }
+        }
+      } catch (e: IOException) {
+        if (!isReaderGone(e)) throw e
       }
-    } catch (e: IOException) {
-      if (!isReaderGone(e)) throw e
-    } finally {
-      System.setOut(standardOutput)
     }
   }
 
