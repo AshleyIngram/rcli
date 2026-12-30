@@ -15,6 +15,8 @@ internal object CanvasDemos {
   const val RINGS_CANVAS_ID = 2102
   const val SPARK_CANVAS_ID = 2103
   const val BEZIER_CANVAS_ID = 2104
+  const val ROTATED_CANVAS_ID = 2105
+  const val CLIPPED_CANVAS_ID = 2106
 
   fun category(): Category {
     val pieAndRingsEntry =
@@ -33,11 +35,19 @@ internal object CanvasDemos {
         "canvas,paths",
         ::sparklineAndBezier,
       )
+    val transformsAndClipEntry =
+      entry(
+        "canvas-transforms-and-clip",
+        "Transforms & Clipping",
+        "Animated matrix rotation, clipRect bounds & translucent fills.",
+        "canvas,transforms,clip",
+        ::transformsAndClip,
+      )
     return Category(
       id = "canvas",
       title = "Canvas, Paths & Charts",
-      description = "Charts, rings & curves.",
-      children = listOf(pieAndRingsEntry, sparklineAndBezierEntry),
+      description = "Charts, rings, curves & transforms.",
+      children = listOf(pieAndRingsEntry, sparklineAndBezierEntry, transformsAndClipEntry),
     )
   }
 
@@ -70,6 +80,22 @@ internal object CanvasDemos {
         column(mod().fillMaxWidth().verticalWeight(1f).card(VIOLET)) {
           demoText("Quad & Cubic Bezier", VIOLET, bold = true)
           clipCanvas(BEZIER_CANVAS_ID) { width, height -> drawBeziers(width, height) }
+        }
+      }
+    }
+
+  private fun transformsAndClip(): ByteArray =
+    build("Transforms & Clipping") {
+      page("Transforms & Clipping", "Animated matrixRotate + clipRect translucent layers") {
+        gap()
+        row(mod().fillMaxWidth().verticalWeight(1f)) {
+          cardCanvas("Rotated Rotor", CYAN, ROTATED_CANVAS_ID, "matrixRotate(t)") { width, height ->
+            drawRotatedRotor(width, height)
+          }
+          cardCanvas("Clipped Layers", ROSE, CLIPPED_CANVAS_ID, "clipRect + alpha") { width, height
+            ->
+            drawClippedLayers(width, height)
+          }
         }
       }
     }
@@ -160,4 +186,68 @@ private fun RemoteComposeContext.drawBeziers(width: Float, height: Float) {
   paint(ROSE, filled = true)
   drawCircle(startX, baselineY, 4f)
   drawCircle(endX, baselineY, 4f)
+}
+
+private const val ROTOR_DEGREES_PER_SEC = 45f
+private const val TRANSLUCENT_CYAN = 0x8838BDF8.toInt()
+private const val TRANSLUCENT_ROSE = 0x88FB7185.toInt()
+private const val TRANSLUCENT_AMBER = 0x88FBBF24.toInt()
+
+private fun RemoteComposeContext.drawRotatedRotor(width: Float, height: Float) {
+  val geometry = circleGeometry(width, height, radiusScale = 0.42f)
+  paint(TRACK_COLOR)
+  drawCircle(geometry.centerX, geometry.centerY, geometry.radius)
+
+  val angle =
+    floatExpression(
+      RemoteContext.FLOAT_CONTINUOUS_SEC,
+      ROTOR_DEGREES_PER_SEC,
+      AnimatedFloatExpression.MUL,
+    )
+  val bladeColors = intArrayOf(CYAN, EMERALD, AMBER, ROSE)
+  val tipOffset = multiply(geometry.radius, 0.90f)
+  val bladeTop = floatExpression(geometry.centerY, tipOffset, AnimatedFloatExpression.SUB)
+  val hubRadius = multiply(geometry.radius, 0.24f)
+
+  save()
+  rotate(angle, geometry.centerX, geometry.centerY)
+  for (index in bladeColors.indices) {
+    if (index > 0) rotate(90f, geometry.centerX, geometry.centerY)
+    paint(bladeColors[index])
+    drawLine(geometry.centerX, geometry.centerY, geometry.centerX, bladeTop)
+    paint(bladeColors[index], filled = true)
+    drawCircle(geometry.centerX, bladeTop, 6f)
+  }
+  restore()
+
+  paint(TRANSLUCENT_CYAN, filled = true)
+  drawCircle(geometry.centerX, geometry.centerY, hubRadius)
+}
+
+private fun RemoteComposeContext.drawClippedLayers(width: Float, height: Float) {
+  val clipLeft = multiply(width, 0.14f)
+  val clipTop = multiply(height, 0.14f)
+  val clipRight = multiply(width, 0.86f)
+  val clipBottom = multiply(height, 0.86f)
+  val radius =
+    floatExpression(
+      width,
+      height,
+      AnimatedFloatExpression.MIN,
+      0.34f,
+      AnimatedFloatExpression.MUL,
+    )
+
+  save()
+  clipRect(clipLeft, clipTop, clipRight, clipBottom)
+  paint(TRANSLUCENT_CYAN, filled = true)
+  drawCircle(multiply(width, 0.34f), multiply(height, 0.42f), radius)
+  paint(TRANSLUCENT_ROSE, filled = true)
+  drawCircle(multiply(width, 0.66f), multiply(height, 0.42f), radius)
+  paint(TRANSLUCENT_AMBER, filled = true)
+  drawCircle(multiply(width, 0.50f), multiply(height, 0.66f), radius)
+  restore()
+
+  paint(FG_MUTED)
+  drawRect(clipLeft, clipTop, clipRight, clipBottom)
 }

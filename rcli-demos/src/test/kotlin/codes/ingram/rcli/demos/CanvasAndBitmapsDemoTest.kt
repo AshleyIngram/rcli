@@ -222,6 +222,66 @@ class CanvasAndBitmapsDemoTest {
     }
   }
 
+  @Test
+  fun transformsAndClipDemo_clockAdvance_rotatesRotorAndKeepsClippedLayersStatic() {
+    val bytes = DemoCatalog.default.findDemoById("canvas-transforms-and-clip")!!.buildDocument()
+    val clock = DemoTestClock()
+    val rendered = renderDemo(bytes, clock = clock)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isTrue()
+
+    val grid0 = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val rotorNode = nodes.getValue(CanvasDemos.ROTATED_CANVAS_ID)
+    val clipNode = nodes.getValue(CanvasDemos.CLIPPED_CANVAS_ID)
+    val rotor0 = cardCanvasCells(grid0, "Rotated Rotor", rotorNode)
+    val clip0 = cardCanvasCells(grid0, "Clipped Layers", clipNode)
+    val rotorBrailleColors = rotor0.filter { (_, _, cell) -> isBraille(cell) }.map { it.third.fg }
+    assertThat(rotorBrailleColors).containsAtLeast(rgb(CYAN), rgb(EMERALD), rgb(AMBER), rgb(ROSE))
+    assertThat(shaderColors(clip0).size).isAtLeast(3)
+
+    // Clipping negative control: outer margin cell outside 14%..86% clipRect stays card background.
+    val outerClipCell = clip0.first().third
+    assertThat(outerClipCell.bg).isEqualTo(rgb(BG_CARD))
+    assertThat(outerClipCell.grapheme.isBlank()).isTrue()
+
+    // Negative control: zero time delta produces identical frame.
+    assertThat(rendered.player.renderFrame().frame.grid.diffFrom(grid0)).isEmpty()
+
+    // Positive time advance rotates rotor while static clipped layers remain unchanged.
+    clock.advanceByMillis(600L)
+    val advanced = rendered.player.renderFrame().frame.grid
+    assertThat(cardCanvasCells(advanced, "Rotated Rotor", rotorNode)).isNotEqualTo(rotor0)
+    assertThat(cardCanvasCells(advanced, "Clipped Layers", clipNode)).isEqualTo(clip0)
+  }
+
+  @Test
+  fun tintAndOverlaysDemo_srcInColorFilters_rendersDistinctTintedBadgesAndBlendedOverlays() {
+    val bytes = DemoCatalog.default.findDemoById("bitmaps-tint-and-overlays")!!.buildDocument()
+    val rendered = renderDemo(bytes)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isFalse()
+
+    val grid = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val cyanCells = cardCanvasCells(grid, "Cyan Tint", nodes.getValue(BitmapsDemos.TINT_CYAN_ID))
+    val amberCells = cardCanvasCells(grid, "Amber Tint", nodes.getValue(BitmapsDemos.TINT_AMBER_ID))
+    val roseCells = cardCanvasCells(grid, "Rose Tint", nodes.getValue(BitmapsDemos.TINT_ROSE_ID))
+    val overlayCells =
+      cardCanvasCells(grid, "Translucent Overlays", nodes.getValue(BitmapsDemos.OVERLAY_CANVAS_ID))
+
+    assertThat(shaderColors(cyanCells)).contains(rgb(CYAN))
+    assertThat(shaderColors(amberCells)).contains(rgb(AMBER))
+    assertThat(shaderColors(roseCells)).contains(rgb(ROSE))
+    // SRC_IN alpha-preservation negative control: transparent corner preserves card background.
+    assertThat(cyanCells.first().third.bg).isEqualTo(rgb(BG_CARD))
+    // clearColorFilter() negative control: downstream title after Rose Tint keeps its Emerald fg.
+    val (overlayTitleCol, overlayTitleRow) =
+      checkNotNull(grid.findTextPosition("Translucent Overlays"))
+    assertThat(grid[overlayTitleCol, overlayTitleRow].fg).isEqualTo(rgb(EMERALD))
+    assertThat(shaderColors(overlayCells).size).isAtLeast(4)
+  }
+
   private fun cardCanvasCells(
     grid: CellGridSnapshot,
     title: String,
