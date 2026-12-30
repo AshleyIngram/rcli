@@ -73,13 +73,15 @@ public class RenderCommand : CliktCommand(name = "render") {
     val rendered =
       try {
         val viewport = EmbeddedViewport.of(columns = cols, rows = rows)
-        player.openEmbeddedView(viewport = viewport, initialTheme = theme).use { view ->
-          view.loadDocument(bytes)
-          clock.setMillis(timeMs)
-          when (renderProfile) {
-            RenderProfile.PLAIN -> formatPlainGrid(view.renderFrame().frame.grid)
-            RenderProfile.STANDARD,
-            RenderProfile.KITTY -> view.renderFullWire()
+        withDebugOutputOnStderr {
+          player.openEmbeddedView(viewport = viewport, initialTheme = theme).use { view ->
+            view.loadDocument(bytes)
+            clock.setMillis(timeMs)
+            when (renderProfile) {
+              RenderProfile.PLAIN -> formatPlainGrid(view.renderFrame().frame.grid)
+              RenderProfile.STANDARD,
+              RenderProfile.KITTY -> view.renderFullWire()
+            }
           }
         }
       } catch (e: IllegalArgumentException) {

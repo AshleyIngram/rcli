@@ -67,9 +67,11 @@ public class InspectCommand : CliktCommand(name = "inspect") {
 
     val (inspection, layoutTree) =
       try {
-        val result = player.inspect(bytes)
-        val tree = if (showLayout) measureLayoutTree(bytes, profile, clock) else null
-        result to tree
+        withDebugOutputOnStderr {
+          val result = player.inspect(bytes)
+          val tree = if (showLayout) measureLayoutTree(bytes, profile, clock) else null
+          result to tree
+        }
       } catch (e: IllegalArgumentException) {
         throw cliError(
           message = "Invalid RemoteCompose document '$file': ${e.message}",
