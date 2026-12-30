@@ -32,7 +32,8 @@ internal object ArgbBlending {
     when (filter.mode) {
       PaintBundle.BLEND_MODE_SRC -> filter.color
       PaintBundle.BLEND_MODE_SRC_IN ->
-        ((alpha(argb) * alpha(filter.color) / MAX) shl ALPHA_SHIFT) or (filter.color and RGB_MASK)
+        (((alpha(argb) * alpha(filter.color) + MAX / 2) / MAX) shl ALPHA_SHIFT) or
+          (filter.color and RGB_MASK)
       PaintBundle.BLEND_MODE_SRC_ATOP -> over(filter.color, argb)
       else -> argb
     }

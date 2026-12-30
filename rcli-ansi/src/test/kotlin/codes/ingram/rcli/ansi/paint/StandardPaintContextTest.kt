@@ -670,6 +670,9 @@ class StandardPaintContextEdgeCaseTest {
 
     assertThat(filteredFill(halfBlue, red, PaintBundle.BLEND_MODE_SRC)).isEqualTo(red)
     assertThat(filteredFill(halfBlue, red, PaintBundle.BLEND_MODE_SRC_IN)).isEqualTo(halfRed)
+    // Rounding consistency: 0x80 * 0x81 / 0xFF = 64.75 -> rounds to 0x41 (truncation gives 0x40).
+    assertThat(filteredFill(halfBlue, 0x81FF0000.toInt(), PaintBundle.BLEND_MODE_SRC_IN))
+      .isEqualTo(0x41FF0000)
     assertThat(filteredFill(OPAQUE_BLUE, halfRed, PaintBundle.BLEND_MODE_SRC_ATOP))
       .isEqualTo(0xFF80007F.toInt())
     // Negative controls: other modes are ignored, and SRC_IN draws nothing for a clear paint.
