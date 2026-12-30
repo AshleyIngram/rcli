@@ -7,6 +7,7 @@ import codes.ingram.rcli.core.events.KeyEventType
 import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.demos.catalog.DemoCatalog
+import codes.ingram.rcli.demos.catalog.DemoNode
 import codes.ingram.rcli.demos.menu.DemoMenuDocumentBuilder
 import codes.ingram.rcli.demos.navigation.DemoKeyBindings
 import codes.ingram.rcli.demos.navigation.DemoMenuActions
@@ -44,11 +45,16 @@ internal class DemosRunner(
         EXIT_USAGE
       }
       is DemosParseResult.Success -> {
-        if (parsed.options.showHelp) {
-          out.println(DemosCliArgs.usageText())
-          EXIT_OK
-        } else {
-          run(parsed.options)
+        when {
+          parsed.options.showHelp -> {
+            out.println(DemosCliArgs.usageText())
+            EXIT_OK
+          }
+          parsed.options.listDemos -> {
+            out.println(formatCatalogList())
+            EXIT_OK
+          }
+          else -> run(parsed.options)
         }
       }
     }
@@ -86,6 +92,24 @@ internal class DemosRunner(
     return EXIT_OK
   }
 
+  private fun formatCatalogList(): String = buildString {
+    append("Available demos (${catalog.allDemos().size}):")
+    fun appendNode(node: DemoNode, depth: Int) {
+      val indent = "  ".repeat(depth)
+      when (node) {
+        is DemoNode.Category -> {
+          append('\n').append(indent).append(node.id).append(" — ").append(node.title)
+          append(" [category, ").append(node.totalDemoCount).append("]")
+          for (child in node.children) appendNode(child, depth + 1)
+        }
+        is DemoNode.DemoEntry -> {
+          append('\n').append(indent).append(node.id).append(" — ").append(node.title)
+        }
+      }
+    }
+    for (child in catalog.root.children) appendNode(child, depth = 1)
+  }
+
   private fun resolveInitialState(navigator: DemoNavigator, demoId: String?): NavigationState? {
     if (demoId == null) return navigator.initialState()
     val state = navigator.stateFor(demoId)
@@ -93,7 +117,7 @@ internal class DemosRunner(
       val categories = catalog.root.children.joinToString(", ") { it.id }
       err.println("Error: Unknown demo or category ID '$demoId'.")
       err.println("Top-level categories: $categories")
-      err.println("Run with --help for usage.")
+      err.println("Run with --list to see all IDs, or --help for usage.")
     }
     return state
   }

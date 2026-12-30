@@ -23,6 +23,14 @@ class DemosCliArgsTest {
   }
 
   @Test
+  fun parse_listFlags_setsListDemosTrue() {
+    assertThat(DemosCliArgs.parse(arrayOf("--list")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(listDemos = true)))
+    assertThat(DemosCliArgs.parse(arrayOf("-l")))
+      .isEqualTo(DemosParseResult.Success(DemosOptions(listDemos = true)))
+  }
+
+  @Test
   fun parse_demoFlagSpaceAndEquals_setsDemoId() {
     assertThat(DemosCliArgs.parse(arrayOf("--demo", "layouts")))
       .isEqualTo(DemosParseResult.Success(DemosOptions(demoId = "layouts")))
