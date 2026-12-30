@@ -2,6 +2,8 @@ package codes.ingram.rcli.conformance.ref
 
 import com.google.common.truth.Truth.assertThat
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.imageio.ImageIO
@@ -14,6 +16,44 @@ class CmpReferencePlayerRendererTest {
     val path =
       Path.of("../rcli-conformance/src/main/resources/corpus/curated/$fileName").normalize()
     return Files.readAllBytes(path)
+  }
+
+  private fun encodeSrcOutEraseDocument(width: Int = 120, height: Int = 80): ByteArray {
+    val baos = ByteArrayOutputStream()
+    DataOutputStream(baos).use { out ->
+      // Header v1.0.0: opcode 0, major=1, minor=0, patch=0, width, height, capabilities=0
+      out.writeByte(0)
+      out.writeInt(1)
+      out.writeInt(0)
+      out.writeInt(0)
+      out.writeInt(width)
+      out.writeInt(height)
+      out.writeLong(0L)
+      // PaintData: opaque green (COLOR=4)
+      out.writeByte(40)
+      out.writeInt(2)
+      out.writeInt(4)
+      out.writeInt(0xFF00FF00.toInt())
+      // DrawRect(0, 0, 100, 60)
+      out.writeByte(42)
+      out.writeFloat(0f)
+      out.writeFloat(0f)
+      out.writeFloat(100f)
+      out.writeFloat(60f)
+      // PaintData: transparent Color(0x00000000) + BlendMode(SRC_OUT=7, op=18)
+      out.writeByte(40)
+      out.writeInt(3)
+      out.writeInt(4)
+      out.writeInt(0x00000000)
+      out.writeInt(18 or (7 shl 16))
+      // DrawRect(0, 0, 50, 60) erases the left half of the green rect to transparent
+      out.writeByte(42)
+      out.writeFloat(0f)
+      out.writeFloat(0f)
+      out.writeFloat(50f)
+      out.writeFloat(60f)
+    }
+    return baos.toByteArray()
   }
 
   @Test
@@ -44,6 +84,22 @@ class CmpReferencePlayerRendererTest {
     assertThat(darkImg.getRGB(239, 119)).isEqualTo(CmpReferencePlayerRenderer.DARK_BG_ARGB.toInt())
     assertThat(lightImg.getRGB(239, 119))
       .isEqualTo(CmpReferencePlayerRenderer.LIGHT_BG_ARGB.toInt())
+  }
+
+  @Test
+  fun renderToPng_srcOutTransparentErase_preservesOpaqueBackdropAndRendersOpaqueContent() {
+    val bytes = encodeSrcOutEraseDocument()
+    val darkPng = CmpReferencePlayerRenderer.renderToPng(bytes, 120, 80, darkTheme = true)
+    val lightPng = CmpReferencePlayerRenderer.renderToPng(bytes, 120, 80, darkTheme = false)
+
+    val darkImg = checkNotNull(ImageIO.read(ByteArrayInputStream(darkPng)))
+    val lightImg = checkNotNull(ImageIO.read(ByteArrayInputStream(lightPng)))
+    // Left half erased by SRC_OUT must show the opaque backdrop (not transparent 0x00000000).
+    assertThat(darkImg.getRGB(25, 30)).isEqualTo(CmpReferencePlayerRenderer.DARK_BG_ARGB.toInt())
+    assertThat(lightImg.getRGB(25, 30)).isEqualTo(CmpReferencePlayerRenderer.LIGHT_BG_ARGB.toInt())
+    // Negative control: right half remains opaque green over both backdrops.
+    assertThat(darkImg.getRGB(75, 30)).isEqualTo(0xFF00FF00.toInt())
+    assertThat(lightImg.getRGB(75, 30)).isEqualTo(0xFF00FF00.toInt())
   }
 
   @Test
