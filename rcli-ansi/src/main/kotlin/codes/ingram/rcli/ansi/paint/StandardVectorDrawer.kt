@@ -213,7 +213,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
 
   private fun drawEllipseBounds(left: Double, top: Double, right: Double, bottom: Double) {
     val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
-    withBrailleSession { session ->
+    withBrailleSession(solidInterior = filled) { session ->
       if (isScaleRelativeAxisAligned(session.matrix)) {
         val p0 = session.toDot(left, top)
         val p1 = session.toDot(right, bottom)
@@ -257,7 +257,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
     val normalizedStartDeg = normalizeAngleDeg(startAngle.toDouble())
     val normalizedStartFloat = normalizedStartDeg.toFloat()
-    withBrailleSession { session ->
+    withBrailleSession(solidInterior = filled) { session ->
       val positiveAxisAligned =
         isScaleRelativeAxisAligned(session.matrix) &&
           session.matrix.m00 > 0f &&
@@ -334,7 +334,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     if (trimmed.isEmpty()) return
     val isFullRange = start <= 0f && end >= 1f
     val filled = isFullRange && owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
-    withBrailleSession { session ->
+    withBrailleSession(solidInterior = filled) { session ->
       for (contour in trimmed) {
         session.drawPolylineAndFill(
           localXs = contour.xs,
@@ -346,7 +346,10 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     }
   }
 
-  private inline fun withBrailleSession(block: (BrailleSession) -> Unit) {
+  private inline fun withBrailleSession(
+    solidInterior: Boolean = false,
+    block: (BrailleSession) -> Unit,
+  ) {
     val matrix = owner.matrixStack.current
     if (
       StandardPaintSupport.isSingular(matrix) ||
@@ -365,8 +368,16 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val sessionColor = solidColor ?: TerminalColor.Rgb(OPAQUE_BLACK)
     val session = BrailleSession(canvas, clip, matrix, owner.metrics, sessionColor)
     block(session)
-    if (paint.gradient != null) {
-      compositeGradientBraille(canvas, grid, clip, matrix, owner.metrics, paint)
+    val isTranslucentSolid = solidColor != null && !ArgbBlending.isOpaque(solidColor.argb)
+    if (paint.gradient != null || solidInterior || isTranslucentSolid) {
+      compositeVectorBraille(
+        canvas = canvas,
+        grid = grid,
+        clip = clip,
+        matrix = matrix,
+        metrics = owner.metrics,
+        style = VectorCompositeStyle(paint, solidColor, solidInterior),
+      )
     } else if (solidColor != null) {
       session.canvas.compositeOnto(
         grid = grid,
@@ -531,17 +542,24 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
 private const val FULL_CIRCLE_DEG = 360.0
 private const val AXIS_ALIGN_EPS = 1e-5
 private const val BRAILLE_BLANK = '\u2800'
+private const val BRAILLE_FULL = '\u28FF'
 
-private fun compositeGradientBraille(
+private class VectorCompositeStyle(
+  val paint: PaintState,
+  val solidColor: TerminalColor.Rgb?,
+  val solidInterior: Boolean,
+)
+
+private fun compositeVectorBraille(
   canvas: BrailleCanvas,
   grid: CellGrid,
   clip: CellRect,
   matrix: Matrix2D,
   metrics: TerminalMetrics,
-  paint: PaintState,
+  style: VectorCompositeStyle,
 ) {
-  val inverse = InverseAffine2D(matrix)
-  if (!inverse.isValid) return
+  val inverse = if (style.paint.gradient != null) InverseAffine2D(matrix) else null
+  if (style.paint.gradient != null && inverse?.isValid != true) return
   val cellW = metrics.cellPixelWidth.toDouble()
   val cellH = metrics.cellPixelHeight.toDouble()
   for (row in 0 until clip.height) {
@@ -552,21 +570,43 @@ private fun compositeGradientBraille(
       val ch = canvas.cellChar(col, row)
       if (ch == BRAILLE_BLANK) continue
       val dstCol = clip.left + col
-      val wx = (dstCol + 0.5) * cellW
-      val sampled =
-        GradientSampler.sampleEffectiveColor(
-          paint = paint,
-          localX = inverse.mapLocalX(wx, wy),
-          localY = inverse.mapLocalY(wx, wy),
-        )
+      val sampled = sampleVectorCell(style, inverse, (dstCol + 0.5) * cellW, wy)
       if (sampled != null) {
-        val backdrop = backdrops[col]
-        grid[dstCol, dstRow] =
-          Cell(grapheme = ch.toString(), fg = blendOverBackdrop(sampled, backdrop), bg = backdrop)
+        grid[dstCol, dstRow] = buildVectorCell(ch, sampled, backdrops[col], style.solidInterior)
       }
     }
   }
 }
+
+private fun buildVectorCell(
+  ch: Char,
+  sampled: TerminalColor.Rgb,
+  backdrop: TerminalColor,
+  solidInterior: Boolean,
+): Cell {
+  val resolved = blendOverBackdrop(sampled, backdrop)
+  return if (solidInterior && ch == BRAILLE_FULL) {
+    Cell(grapheme = " ", fg = TerminalColor.Default, bg = resolved)
+  } else {
+    Cell(grapheme = ch.toString(), fg = resolved, bg = backdrop)
+  }
+}
+
+private fun sampleVectorCell(
+  style: VectorCompositeStyle,
+  inverse: InverseAffine2D?,
+  worldX: Double,
+  worldY: Double,
+): TerminalColor.Rgb? =
+  if (inverse != null) {
+    GradientSampler.sampleEffectiveColor(
+      paint = style.paint,
+      localX = inverse.mapLocalX(worldX, worldY),
+      localY = inverse.mapLocalY(worldX, worldY),
+    )
+  } else {
+    style.solidColor
+  }
 
 private fun blendOverBackdrop(
   sampled: TerminalColor.Rgb,

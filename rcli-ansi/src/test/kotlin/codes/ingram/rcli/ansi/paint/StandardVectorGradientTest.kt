@@ -34,12 +34,18 @@ class StandardVectorGradientTest {
 
     harness.paint.drawCircle(24f, 48f, 24f)
 
-    val topFg = harness.grid[3, 1].fg as TerminalColor.Rgb
-    val midFg = harness.grid[3, 3].fg as TerminalColor.Rgb
-    val botFg = harness.grid[3, 4].fg as TerminalColor.Rgb
-    assertThat(topFg.green).isGreaterThan(midFg.green)
-    assertThat(midFg.green).isGreaterThan(botFg.green)
-    assertThat(botFg.blue).isGreaterThan(topFg.blue)
+    // Row 1 is the top Braille edge (color in fg); rows 2..3 are solid interior cells (color in
+    // bg).
+    val topEdgeColor = harness.grid[3, 1].fg as TerminalColor.Rgb
+    val upperInterior = harness.grid[3, 2]
+    val lowerInterior = harness.grid[3, 3]
+    assertThat(upperInterior.grapheme).isEqualTo(" ")
+    assertThat(lowerInterior.grapheme).isEqualTo(" ")
+    val upperBg = upperInterior.bg as TerminalColor.Rgb
+    val lowerBg = lowerInterior.bg as TerminalColor.Rgb
+    assertThat(topEdgeColor.green).isGreaterThan(upperBg.green)
+    assertThat(upperBg.green).isGreaterThan(lowerBg.green)
+    assertThat(lowerBg.blue).isGreaterThan(topEdgeColor.blue)
   }
 
   @Test
@@ -155,7 +161,7 @@ class StandardVectorGradientTest {
   }
 
   @Test
-  fun drawCircle_translucentGradientOverBackdrop_blendsForegroundWithBackdrop() {
+  fun drawCircle_translucentGradientOverBackdrop_blendsInteriorWithBackdrop() {
     val harness = createHarness(columns = 4, rows = 4)
     val white = TerminalColor.Rgb(0xFFFFFFFF.toInt())
     harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
@@ -177,10 +183,104 @@ class StandardVectorGradientTest {
     harness.paint.drawCircle(16f, 32f, 16f)
 
     val center = harness.grid[2, 2]
-    assertThat(center.bg).isEqualTo(white)
-    val fg = center.fg as TerminalColor.Rgb
+    assertThat(center.grapheme).isEqualTo(" ")
+    val bg = center.bg as TerminalColor.Rgb
     // Blended over white backdrop: green channel is lifted above 100 (unblended is 0).
-    assertThat(fg.green).isGreaterThan(100)
+    assertThat(bg.green).isGreaterThan(100)
+    assertThat(bg).isNotEqualTo(white)
+  }
+
+  @Test
+  fun drawCircle_filledVsStroked_usesSolidBgForInteriorAndBrailleForEdgesAndStroke() {
+    val filledHarness = createHarness(columns = 8, rows = 6)
+    val strokedHarness = createHarness(columns = 8, rows = 6)
+    val cyan = 0xFF00CCDD.toInt()
+
+    filledHarness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(cyan)
+    }
+    filledHarness.paint.drawCircle(32f, 48f, 28f)
+
+    strokedHarness.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(cyan)
+    }
+    strokedHarness.paint.drawCircle(32f, 48f, 28f)
+
+    // Filled circle interior cell is a solid space cell with fill color in bg.
+    assertThat(filledHarness.grid[4, 3])
+      .isEqualTo(Cell(grapheme = " ", bg = TerminalColor.Rgb(cyan)))
+    // Filled circle boundary retains Braille edge cells.
+    val hasBrailleEdge =
+      (0 until 6).any { r ->
+        (0 until 8).any { c ->
+          val g = filledHarness.grid[c, r].grapheme
+          g.length == 1 && g[0] in '\u2801'..'\u28FE'
+        }
+      }
+    assertThat(hasBrailleEdge).isTrue()
+    // Negative control: stroked circle never converts any cell to a solid space fill.
+    val strokeHasSolidFill =
+      (0 until 6).any { r ->
+        (0 until 8).any { c ->
+          val cell = strokedHarness.grid[c, r]
+          cell.grapheme == " " && cell.bg != TerminalColor.Default
+        }
+      }
+    assertThat(strokeHasSolidFill).isFalse()
+  }
+
+  @Test
+  fun drawCircle_translucentSolidFillOverBackdrop_blendsInteriorOverBackdrop() {
+    val harness = createHarness(columns = 6, rows = 4)
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    harness.paint.drawRect(0f, 0f, 24f, 64f)
+
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(0x80FF0000.toInt())
+    }
+    harness.paint.drawCircle(24f, 32f, 20f)
+
+    // Left of center (col 2, row 2) is over white backdrop -> blended pink (255, 127, 127).
+    val blended = harness.grid[2, 2].bg as TerminalColor.Rgb
+    assertThat(blended.red).isEqualTo(255)
+    assertThat(blended.green).isIn(127..128)
+    assertThat(blended.blue).isIn(127..128)
+    // Negative control: right of center (col 3, row 2) is over unknown default backdrop -> raw
+    // source.
+    assertThat(harness.grid[3, 2].bg).isEqualTo(TerminalColor.Rgb(0x80FF0000.toInt()))
+  }
+
+  @Test
+  fun drawLine_translucentSolidOverBackdrop_blendsFgAndPreservesBackdrop() {
+    val harness = createHarness(columns = 4, rows = 1)
+    val white = TerminalColor.Rgb(0xFFFFFFFF.toInt())
+    harness.applyPaint { setColor(0xFFFFFFFF.toInt()) }
+    harness.paint.drawRect(0f, 0f, 16f, 16f)
+
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(0x80FF0000.toInt())
+    }
+    harness.paint.drawLine(0f, 8f, 32f, 8f)
+
+    // Col 0 over white backdrop stays Braille, preserves white bg, and blends fg to pink.
+    val overWhite = harness.grid[0, 0]
+    assertThat(overWhite.grapheme.length).isEqualTo(1)
+    assertThat(overWhite.grapheme[0]).isIn('\u2801'..'\u28FF')
+    assertThat(overWhite.bg).isEqualTo(white)
+    val blendedFg = overWhite.fg as TerminalColor.Rgb
+    assertThat(blendedFg.red).isEqualTo(255)
+    assertThat(blendedFg.green).isIn(127..128)
+    assertThat(blendedFg.blue).isIn(127..128)
+
+    // Negative control: col 3 over unknown default backdrop stays Braille with unblended fg.
+    val overDefault = harness.grid[3, 0]
+    assertThat(overDefault.grapheme[0]).isIn('\u2801'..'\u28FF')
+    assertThat(overDefault.bg).isEqualTo(TerminalColor.Default)
+    assertThat(overDefault.fg).isEqualTo(TerminalColor.Rgb(0x80FF0000.toInt()))
   }
 
   @Test

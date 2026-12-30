@@ -112,11 +112,11 @@ class StandardVectorDrawerTest {
     }
     fillHarness.paint.drawCircle(48f, 48f, 32f)
 
-    // Center cell (col 6, row 3) is empty for stroke and filled for fill.
+    // Center cell (col 6, row 3) is empty for stroke and solid-filled for fill.
     assertThat(isBraille(strokeHarness.grid[6, 3].grapheme)).isFalse()
-    assertThat(isBraille(fillHarness.grid[6, 3].grapheme)).isTrue()
-    assertThat(countBrailleCells(fillHarness.grid, CellRect(0, 0, 12, 6)))
-      .isGreaterThan(countBrailleCells(strokeHarness.grid, CellRect(0, 0, 12, 6)))
+    assertThat(fillHarness.grid[6, 3]).isEqualTo(Cell(grapheme = " ", bg = TerminalColor.Rgb(cyan)))
+    assertThat(countVectorCells(fillHarness.grid, CellRect(0, 0, 12, 6)))
+      .isGreaterThan(countVectorCells(strokeHarness.grid, CellRect(0, 0, 12, 6)))
 
     // Negative controls: zero/negative radius, NaN, Inf, Utils.asNan, 0 alpha.
     val snap = strokeHarness.grid.snapshot()
@@ -218,8 +218,8 @@ class StandardVectorDrawerTest {
     val quadrant = CellRect(8, 4, 15, 8)
     assertThat(isBraille(strokeHarness.grid[8, 4].grapheme)).isTrue()
     assertThat(countBrailleCells(strokeHarness.grid, CellRect(1, 0, 7, 4))).isEqualTo(0)
-    assertThat(countBrailleCells(fillHarness.grid, quadrant))
-      .isGreaterThan(countBrailleCells(strokeHarness.grid, quadrant))
+    assertThat(countVectorCells(fillHarness.grid, quadrant))
+      .isGreaterThan(countVectorCells(strokeHarness.grid, quadrant))
     assertThat(countBrailleDots(fillHarness.grid, quadrant))
       .isGreaterThan(countBrailleDots(strokeHarness.grid, quadrant) * 2)
 
@@ -367,8 +367,8 @@ class StandardPathAndCurvedTextTest {
 
     // Closed lobe interior is filled AND post-CLOSE lineTo(96, 16) extends to right side cols
     // 9..11.
-    assertThat(countBrailleCells(multiHarness.grid, CellRect(2, 2, 5, 4))).isGreaterThan(0)
-    assertThat(countBrailleCells(multiHarness.grid, CellRect(9, 1, 12, 2))).isGreaterThan(0)
+    assertThat(countVectorCells(multiHarness.grid, CellRect(2, 2, 5, 4))).isGreaterThan(0)
+    assertThat(countVectorCells(multiHarness.grid, CellRect(9, 1, 12, 2))).isGreaterThan(0)
   }
 
   @Test
@@ -662,8 +662,8 @@ class StandardPathAndCurvedTextTest {
     // 0°..90° chord fill leaves center (8, 4) empty, unlike drawSector which fills to center.
     arcFill.paint.drawArc(16f, 16f, 112f, 112f, 0f, 90f)
     sectorFill.paint.drawSector(16f, 16f, 112f, 112f, 0f, 90f)
-    assertThat(isBraille(arcFill.grid[8, 4].grapheme)).isFalse()
-    assertThat(isBraille(sectorFill.grid[8, 4].grapheme)).isTrue()
+    assertThat(isVectorCell(arcFill.grid[8, 4])).isFalse()
+    assertThat(isVectorCell(sectorFill.grid[8, 4])).isTrue()
     assertThat(countBrailleCells(arcFill.grid, CellRect(8, 4, 15, 8))).isGreaterThan(4)
     assertThat(countBrailleDots(sectorFill.grid, CellRect(8, 4, 15, 8)))
       .isGreaterThan(countBrailleDots(arcFill.grid, CellRect(8, 4, 15, 8)))
@@ -1355,6 +1355,11 @@ private fun argbToBigEndianBytes(argb: IntArray): ByteArray {
 private fun isBraille(grapheme: String): Boolean =
   grapheme.length == 1 && grapheme[0].code in 0x2801..0x28FF
 
+private fun isSolidFillCell(cell: Cell): Boolean =
+  cell.grapheme == " " && cell.bg != TerminalColor.Default
+
+private fun isVectorCell(cell: Cell): Boolean = isBraille(cell.grapheme) || isSolidFillCell(cell)
+
 private fun countBrailleCells(grid: CellGrid, rect: CellRect): Int {
   var count = 0
   for (row in rect.top until rect.bottom) {
@@ -1365,14 +1370,27 @@ private fun countBrailleCells(grid: CellGrid, rect: CellRect): Int {
   return count
 }
 
+private fun countVectorCells(grid: CellGrid, rect: CellRect): Int {
+  var count = 0
+  for (row in rect.top until rect.bottom) {
+    for (col in rect.left until rect.right) {
+      if (isVectorCell(grid[col, row])) count++
+    }
+  }
+  return count
+}
+
 private fun countBrailleDots(grid: CellGrid, rect: CellRect): Int {
   var dots = 0
   for (row in rect.top until rect.bottom) {
     for (col in rect.left until rect.right) {
-      val grapheme = grid[col, row].grapheme
-      if (isBraille(grapheme)) {
-        dots += Integer.bitCount(grapheme[0].code - 0x2800)
-      }
+      val cell = grid[col, row]
+      dots +=
+        when {
+          isBraille(cell.grapheme) -> Integer.bitCount(cell.grapheme[0].code - 0x2800)
+          isSolidFillCell(cell) -> 8
+          else -> 0
+        }
     }
   }
   return dots
