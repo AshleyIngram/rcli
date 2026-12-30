@@ -213,7 +213,7 @@ internal object StandardPaintSupport {
         grid[targetCol, row] =
           Cell(
             grapheme = cluster.text,
-            fg = fg,
+            fg = resolveTextForeground(fg, resolvedBg),
             bg = resolvedBg,
             attrs = attrs,
             displayWidth = width,
@@ -223,6 +223,13 @@ internal object StandardPaintSupport {
     }
   }
 }
+
+private fun resolveTextForeground(fg: TerminalColor, bg: TerminalColor): TerminalColor =
+  if (fg is TerminalColor.Rgb && !ArgbBlending.isOpaque(fg.argb) && bg is TerminalColor.Rgb) {
+    TerminalColor.Rgb(ArgbBlending.over(fg.argb, bg.argb))
+  } else {
+    fg
+  }
 
 private const val CELL_SNAP_EPSILON: Double = 1e-5
 private const val MAX_CELL_SNAP_EPSILON: Double = 1e-2
