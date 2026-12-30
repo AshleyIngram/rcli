@@ -9,6 +9,9 @@ import codes.ingram.rcli.ansi.canvas.clipBigDecimalSegment
 import codes.ingram.rcli.ansi.text.GraphemeCluster
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.paint.Matrix2D
+import codes.ingram.rcli.core.paint.PaintState
+import codes.ingram.rcli.core.surface.Cell
+import codes.ingram.rcli.core.surface.CellGrid
 import codes.ingram.rcli.core.surface.CellRect
 import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
@@ -351,20 +354,28 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     ) {
       return
     }
-    val color = StandardPaintSupport.resolveEffectiveColor(owner.paintStateStack.current) ?: return
+    val paint = owner.paintStateStack.current
+    val solidColor =
+      if (paint.gradient == null) StandardPaintSupport.resolveEffectiveColor(paint) ?: return
+      else null
     val grid = owner.surface.grid
     val clip = grid.currentClip
     if (clip.isEmpty || clip.width.toLong() * clip.height.toLong() > MAX_BRAILLE_CELLS) return
     val canvas = BrailleCanvas(clip.width, clip.height)
-    val session = BrailleSession(canvas, clip, matrix, owner.metrics, color)
+    val sessionColor = solidColor ?: TerminalColor.Rgb(OPAQUE_BLACK)
+    val session = BrailleSession(canvas, clip, matrix, owner.metrics, sessionColor)
     block(session)
-    session.canvas.compositeOnto(
-      grid = grid,
-      originCol = clip.left,
-      originRow = clip.top,
-      defaultFg = color,
-      preserveBackground = true,
-    )
+    if (paint.gradient != null) {
+      compositeGradientBraille(canvas, grid, clip, matrix, owner.metrics, paint)
+    } else if (solidColor != null) {
+      session.canvas.compositeOnto(
+        grid = grid,
+        originCol = clip.left,
+        originRow = clip.top,
+        defaultFg = solidColor,
+        preserveBackground = true,
+      )
+    }
   }
 
   private class BrailleSession(
@@ -513,11 +524,59 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     const val MAX_BRAILLE_CELLS = 1_000_000L
     const val DEG_PER_STEP = 6.0
     const val MIN_ARC_STEPS = 12
+    const val OPAQUE_BLACK = 0xFF000000.toInt()
   }
 }
 
 private const val FULL_CIRCLE_DEG = 360.0
 private const val AXIS_ALIGN_EPS = 1e-5
+private const val BRAILLE_BLANK = '\u2800'
+
+private fun compositeGradientBraille(
+  canvas: BrailleCanvas,
+  grid: CellGrid,
+  clip: CellRect,
+  matrix: Matrix2D,
+  metrics: TerminalMetrics,
+  paint: PaintState,
+) {
+  val inverse = InverseAffine2D(matrix)
+  if (!inverse.isValid) return
+  val cellW = metrics.cellPixelWidth.toDouble()
+  val cellH = metrics.cellPixelHeight.toDouble()
+  for (row in 0 until clip.height) {
+    val dstRow = clip.top + row
+    val wy = (dstRow + 0.5) * cellH
+    val backdrops = List(clip.width) { grid[clip.left + it, dstRow].bg }
+    for (col in 0 until clip.width) {
+      val ch = canvas.cellChar(col, row)
+      if (ch == BRAILLE_BLANK) continue
+      val dstCol = clip.left + col
+      val wx = (dstCol + 0.5) * cellW
+      val sampled =
+        GradientSampler.sampleEffectiveColor(
+          paint = paint,
+          localX = inverse.mapLocalX(wx, wy),
+          localY = inverse.mapLocalY(wx, wy),
+        )
+      if (sampled != null) {
+        val backdrop = backdrops[col]
+        grid[dstCol, dstRow] =
+          Cell(grapheme = ch.toString(), fg = blendOverBackdrop(sampled, backdrop), bg = backdrop)
+      }
+    }
+  }
+}
+
+private fun blendOverBackdrop(
+  sampled: TerminalColor.Rgb,
+  backdrop: TerminalColor,
+): TerminalColor.Rgb =
+  if (!ArgbBlending.isOpaque(sampled.argb) && backdrop is TerminalColor.Rgb) {
+    TerminalColor.Rgb(ArgbBlending.over(sampled.argb, backdrop.argb))
+  } else {
+    sampled
+  }
 
 private class ArcBounds(val left: Double, val top: Double, val right: Double, val bottom: Double)
 
