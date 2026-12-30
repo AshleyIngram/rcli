@@ -524,6 +524,134 @@ class KittyHybridPaintContextTest {
     assertEquals(1, frame.graphicsLayers.size)
     assertEquals(HybridLayerCompositor.FOREGROUND_LAYER_ID, frame.graphicsLayers.single().id)
   }
+
+  @Test
+  fun drawTextRun_skikoFallbackAfterNativeGetTextBounds_alignsVerticalMidpointWithDirectSkiko() {
+    val metrics =
+      TerminalMetrics(columns = 20, rows = 8, cellPixelWidth = 10f, cellPixelHeight = 20f)
+    val anchorY = 80f
+    val label = "CONFIRM"
+
+    // Fixture A: DrawTextAnchored-style flow — getTextBounds returns native cellSpan=2 bounds
+    // [-40, 0], then drawTextRun at x = -10f overflows clip.left and falls back to Skiko.
+    val remoteA = TerminalRemoteContext().apply { loadText(1, label) }
+    val surfaceA = MutableTerminalSurface(metrics.columns, metrics.rows)
+    KittyHybridPaintContext(remoteA, metrics, surfaceA).use { ctx ->
+      applySolidColor(ctx, 0xFFFFFFFF.toInt(), textSize = 32f)
+      val nativeBounds = FloatArray(4)
+      ctx.getTextBounds(1, 0, -1, 0, nativeBounds)
+      assertEquals(-40f, nativeBounds[1])
+      assertEquals(0f, nativeBounds[3])
+      val anchoredY = anchorY - (nativeBounds[1] + nativeBounds[3]) * 0.5f
+      ctx.drawTextRun(1, 0, label.length, 0, label.length, -10f, anchoredY, false)
+      ctx.endFrame()
+    }
+    val layerA = surfaceA.buildFrame().graphicsLayers.single()
+
+    // Fixture B (reference + negative control): direct drawTextRun without getTextBounds uses the
+    // caller's Skiko-anchored baseline unmodified.
+    val skikoBounds = FloatArray(4)
+    measureTextWithSkiko(
+      label,
+      PaintState(color = 0xFFFFFFFF.toInt(), textSize = 32f),
+      fontBytes = null,
+      outBounds = skikoBounds,
+    )
+    val skikoY = anchorY - (skikoBounds[1] + skikoBounds[3]) * 0.5f
+    val remoteB = TerminalRemoteContext().apply { loadText(1, label) }
+    val surfaceB = MutableTerminalSurface(metrics.columns, metrics.rows)
+    KittyHybridPaintContext(remoteB, metrics, surfaceB).use { ctx ->
+      applySolidColor(ctx, 0xFFFFFFFF.toInt(), textSize = 32f)
+      ctx.drawTextRun(1, 0, label.length, 0, label.length, -10f, skikoY, false)
+      ctx.endFrame()
+    }
+    val layerB = surfaceB.buildFrame().graphicsLayers.single()
+
+    // Both layers must have identical pixel placement (adjusted fallback matches direct Skiko).
+    assertEquals(layerB.bounds, layerA.bounds)
+    assertTrue(layerA.copyRgbaPixels().contentEquals(layerB.copyRgbaPixels()))
+  }
+
+  @Test
+  fun adjustFallbackBaselineY_mismatchedOrClearedMeasurement_returnsUnchangedBaseline() {
+    val paint = PaintState(color = 0xFFFFFFFF.toInt(), textSize = 32f)
+    val measurement = NativeTextBoundsMeasurement(1, "HELLO", 32f, -40f, 0f)
+    assertEquals(100f, adjustFallbackBaselineY(100f, 1, "HELLO", paint, null, null))
+    assertEquals(100f, adjustFallbackBaselineY(100f, 2, "HELLO", paint, null, measurement))
+    assertEquals(100f, adjustFallbackBaselineY(100f, 1, "WORLD", paint, null, measurement))
+    assertEquals(
+      100f,
+      adjustFallbackBaselineY(100f, 1, "HELLO", paint.copy(textSize = 24f), null, measurement),
+    )
+    assertEquals(
+      100f,
+      adjustFallbackBaselineY(
+        100f,
+        1,
+        "HELLO",
+        paint,
+        null,
+        measurement.copy(top = Float.NaN),
+      ),
+    )
+    assertEquals(
+      100f,
+      adjustFallbackBaselineY(100f, 1, "", paint, null, measurement.copy(text = "")),
+    )
+
+    val (remote, _, ctx) = newFixture()
+    remote.loadText(1, "HELLO")
+    ctx.use {
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 32f)
+      val bounds = FloatArray(4)
+
+      // applyPaint clears prior native measurement.
+      it.getTextBounds(1, 0, -1, 0, bounds)
+      assertTrue(it.lastNativeTextBounds != null)
+      applySolidColor(it, 0xFFFFFFFF.toInt(), textSize = 32f)
+      assertEquals(null, it.lastNativeTextBounds)
+
+      // Intervening matrix change clears prior native measurement.
+      it.getTextBounds(1, 0, -1, 0, bounds)
+      assertTrue(it.lastNativeTextBounds != null)
+      it.matrixSave()
+      it.matrixRotate(15f, 0f, 0f)
+      assertEquals(null, it.lastNativeTextBounds)
+
+      // Skiko-measured getTextBounds (under rotated matrix) must not record a native measurement.
+      it.getTextBounds(1, 0, -1, 0, bounds)
+      assertEquals(null, it.lastNativeTextBounds)
+      it.matrixRestore()
+
+      // Intervening clipRect clears prior native measurement.
+      it.getTextBounds(1, 0, -1, 0, bounds)
+      assertTrue(it.lastNativeTextBounds != null)
+      it.matrixSave()
+      it.clipRect(0f, 0f, 100f, 100f)
+      assertEquals(null, it.lastNativeTextBounds)
+      it.matrixRestore()
+
+      // Intervening graphics layer clears prior native measurement.
+      it.getTextBounds(1, 0, -1, 0, bounds)
+      assertTrue(it.lastNativeTextBounds != null)
+      it.startGraphicsLayer(64, 64)
+      assertEquals(null, it.lastNativeTextBounds)
+      it.endGraphicsLayer()
+
+      // Intervening vector draw (e.g., TextMeasure -> background rect -> DrawText) clears it.
+      it.getTextBounds(1, 0, -1, 0, bounds)
+      assertTrue(it.lastNativeTextBounds != null)
+      it.drawRect(0f, 0f, 40f, 40f)
+      assertEquals(null, it.lastNativeTextBounds)
+
+      // One-shot consumption: drawTextRun consumes lastNativeTextBounds so a second drawTextRun
+      // is not adjusted.
+      it.getTextBounds(1, 0, -1, 0, bounds)
+      assertTrue(it.lastNativeTextBounds != null)
+      it.drawTextRun(1, 0, 5, 0, 5, -10f, 60f, false)
+      assertEquals(null, it.lastNativeTextBounds)
+    }
+  }
 }
 
 class KittyHybridPaintContextEdgeCaseTest {

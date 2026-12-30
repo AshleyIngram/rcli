@@ -34,7 +34,6 @@ import codes.ingram.rcli.kitty.raster.drawOval
 import codes.ingram.rcli.kitty.raster.drawPath
 import codes.ingram.rcli.kitty.raster.drawRect
 import codes.ingram.rcli.kitty.raster.drawRoundRect
-import codes.ingram.rcli.kitty.raster.drawText
 import codes.ingram.rcli.kitty.raster.drawTextOnPath
 import codes.ingram.rcli.kitty.raster.drawTweenPath
 import java.util.HashMap
@@ -73,7 +72,7 @@ class KittyHybridPaintContext(
   val variableTextSizing: Boolean = true,
   val allowFractionalTextSizing: Boolean = true,
 ) : PaintContext(context), AutoCloseable {
-  private val paintStack: PaintStateStack = PaintStateStack()
+  internal val paintStack: PaintStateStack = PaintStateStack()
   internal val matrixSaved: ArrayDeque<Matrix2D> = ArrayDeque()
   internal var currentMatrix: Matrix2D = Matrix2D.IDENTITY
   internal val glFrames: ArrayDeque<GlFrame> = ArrayDeque()
@@ -81,21 +80,30 @@ class KittyHybridPaintContext(
   internal var gridClipDepth: Int = 0
   private val syncedPaths: HashMap<Int, SyncedPathEntry> = HashMap()
   private val meshes: HashMap<Int, Mesh2D> = HashMap()
+  internal var lastNativeTextBounds: NativeTextBoundsMeasurement? = null
 
   internal val compositor: HybridLayerCompositor = HybridLayerCompositor(metrics, ::resolveBitmap)
 
   override fun savePaint() = paintStack.savePaint()
 
   override fun restorePaint() {
+    lastNativeTextBounds = null
     if (paintStack.depth > 0) paintStack.restorePaint()
   }
 
-  override fun applyPaint(paintBundle: PaintBundle) = paintStack.apply(this, paintBundle)
+  override fun applyPaint(paintBundle: PaintBundle) {
+    lastNativeTextBounds = null
+    paintStack.apply(this, paintBundle)
+  }
 
-  override fun replacePaint(paintBundle: PaintBundle) = paintStack.replace(this, paintBundle)
+  override fun replacePaint(paintBundle: PaintBundle) {
+    lastNativeTextBounds = null
+    paintStack.replace(this, paintBundle)
+  }
 
   override fun reset() {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     while (gridClipDepth > 0) popGridClip()
     gridClipDepthStack.clear()
     matrixSaved.clear()
@@ -113,9 +121,13 @@ class KittyHybridPaintContext(
     compositor.reset()
   }
 
-  override fun endFrame() = executeEndFrame()
+  override fun endFrame() {
+    lastNativeTextBounds = null
+    executeEndFrame()
+  }
 
   override fun close() {
+    lastNativeTextBounds = null
     compositor.close()
     syncedPaths.clear()
     meshes.clear()
@@ -134,6 +146,7 @@ class KittyHybridPaintContext(
 
   override fun matrixRestore() {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     val floor =
       maxOf(
         glFrames.lastOrNull()?.savedMatrixFloor ?: 0,
@@ -188,6 +201,7 @@ class KittyHybridPaintContext(
 
   override fun clipRect(left: Float, top: Float, right: Float, bottom: Float) {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     if (!allFinite(left, top, right, bottom)) return
     if (!compositor.isInsideGraphicsLayer) {
       surface.grid.pushClip(mapDrawBounds(left, top, right, bottom, 0f))
@@ -206,6 +220,7 @@ class KittyHybridPaintContext(
     bottomEnd: Float,
   ) {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     if (!allFinite(width, height, topStart, topEnd, bottomStart, bottomEnd)) return
     if (!compositor.isInsideGraphicsLayer) {
       surface.grid.pushClip(mapDrawBounds(0f, 0f, width, height, 0f))
@@ -219,6 +234,7 @@ class KittyHybridPaintContext(
 
   override fun clipPath(pathId: Int, regionOp: Int) {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     ensurePathSynced(pathId)
     compositor.recordClip(RecordedClip.Path(pathId, regionOp), currentMatrix, isNonRect = true)
   }
@@ -417,6 +433,7 @@ class KittyHybridPaintContext(
 
   override fun startGraphicsLayer(w: Int, h: Int) {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     glFrames.addLast(GlFrame(parentMatrix = currentMatrix, savedMatrixFloor = matrixSaved.size))
     compositor.startGraphicsLayer(w, h, currentMatrix)
     currentMatrix = Matrix2D.IDENTITY
@@ -427,38 +444,24 @@ class KittyHybridPaintContext(
 
   override fun endGraphicsLayer() {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     val frame = glFrames.removeLastOrNull() ?: return
     unwindSavesTo(frame.savedMatrixFloor)
     currentMatrix = frame.parentMatrix
     compositor.endGraphicsLayer(frame.parentMatrix)
   }
 
-  override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) =
+  override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) {
+    lastNativeTextBounds = null
     executeDrawToBitmap(bitmapId, mode, color)
+  }
 
   override fun releaseOffscreenBitmaps() = executeReleaseOffscreenBitmaps()
 
   override fun getText(textID: Int): String? = mContext.getText(textID)
 
-  override fun getTextBounds(textId: Int, start: Int, end: Int, flags: Int, bounds: FloatArray) {
-    if (bounds.size < 4) return
-    val sliced = getText(textId)?.let { UnicodeTextMeasurer.sliceText(it, start, end) }.orEmpty()
-    val paint = paintStack.current
-    val fontBytes = resolveFontBytes(paint)
-    val sizing = resolveSizing(paint)
-    if (sliced.isEmpty()) {
-      fillEmptyTextBounds(bounds, flags, metrics, sizing)
-      return
-    }
-    measureHybridTextBounds(
-      TextBoundsInput(sliced, paint, fontBytes),
-      sizing,
-      canUseNative(paint, fontBytes),
-      metrics,
-      surface.grid.currentClip,
-      bounds,
-    )
-  }
+  override fun getTextBounds(textId: Int, start: Int, end: Int, flags: Int, bounds: FloatArray) =
+    executeGetTextBounds(textId, start, end, flags, bounds)
 
   @Suppress("LongParameterList") // Mandatory 17-param override of PaintContext.layoutComplexText
   override fun layoutComplexText(
@@ -520,25 +523,7 @@ class KittyHybridPaintContext(
     x: Float,
     y: Float,
     rtl: Boolean,
-  ) {
-    compositor.checkNotClosed()
-    if (!allFinite(x, y) || HybridTextSupport.isSingular(currentMatrix)) return
-    val sliced = getText(textID)?.let { UnicodeTextMeasurer.sliceText(it, start, end) } ?: return
-    if (sliced.isEmpty()) return
-    val paint = paintStack.current
-    val fontBytes = resolveFontBytes(paint)
-    val sizing = resolveSizing(paint)
-    val run = TextRunRequest(sliced, x, y, rtl)
-    val nativeOk =
-      !sizing.forceSkiko &&
-        canUseNative(paint, fontBytes) &&
-        paintNativeTextRunIfEligible(run, paint, sizing, currentMatrix, surface.grid, compositor)
-    if (nativeOk) return
-    val tb = computeTextRunFallbackBounds(sliced, x, y, paint, fontBytes, metrics)
-    drawVector(mapDrawBounds(tb.left, tb.top, tb.right, tb.bottom, strokePad(paint)), paint) {
-      it.drawText(sliced, x, y, paint, fontBytes)
-    }
-  }
+  ) = executeDrawTextRun(textID, start, end, x, y, rtl)
 
   override fun drawComplexText(textLayout: RcPlatformServices.ComputedTextLayout?) {
     compositor.checkNotClosed()
@@ -608,7 +593,7 @@ class KittyHybridPaintContext(
     }
   }
 
-  private fun canUseNative(paint: PaintState, fontBytes: ByteArray?): Boolean =
+  internal fun canUseNative(paint: PaintState, fontBytes: ByteArray?): Boolean =
     HybridTextSupport.canUseNativeText(
       currentMatrix,
       paint,
@@ -617,7 +602,7 @@ class KittyHybridPaintContext(
       fontBytes != null,
     )
 
-  private fun resolveSizing(paint: PaintState): TextSizingChoice =
+  internal fun resolveSizing(paint: PaintState): TextSizingChoice =
     HybridTextSupport.resolveTextSizing(
       paint.textSize,
       metrics,
@@ -625,7 +610,7 @@ class KittyHybridPaintContext(
       allowFractionalTextSizing,
     )
 
-  private fun strokePad(paint: PaintState, forceStroke: Boolean = false): Float =
+  internal fun strokePad(paint: PaintState, forceStroke: Boolean = false): Float =
     computeStrokePad(
       paint,
       forceStroke,
@@ -652,8 +637,11 @@ class KittyHybridPaintContext(
 
   private fun syncAndGetPath(id: Int) = ensurePathSynced(id).let { compositor.paths.get(id) }
 
-  private fun drawVector(bounds: CellRect, paint: PaintState, block: (SkikoCanvasBackend) -> Unit) =
-    drawOnCompositor(bounds, bounds, isInvisibleSolidDraw(paint), block)
+  internal fun drawVector(
+    bounds: CellRect,
+    paint: PaintState,
+    block: (SkikoCanvasBackend) -> Unit,
+  ) = drawOnCompositor(bounds, bounds, isInvisibleSolidDraw(paint), block)
 
   private fun drawBitmapChecked(
     bounds: CellRect,
@@ -668,6 +656,7 @@ class KittyHybridPaintContext(
     block: (SkikoCanvasBackend) -> Unit,
   ) {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     if (skip) return
     val inLayer = compositor.isInsideGraphicsLayer
     val clip = surface.grid.currentClip
@@ -678,7 +667,7 @@ class KittyHybridPaintContext(
     compositor.draw(plane, currentMatrix, block = block)
   }
 
-  private fun mapDrawBounds(l: Float, t: Float, r: Float, b: Float, pad: Float): CellRect =
+  internal fun mapDrawBounds(l: Float, t: Float, r: Float, b: Float, pad: Float): CellRect =
     HybridTextSupport.mapLocalBoundsToCells(currentMatrix, metrics, l, t, r, b, pad)
 
   private fun markPathDerived(id: Int) {
@@ -710,7 +699,7 @@ class KittyHybridPaintContext(
     compositor.offscreenBitmaps.resolveSnapshot(id)
       ?: (mContext as? TerminalRemoteContext)?.getBitmap(id)
 
-  private fun resolveFontBytes(paint: PaintState): ByteArray? {
+  internal fun resolveFontBytes(paint: PaintState): ByteArray? {
     val remote = mContext as? TerminalRemoteContext ?: return null
     val spec = paint.typeface as? TypefaceSpec.Generic ?: return null
     return remote.getFontData(spec.family)
@@ -718,6 +707,7 @@ class KittyHybridPaintContext(
 
   private inline fun updateMatrix(mutation: () -> Matrix2D) {
     compositor.checkNotClosed()
+    lastNativeTextBounds = null
     try {
       currentMatrix = mutation()
       compositor.setMatrix(currentMatrix)
@@ -735,7 +725,7 @@ private fun isTransparentSrcOver(paint: PaintState): Boolean =
     (paint.blendMode == PaintBundle.BLEND_MODE_SRC_OVER ||
       paint.blendMode == PaintBundle.BLEND_MODE_NULL)
 
-private fun fillEmptyTextBounds(
+internal fun fillEmptyTextBounds(
   bounds: FloatArray,
   flags: Int,
   metrics: TerminalMetrics,
@@ -753,7 +743,7 @@ private fun fillEmptyTextBounds(
   bounds[3] = 0f
 }
 
-private fun computeTextRunFallbackBounds(
+internal fun computeTextRunFallbackBounds(
   text: String,
   x: Float,
   y: Float,
