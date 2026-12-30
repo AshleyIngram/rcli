@@ -63,14 +63,16 @@ internal object StandardPaintSupport {
 
   /**
    * Resolves the effective foreground/fill color from [paint] by combining base color alpha with
-   * [PaintState.alpha]. Returns `null` when the resulting alpha is fully transparent (`0`).
+   * [PaintState.alpha], then applying a tint [PaintState.colorFilter]. Returns `null` when the
+   * resulting alpha is fully transparent (`0`).
    */
   fun resolveEffectiveColor(paint: PaintState): TerminalColor.Rgb? {
     val baseArgb = paint.gradient?.colors?.firstOrNull() ?: paint.color
     val baseAlpha = (baseArgb ushr ALPHA_SHIFT) and ALPHA_CHANNEL_MASK
-    val effectiveAlpha = (baseAlpha * paint.alpha).roundToInt().coerceIn(0, ALPHA_CHANNEL_MASK)
-    if (effectiveAlpha == 0) return null
-    return TerminalColor.Rgb((effectiveAlpha shl ALPHA_SHIFT) or (baseArgb and RGB_CHANNEL_MASK))
+    val paintAlpha = (baseAlpha * paint.alpha).roundToInt().coerceIn(0, ALPHA_CHANNEL_MASK)
+    val argb = (paintAlpha shl ALPHA_SHIFT) or (baseArgb and RGB_CHANNEL_MASK)
+    val filtered = paint.colorFilter?.let { ArgbBlending.tint(argb, it) } ?: argb
+    return if (ArgbBlending.alpha(filtered) == 0) null else TerminalColor.Rgb(filtered)
   }
 
   /** Builds [CellAttrs] from [paint] typeface flags plus optional text decorations. */
