@@ -10,6 +10,7 @@ import codes.ingram.rcli.ansi.text.TextDecoration
 import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.paint.MatrixStack
+import codes.ingram.rcli.core.paint.PaintState
 import codes.ingram.rcli.core.paint.PaintStateStack
 import codes.ingram.rcli.core.surface.Cell
 import codes.ingram.rcli.core.surface.CellRect
@@ -317,7 +318,7 @@ class StandardPaintContext(
     rounded: Boolean,
   ) {
     val paint = paintStateStack.current
-    val color = StandardPaintSupport.resolveEffectiveColor(paint) ?: return
+    val gradient = paint.gradient
     val cellRect =
       StandardPaintSupport.mapRectToCellRect(
         matrix = matrixStack.current,
@@ -331,26 +332,73 @@ class StandardPaintContext(
 
     when (paint.style) {
       PaintBundle.STYLE_STROKE -> {
-        BoxDrawingPainter.drawBorder(
-          grid = surface.grid,
-          rect = cellRect,
-          style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
-          fg = color,
-          bg = null,
-        )
+        StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
+          BoxDrawingPainter.drawBorder(
+            grid = surface.grid,
+            rect = cellRect,
+            style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
+            fg = color,
+            bg = null,
+          )
+        }
       }
       PaintBundle.STYLE_FILL_AND_STROKE -> {
-        fillBlended(cellRect, color)
-        BoxDrawingPainter.drawBorder(
-          grid = surface.grid,
-          rect = cellRect,
-          style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
-          fg = color,
-          bg = null,
-        )
+        if (gradient != null) {
+          fillGradient(cellRect, paint)
+        } else {
+          StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
+            fillBlended(cellRect, color)
+          }
+        }
+        StandardPaintSupport.resolveEffectiveColor(paint)?.let { borderColor ->
+          BoxDrawingPainter.drawBorder(
+            grid = surface.grid,
+            rect = cellRect,
+            style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
+            fg = borderColor,
+            bg = null,
+          )
+        }
       }
       else -> {
-        fillBlended(cellRect, color)
+        if (gradient != null) {
+          fillGradient(cellRect, paint)
+        } else {
+          StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
+            fillBlended(cellRect, color)
+          }
+        }
+      }
+    }
+  }
+
+  private fun fillGradient(rect: CellRect, paint: PaintState) {
+    val grid = surface.grid
+    val visible = rect.intersect(grid.currentClip)
+    if (visible.isEmpty) return
+    val inverse = InverseAffine2D(matrixStack.current)
+    if (!inverse.isValid) return
+    val cellW = metrics.cellPixelWidth.toDouble()
+    val cellH = metrics.cellPixelHeight.toDouble()
+    for (row in visible.top until visible.bottom) {
+      val wy = (row + 0.5) * cellH
+      val backdrops = List(visible.width) { grid[visible.left + it, row].bg }
+      backdrops.forEachIndexed { offset, backdrop ->
+        val col = visible.left + offset
+        val wx = (col + 0.5) * cellW
+        val sampled =
+          GradientSampler.sampleEffectiveColor(
+            paint = paint,
+            localX = inverse.mapLocalX(wx, wy),
+            localY = inverse.mapLocalY(wx, wy),
+          ) ?: return@forEachIndexed
+        val bg =
+          if (!ArgbBlending.isOpaque(sampled.argb) && backdrop is TerminalColor.Rgb) {
+            TerminalColor.Rgb(ArgbBlending.over(sampled.argb, backdrop.argb))
+          } else {
+            sampled
+          }
+        grid[col, row] = Cell(grapheme = " ", bg = bg)
       }
     }
   }
