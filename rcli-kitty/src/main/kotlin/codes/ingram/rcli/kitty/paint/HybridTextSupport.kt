@@ -490,6 +490,14 @@ internal class TextBoundsInput(
   val fontBytes: ByteArray?,
 )
 
+internal data class NativeTextBoundsMeasurement(
+  val textId: Int,
+  val text: String,
+  val textSize: Float,
+  val top: Float,
+  val bottom: Float,
+)
+
 internal fun measureHybridTextBounds(
   input: TextBoundsInput,
   sizing: TextSizingChoice,
@@ -497,7 +505,7 @@ internal fun measureHybridTextBounds(
   metrics: TerminalMetrics,
   clip: CellRect,
   bounds: FloatArray,
-) {
+): Boolean {
   val exceedsClip =
     !clip.isEmpty &&
       sizing.cellSpan > 1 &&
@@ -509,7 +517,7 @@ internal fun measureHybridTextBounds(
       }
   if (sizing.forceSkiko || !nativeEligible || exceedsClip) {
     measureTextWithSkiko(input.text, input.paint, input.fontBytes, bounds)
-    return
+    return false
   }
   UnicodeTextMeasurer.measureBounds(
     text = input.text,
@@ -518,6 +526,105 @@ internal fun measureHybridTextBounds(
     metrics = HybridTextSupport.scaledMetrics(metrics, sizing.layoutScale),
     outBounds = bounds,
   )
+  return true
+}
+
+/**
+ * Adjusts [y] when `DrawTextAnchored` measured native terminal cell bounds in `getTextBounds` and
+ * the immediately following `drawTextRun` fell back to Skiko (due to clip-edge or foreground-plane
+ * overlap), aligning Skiko's vertical midpoint with the native cell box midpoint.
+ */
+internal fun adjustFallbackBaselineY(
+  y: Float,
+  textId: Int,
+  text: String,
+  paint: PaintState,
+  fontBytes: ByteArray?,
+  lastNativeMeasurement: NativeTextBoundsMeasurement?,
+): Float {
+  val prev = lastNativeMeasurement ?: return y
+  if (prev.textId != textId || prev.text != text || prev.textSize != paint.textSize) return y
+  val skikoBounds = FloatArray(4)
+  measureTextWithSkiko(text, paint, fontBytes, skikoBounds)
+  if (
+    skikoBounds[3] <= skikoBounds[1] ||
+      !allFinite(prev.top, prev.bottom, skikoBounds[1], skikoBounds[3])
+  ) {
+    return y
+  }
+  val nativeMid = (prev.top + prev.bottom) * 0.5f
+  val skikoMid = (skikoBounds[1] + skikoBounds[3]) * 0.5f
+  val adjusted = y + (nativeMid - skikoMid)
+  return if (adjusted.isFinite()) adjusted else y
+}
+
+internal fun KittyHybridPaintContext.executeGetTextBounds(
+  textId: Int,
+  start: Int,
+  end: Int,
+  flags: Int,
+  bounds: FloatArray,
+) {
+  lastNativeTextBounds = null
+  if (bounds.size < 4) return
+  val sliced = getText(textId)?.let { UnicodeTextMeasurer.sliceText(it, start, end) }.orEmpty()
+  val paint = paintStack.current
+  val fontBytes = resolveFontBytes(paint)
+  val sizing = resolveSizing(paint)
+  if (sliced.isEmpty()) {
+    fillEmptyTextBounds(bounds, flags, metrics, sizing)
+    return
+  }
+  val usedNative =
+    measureHybridTextBounds(
+      TextBoundsInput(sliced, paint, fontBytes),
+      sizing,
+      canUseNative(paint, fontBytes),
+      metrics,
+      surface.grid.currentClip,
+      bounds,
+    )
+  if (usedNative) {
+    lastNativeTextBounds =
+      NativeTextBoundsMeasurement(textId, sliced, paint.textSize, bounds[1], bounds[3])
+  }
+}
+
+internal fun KittyHybridPaintContext.executeDrawTextRun(
+  textID: Int,
+  start: Int,
+  end: Int,
+  x: Float,
+  y: Float,
+  rtl: Boolean,
+) {
+  compositor.checkNotClosed()
+  val priorNativeBounds = lastNativeTextBounds
+  lastNativeTextBounds = null
+  if (!allFinite(x, y) || HybridTextSupport.isSingular(currentMatrix)) return
+  val sliced = getText(textID)?.let { UnicodeTextMeasurer.sliceText(it, start, end) } ?: return
+  if (sliced.isEmpty()) return
+  val paint = paintStack.current
+  val fontBytes = resolveFontBytes(paint)
+  val sizing = resolveSizing(paint)
+  val run = TextRunRequest(sliced, x, y, rtl)
+  val nativeEligible = !sizing.forceSkiko && canUseNative(paint, fontBytes)
+  if (
+    nativeEligible &&
+      paintNativeTextRunIfEligible(run, paint, sizing, currentMatrix, surface.grid, compositor)
+  ) {
+    return
+  }
+  val drawY =
+    if (nativeEligible) {
+      adjustFallbackBaselineY(y, textID, sliced, paint, fontBytes, priorNativeBounds)
+    } else {
+      y
+    }
+  val tb = computeTextRunFallbackBounds(sliced, x, drawY, paint, fontBytes, metrics)
+  drawVector(mapDrawBounds(tb.left, tb.top, tb.right, tb.bottom, strokePad(paint)), paint) {
+    it.drawText(sliced, x, drawY, paint, fontBytes)
+  }
 }
 
 internal fun measureTextWithSkiko(
