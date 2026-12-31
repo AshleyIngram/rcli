@@ -297,8 +297,11 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
         savedContCol = dstCol + 1
         savedContBg = grid[dstCol + 1, dstRow].bg
       }
+      val rawChar = (BRAILLE_BASE + bits).toChar()
+      val mergedChar =
+        if (paint.preserveBackground) mergeBrailleChar(rawChar, existing.grapheme) else rawChar
       val fg = colors[rowOffset + col] ?: paint.defaultFg
-      grid[dstCol, dstRow] = Cell((BRAILLE_BASE + bits).toChar().toString(), fg, bg, paint.attrs)
+      grid[dstCol, dstRow] = Cell(mergedChar.toString(), fg, bg, paint.attrs)
     }
   }
 
@@ -439,6 +442,23 @@ class BrailleCanvas(val columns: Int, val rows: Int) {
 }
 
 private const val BRAILLE_BASE = 0x2800
+private const val BRAILLE_END = 0x28FF
+
+/**
+ * Merges incoming Braille glyph [incoming] (`U+2800..U+28FF`) with any existing Braille cell
+ * [existingGrapheme] so crossing strokes preserve earlier dots instead of punching holes in them.
+ */
+internal fun mergeBrailleChar(incoming: Char, existingGrapheme: String): Char {
+  if (incoming.code !in BRAILLE_BASE..BRAILLE_END || existingGrapheme.length != 1) return incoming
+  val existingCode = existingGrapheme[0].code
+  return if (existingCode in BRAILLE_BASE..BRAILLE_END) {
+    val mergedBits = (incoming.code - BRAILLE_BASE) or (existingCode - BRAILLE_BASE)
+    (BRAILLE_BASE + mergedBits).toChar()
+  } else {
+    incoming
+  }
+}
+
 private const val DOT_COLS = 2
 private const val DOT_ROWS = 4
 private const val MAX_COLUMNS = Int.MAX_VALUE / DOT_COLS

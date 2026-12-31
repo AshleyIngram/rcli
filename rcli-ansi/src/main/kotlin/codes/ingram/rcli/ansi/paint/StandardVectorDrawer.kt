@@ -6,6 +6,7 @@ import codes.ingram.rcli.ansi.canvas.BrailleCanvas
 import codes.ingram.rcli.ansi.canvas.HIGH_PRECISION_MC
 import codes.ingram.rcli.ansi.canvas.LARGE_COORD_THRESHOLD
 import codes.ingram.rcli.ansi.canvas.clipBigDecimalSegment
+import codes.ingram.rcli.ansi.canvas.mergeBrailleChar
 import codes.ingram.rcli.ansi.text.GraphemeCluster
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
 import codes.ingram.rcli.core.paint.Matrix2D
@@ -565,14 +566,16 @@ private fun compositeVectorBraille(
   for (row in 0 until clip.height) {
     val dstRow = clip.top + row
     val wy = (dstRow + 0.5) * cellH
-    val backdrops = List(clip.width) { grid[clip.left + it, dstRow].bg }
+    val existingCells = List(clip.width) { grid[clip.left + it, dstRow] }
     for (col in 0 until clip.width) {
       val ch = canvas.cellChar(col, row)
       if (ch == BRAILLE_BLANK) continue
       val dstCol = clip.left + col
       val sampled = sampleVectorCell(style, inverse, (dstCol + 0.5) * cellW, wy)
       if (sampled != null) {
-        grid[dstCol, dstRow] = buildVectorCell(ch, sampled, backdrops[col], style.solidInterior)
+        val existing = existingCells[col]
+        grid[dstCol, dstRow] =
+          buildVectorCell(ch, sampled, existing.bg, existing.grapheme, style.solidInterior)
       }
     }
   }
@@ -582,13 +585,14 @@ private fun buildVectorCell(
   ch: Char,
   sampled: TerminalColor.Rgb,
   backdrop: TerminalColor,
+  existingGrapheme: String,
   solidInterior: Boolean,
 ): Cell {
   val resolved = blendOverBackdrop(sampled, backdrop)
   return if (solidInterior && ch == BRAILLE_FULL) {
     Cell(grapheme = " ", fg = TerminalColor.Default, bg = resolved)
   } else {
-    Cell(grapheme = ch.toString(), fg = resolved, bg = backdrop)
+    Cell(grapheme = mergeBrailleChar(ch, existingGrapheme).toString(), fg = resolved, bg = backdrop)
   }
 }
 

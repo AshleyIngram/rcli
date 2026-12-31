@@ -1299,6 +1299,51 @@ class StandardPaintContextEdgeCaseTest {
     assertThat(harness.grid[1, 0].grapheme).isEqualTo("i")
     assertThat(harness.grid[1, 0].fg).isEqualTo(expectedBlended)
   }
+
+  @Test
+  fun drawLine_crossingStrokesInSameCell_mergesBrailleDotsAndSolidFillStillCovers() {
+    val harness = createHarness(columns = 6, rows = 3)
+    val gray = 0xFF888888.toInt()
+    val red = 0xFFFF0000.toInt()
+    val green = 0xFF00FF00.toInt()
+
+    // Horizontal stroke through center of cell (2, 1): cell x in [16, 24), y in [16, 32).
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(gray)
+    }
+    harness.paint.drawLine(0f, 22f, 48f, 22f)
+    val horizMask = harness.grid[2, 1].grapheme[0].code - 0x2800
+    assertThat(horizMask).isNotEqualTo(0)
+
+    // Vertical translucent stroke crossing through the same cell (2, 1) over an RGB backdrop:
+    // exercises StandardVectorDrawer.compositeVectorBraille -> buildVectorCell's merge branch.
+    val backdrop = 0xFF000044.toInt()
+    harness.grid[2, 1] = harness.grid[2, 1].copy(bg = TerminalColor.Rgb(backdrop))
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_STROKE)
+      setColor(red)
+      setAlpha(0.5f)
+    }
+    harness.paint.drawLine(18f, 0f, 18f, 48f)
+    val mergedMask = harness.grid[2, 1].grapheme[0].code - 0x2800
+    // All horizontal dots must survive alongside the new vertical dots, with blended fg.
+    assertThat(mergedMask and horizMask).isEqualTo(horizMask)
+    assertThat(mergedMask).isGreaterThan(horizMask)
+    assertThat(harness.grid[2, 1].fg)
+      .isEqualTo(TerminalColor.Rgb(ArgbBlending.over(0x80FF0000.toInt(), backdrop)))
+    assertThat(harness.grid[2, 1].bg).isEqualTo(TerminalColor.Rgb(backdrop))
+
+    // Negative control: solid filled circle covering cell (2, 1) replaces Braille with solid bg.
+    harness.applyPaint {
+      setStyle(PaintBundle.STYLE_FILL)
+      setColor(green)
+      setAlpha(1f)
+    }
+    harness.paint.drawCircle(20f, 24f, 20f)
+    assertThat(harness.grid[2, 1].grapheme).isEqualTo(" ")
+    assertThat(harness.grid[2, 1].bg).isEqualTo(TerminalColor.Rgb(green))
+  }
 }
 
 private class TestSurfaceWriter(columns: Int, rows: Int) : TerminalSurfaceWriter {
