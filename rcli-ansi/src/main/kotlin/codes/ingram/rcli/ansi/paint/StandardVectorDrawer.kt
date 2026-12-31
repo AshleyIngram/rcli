@@ -51,8 +51,10 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     radiusX: Float,
     radiusY: Float,
   ) {
-    val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
-    withBrailleSession(solidInterior = filled) { session ->
+    val style = owner.paintStateStack.current.style
+    val filled = style != PaintBundle.STYLE_STROKE
+    val stroked = style != PaintBundle.STYLE_FILL
+    withBrailleSession(solidInterior = filled, stroked = stroked) { session ->
       val (xs, ys) =
         buildRectPolygon(
           left = left.toDouble(),
@@ -68,7 +70,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
 
   fun drawLine(x1: Float, y1: Float, x2: Float, y2: Float) {
     if (!StandardPaintSupport.allFinite(x1, y1, x2, y2)) return
-    withBrailleSession { session ->
+    withBrailleSession(stroked = true) { session ->
       session.drawLocalSegment(x1.toDouble(), y1.toDouble(), x2.toDouble(), y2.toDouble())
     }
   }
@@ -236,9 +238,11 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
   }
 
   private fun drawEllipseBounds(left: Double, top: Double, right: Double, bottom: Double) {
-    val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
-    withBrailleSession(solidInterior = filled) { session ->
-      if (isScaleRelativeAxisAligned(session.matrix)) {
+    val style = owner.paintStateStack.current.style
+    val filled = style != PaintBundle.STYLE_STROKE
+    val stroked = style != PaintBundle.STYLE_FILL
+    withBrailleSession(solidInterior = filled, stroked = stroked) { session ->
+      if (isScaleRelativeAxisAligned(session.matrix) && session.strokeRadii == null) {
         val p0 = session.toDot(left, top)
         val p1 = session.toDot(right, bottom)
         val minX = min(p0[0], p1[0])
@@ -278,15 +282,18 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     sweepAngle: Float,
     useCenter: Boolean,
   ) {
-    val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
+    val style = owner.paintStateStack.current.style
+    val filled = style != PaintBundle.STYLE_STROKE
+    val stroked = style != PaintBundle.STYLE_FILL
     val normalizedStartDeg = normalizeAngleDeg(startAngle.toDouble())
     val normalizedStartFloat = normalizedStartDeg.toFloat()
-    withBrailleSession(solidInterior = filled) { session ->
+    withBrailleSession(solidInterior = filled, stroked = stroked) { session ->
       val positiveAxisAligned =
         isScaleRelativeAxisAligned(session.matrix) &&
           session.matrix.m00 > 0f &&
           session.matrix.m11 > 0f
-      if (positiveAxisAligned && (useCenter || !filled)) {
+      val canUseDirectArc = positiveAxisAligned && session.strokeRadii == null
+      if (canUseDirectArc && (useCenter || !filled)) {
         val p0 = session.toDot(left, top)
         val p1 = session.toDot(right, bottom)
         if (session.isFiniteFloatBounds(p0[0], p0[1], p1[0], p1[1])) {
@@ -357,8 +364,10 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val trimmed = StandardPathCodec.trimContours(parsed, start, end)
     if (trimmed.isEmpty()) return
     val isFullRange = start <= 0f && end >= 1f
-    val filled = isFullRange && owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
-    withBrailleSession(solidInterior = filled) { session ->
+    val style = owner.paintStateStack.current.style
+    val filled = isFullRange && style != PaintBundle.STYLE_STROKE
+    val stroked = !filled || style == PaintBundle.STYLE_FILL_AND_STROKE
+    withBrailleSession(solidInterior = filled, stroked = stroked) { session ->
       for (contour in trimmed) {
         session.drawPolylineAndFill(
           localXs = contour.xs,
@@ -372,6 +381,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
 
   private inline fun withBrailleSession(
     solidInterior: Boolean = false,
+    stroked: Boolean = false,
     block: (BrailleSession) -> Unit,
   ) {
     val matrix = owner.matrixStack.current
@@ -389,29 +399,25 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val grid = owner.surface.grid
     val clip = grid.currentClip
     if (clip.isEmpty || clip.width.toLong() * clip.height.toLong() > MAX_BRAILLE_CELLS) return
-    val canvas = BrailleCanvas(clip.width, clip.height)
-    val sessionColor = solidColor ?: TerminalColor.Rgb(OPAQUE_BLACK)
-    val session = BrailleSession(canvas, clip, matrix, owner.metrics, sessionColor)
-    block(session)
-    val isTranslucentSolid = solidColor != null && !ArgbBlending.isOpaque(solidColor.argb)
-    if (hasShader || solidInterior || isTranslucentSolid) {
-      compositeVectorBraille(
-        canvas = canvas,
-        grid = grid,
-        clip = clip,
+    val strokeRadii =
+      ThickStrokeRasterizer.resolveDotRadii(
+        strokeWidth = if (stroked) paint.strokeWidth else 0f,
         matrix = matrix,
         metrics = owner.metrics,
-        style = VectorCompositeStyle(paint, solidColor, texture, solidInterior),
       )
-    } else if (solidColor != null) {
-      session.canvas.compositeOnto(
-        grid = grid,
-        originCol = clip.left,
-        originRow = clip.top,
-        defaultFg = solidColor,
-        preserveBackground = true,
-      )
-    }
+    val effectiveSolidInterior = solidInterior || strokeRadii != null
+    val canvas = BrailleCanvas(clip.width, clip.height)
+    val sessionColor = solidColor ?: TerminalColor.Rgb(OPAQUE_BLACK)
+    val session = BrailleSession(canvas, clip, matrix, owner.metrics, sessionColor, strokeRadii)
+    block(session)
+    compositeVectorSession(
+      canvas = canvas,
+      grid = grid,
+      clip = clip,
+      matrix = matrix,
+      metrics = owner.metrics,
+      style = VectorCompositeStyle(paint, solidColor, texture, effectiveSolidInterior),
+    )
   }
 
   private class BrailleSession(
@@ -420,6 +426,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val matrix: Matrix2D,
     val metrics: TerminalMetrics,
     val color: TerminalColor.Rgb,
+    val strokeRadii: StrokeDotRadii? = null,
   ) {
     private val invCellW = 2.0 / metrics.cellPixelWidth.toDouble()
     private val invCellH = 4.0 / metrics.cellPixelHeight.toDouble()
@@ -461,27 +468,49 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
         val finiteDots = allFiniteDoubles(p0[0], p0[1], p1[0], p1[1])
         val maxDot = max(max(abs(p0[0]), abs(p0[1])), max(abs(p1[0]), abs(p1[1])))
         if (finiteDots && maxDot <= LARGE_COORD_THRESHOLD) {
-          canvas.drawClippedLine(p0[0], p0[1], p1[0], p1[1], color)
+          drawDotSegment(p0[0], p0[1], p1[0], p1[1])
           return
         }
       }
       val d0 = toDotBigDecimal(lx0, ly0)
       val d1 = toDotBigDecimal(lx1, ly1)
+      val padX = strokeRadii?.let { min(it.rx, LARGE_COORD_THRESHOLD) } ?: 0.0
+      val padY = strokeRadii?.let { min(it.ry, LARGE_COORD_THRESHOLD) } ?: 0.0
       val clipped =
         clipBigDecimalSegment(
           coords = arrayOf(d0[0], d0[1], d1[0], d1[1]),
-          minX = -1.0,
-          minY = -1.0,
-          maxX = canvas.pixelWidth + 1.0,
-          maxY = canvas.pixelHeight + 1.0,
+          minX = -1.0 - padX,
+          minY = -1.0 - padY,
+          maxX = canvas.pixelWidth + 1.0 + padX,
+          maxY = canvas.pixelHeight + 1.0 + padY,
         ) ?: return
-      canvas.drawLine(
-        clipped[0].toFloat(),
-        clipped[1].toFloat(),
-        clipped[2].toFloat(),
-        clipped[3].toFloat(),
-        color,
-      )
+      if (strokeRadii != null) {
+        ThickStrokeRasterizer.drawThickSegment(
+          canvas,
+          clipped[0],
+          clipped[1],
+          clipped[2],
+          clipped[3],
+          strokeRadii,
+          color,
+        )
+      } else {
+        canvas.drawLine(
+          clipped[0].toFloat(),
+          clipped[1].toFloat(),
+          clipped[2].toFloat(),
+          clipped[3].toFloat(),
+          color,
+        )
+      }
+    }
+
+    private fun drawDotSegment(x0: Double, y0: Double, x1: Double, y1: Double) {
+      if (strokeRadii != null) {
+        ThickStrokeRasterizer.drawThickSegment(canvas, x0, y0, x1, y1, strokeRadii, color)
+      } else {
+        canvas.drawClippedLine(x0, y0, x1, y1, color)
+      }
     }
 
     private fun toDotBigDecimal(localX: Double, localY: Double): Array<BigDecimal> {
@@ -574,6 +603,30 @@ private class VectorCompositeStyle(
   val texture: ResolvedTextureShader?,
   val solidInterior: Boolean,
 )
+
+private fun compositeVectorSession(
+  canvas: BrailleCanvas,
+  grid: CellGrid,
+  clip: CellRect,
+  matrix: Matrix2D,
+  metrics: TerminalMetrics,
+  style: VectorCompositeStyle,
+) {
+  val solidColor = style.solidColor
+  val hasShader = style.paint.gradient != null || style.texture != null
+  val isTranslucentSolid = solidColor != null && !ArgbBlending.isOpaque(solidColor.argb)
+  if (hasShader || style.solidInterior || isTranslucentSolid) {
+    compositeVectorBraille(canvas, grid, clip, matrix, metrics, style)
+  } else if (solidColor != null) {
+    canvas.compositeOnto(
+      grid = grid,
+      originCol = clip.left,
+      originRow = clip.top,
+      defaultFg = solidColor,
+      preserveBackground = true,
+    )
+  }
+}
 
 private fun compositeVectorBraille(
   canvas: BrailleCanvas,
