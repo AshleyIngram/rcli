@@ -10,6 +10,8 @@ import codes.ingram.rcli.ansi.text.TerminalTextLayout
 import codes.ingram.rcli.ansi.text.TextDecoration
 import codes.ingram.rcli.ansi.text.TextLayoutOptions
 import codes.ingram.rcli.ansi.text.UnicodeTextMeasurer
+import codes.ingram.rcli.core.context.DecodedBitmap
+import codes.ingram.rcli.core.context.TerminalRemoteContext
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.paint.MatrixStack
 import codes.ingram.rcli.core.paint.PaintState
@@ -389,12 +391,46 @@ class StandardPaintContext(
     }
   }
 
+  internal fun resolveBitmap(id: Int): DecodedBitmap? =
+    (mContext as? TerminalRemoteContext)?.getBitmap(id)
+
   private fun fillAxisAlignedRect(cellRect: CellRect, paint: PaintState) {
-    if (paint.gradient != null) {
-      fillGradient(cellRect, paint)
-    } else {
-      StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
-        fillBlended(cellRect, color)
+    val texture = TextureShaderSampler.resolve(paint, ::resolveBitmap)
+    when {
+      paint.gradient != null -> fillGradient(cellRect, paint)
+      texture != null -> fillTexture(cellRect, paint, texture)
+      else ->
+        StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
+          fillBlended(cellRect, color)
+        }
+    }
+  }
+
+  private fun fillTexture(rect: CellRect, paint: PaintState, texture: ResolvedTextureShader) {
+    val grid = surface.grid
+    val visible = rect.intersect(grid.currentClip)
+    if (visible.isEmpty) return
+    val inverse = InverseAffine2D(matrixStack.current)
+    if (!inverse.isValid) return
+    val cellW = metrics.cellPixelWidth.toDouble()
+    val cellH = metrics.cellPixelHeight.toDouble()
+    for (row in visible.top until visible.bottom) {
+      val wyTop = (row + 0.25) * cellH
+      val wyBot = (row + 0.75) * cellH
+      val backdrops = List(visible.width) { grid[visible.left + it, row].bg }
+      backdrops.forEachIndexed { offset, backdrop ->
+        val col = visible.left + offset
+        val cell =
+          TextureShaderSampler.sampleHalfBlockCell(
+            resolved = texture,
+            paint = paint,
+            inverse = inverse,
+            worldX = (col + 0.5) * cellW,
+            worldYTop = wyTop,
+            worldYBot = wyBot,
+            backdrop = backdrop,
+          ) ?: return@forEachIndexed
+        grid[col, row] = cell
       }
     }
   }
