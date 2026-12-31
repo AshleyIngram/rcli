@@ -163,7 +163,7 @@ class StandardPaintContext(
   }
 
   override fun drawRect(x: Float, y: Float, w: Float, h: Float) {
-    paintRectangle(left = x, top = y, right = w, bottom = h, rounded = false)
+    paintRectangle(left = x, top = y, right = w, bottom = h)
   }
 
   override fun drawRoundRect(
@@ -175,8 +175,14 @@ class StandardPaintContext(
     radiusY: Float,
   ) {
     if (!StandardPaintSupport.allFinite(radiusX, radiusY)) return
-    val rounded = radiusX > 0f && radiusY > 0f
-    paintRectangle(left = left, top = top, right = right, bottom = bottom, rounded = rounded)
+    paintRectangle(
+      left = left,
+      top = top,
+      right = right,
+      bottom = bottom,
+      radiusX = radiusX.coerceAtLeast(0f),
+      radiusY = radiusY.coerceAtLeast(0f),
+    )
   }
 
   override fun getText(textID: Int): String? = mContext.getText(textID)
@@ -326,7 +332,8 @@ class StandardPaintContext(
     top: Float,
     right: Float,
     bottom: Float,
-    rounded: Boolean,
+    radiusX: Float = 0f,
+    radiusY: Float = 0f,
   ) {
     if (
       !StandardPaintSupport.allFinite(left, top, right, bottom) || left == right || top == bottom
@@ -337,8 +344,12 @@ class StandardPaintContext(
     val normTop = minOf(top, bottom)
     val normRight = maxOf(left, right)
     val normBottom = maxOf(top, bottom)
+    if (!isRectScreenAxisAligned(matrixStack.current)) {
+      vectorDrawer.drawTransformedRect(normLeft, normTop, normRight, normBottom, radiusX, radiusY)
+      return
+    }
+    val rounded = radiusX > 0f && radiusY > 0f
     val paint = paintStateStack.current
-    val gradient = paint.gradient
     val cellRect =
       StandardPaintSupport.mapRectToCellRect(
         matrix = matrixStack.current,
@@ -363,13 +374,7 @@ class StandardPaintContext(
         }
       }
       PaintBundle.STYLE_FILL_AND_STROKE -> {
-        if (gradient != null) {
-          fillGradient(cellRect, paint)
-        } else {
-          StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
-            fillBlended(cellRect, color)
-          }
-        }
+        fillAxisAlignedRect(cellRect, paint)
         StandardPaintSupport.resolveEffectiveColor(paint)?.let { borderColor ->
           BoxDrawingPainter.drawBorder(
             grid = surface.grid,
@@ -380,14 +385,16 @@ class StandardPaintContext(
           )
         }
       }
-      else -> {
-        if (gradient != null) {
-          fillGradient(cellRect, paint)
-        } else {
-          StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
-            fillBlended(cellRect, color)
-          }
-        }
+      else -> fillAxisAlignedRect(cellRect, paint)
+    }
+  }
+
+  private fun fillAxisAlignedRect(cellRect: CellRect, paint: PaintState) {
+    if (paint.gradient != null) {
+      fillGradient(cellRect, paint)
+    } else {
+      StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
+        fillBlended(cellRect, color)
       }
     }
   }
