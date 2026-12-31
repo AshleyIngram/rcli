@@ -382,9 +382,10 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       return
     }
     val paint = owner.paintStateStack.current
+    val texture = TextureShaderSampler.resolve(paint, owner::resolveBitmap)
+    val hasShader = paint.gradient != null || texture != null
     val solidColor =
-      if (paint.gradient == null) StandardPaintSupport.resolveEffectiveColor(paint) ?: return
-      else null
+      if (hasShader) null else StandardPaintSupport.resolveEffectiveColor(paint) ?: return
     val grid = owner.surface.grid
     val clip = grid.currentClip
     if (clip.isEmpty || clip.width.toLong() * clip.height.toLong() > MAX_BRAILLE_CELLS) return
@@ -393,14 +394,14 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
     val session = BrailleSession(canvas, clip, matrix, owner.metrics, sessionColor)
     block(session)
     val isTranslucentSolid = solidColor != null && !ArgbBlending.isOpaque(solidColor.argb)
-    if (paint.gradient != null || solidInterior || isTranslucentSolid) {
+    if (hasShader || solidInterior || isTranslucentSolid) {
       compositeVectorBraille(
         canvas = canvas,
         grid = grid,
         clip = clip,
         matrix = matrix,
         metrics = owner.metrics,
-        style = VectorCompositeStyle(paint, solidColor, solidInterior),
+        style = VectorCompositeStyle(paint, solidColor, texture, solidInterior),
       )
     } else if (solidColor != null) {
       session.canvas.compositeOnto(
@@ -570,6 +571,7 @@ private const val BRAILLE_FULL = '\u28FF'
 private class VectorCompositeStyle(
   val paint: PaintState,
   val solidColor: TerminalColor.Rgb?,
+  val texture: ResolvedTextureShader?,
   val solidInterior: Boolean,
 )
 
@@ -581,26 +583,62 @@ private fun compositeVectorBraille(
   metrics: TerminalMetrics,
   style: VectorCompositeStyle,
 ) {
-  val inverse = if (style.paint.gradient != null) InverseAffine2D(matrix) else null
-  if (style.paint.gradient != null && inverse?.isValid != true) return
+  val needsInverse = style.paint.gradient != null || style.texture != null
+  val inverse = if (needsInverse) InverseAffine2D(matrix) else null
+  if (needsInverse && inverse?.isValid != true) return
   val cellW = metrics.cellPixelWidth.toDouble()
   val cellH = metrics.cellPixelHeight.toDouble()
   for (row in 0 until clip.height) {
     val dstRow = clip.top + row
     val wy = (dstRow + 0.5) * cellH
+    val wyTop = (dstRow + 0.25) * cellH
+    val wyBot = (dstRow + 0.75) * cellH
     val existingCells = List(clip.width) { grid[clip.left + it, dstRow] }
     for (col in 0 until clip.width) {
       val ch = canvas.cellChar(col, row)
       if (ch == BRAILLE_BLANK) continue
       val dstCol = clip.left + col
-      val sampled = sampleVectorCell(style, inverse, (dstCol + 0.5) * cellW, wy)
-      if (sampled != null) {
-        val existing = existingCells[col]
-        grid[dstCol, dstRow] =
-          buildVectorCell(ch, sampled, existing.bg, existing.grapheme, style.solidInterior)
-      }
+      resolveVectorCell(
+          ch = ch,
+          existing = existingCells[col],
+          style = style,
+          inverse = inverse,
+          worldX = (dstCol + 0.5) * cellW,
+          worldY = wy,
+          worldYTop = wyTop,
+          worldYBot = wyBot,
+        )
+        ?.let { grid[dstCol, dstRow] = it }
     }
   }
+}
+
+@Suppress("LongParameterList")
+private fun resolveVectorCell(
+  ch: Char,
+  existing: Cell,
+  style: VectorCompositeStyle,
+  inverse: InverseAffine2D?,
+  worldX: Double,
+  worldY: Double,
+  worldYTop: Double,
+  worldYBot: Double,
+): Cell? {
+  val texture = style.texture
+  val useHalfBlock = style.solidInterior && ch == BRAILLE_FULL
+  if (texture != null && inverse != null && useHalfBlock) {
+    return TextureShaderSampler.sampleHalfBlockCell(
+      resolved = texture,
+      paint = style.paint,
+      inverse = inverse,
+      worldX = worldX,
+      worldYTop = worldYTop,
+      worldYBot = worldYBot,
+      backdrop = existing.bg,
+    )
+  }
+  val sampled = sampleVectorCell(style, inverse, worldX, worldY) ?: return null
+  return buildVectorCell(ch, sampled, existing.bg, existing.grapheme, style.solidInterior)
 }
 
 private fun buildVectorCell(
@@ -624,14 +662,21 @@ private fun sampleVectorCell(
   worldX: Double,
   worldY: Double,
 ): TerminalColor.Rgb? =
-  if (inverse != null) {
-    GradientSampler.sampleEffectiveColor(
-      paint = style.paint,
-      localX = inverse.mapLocalX(worldX, worldY),
-      localY = inverse.mapLocalY(worldX, worldY),
-    )
-  } else {
-    style.solidColor
+  when {
+    inverse != null && style.paint.gradient != null ->
+      GradientSampler.sampleEffectiveColor(
+        paint = style.paint,
+        localX = inverse.mapLocalX(worldX, worldY),
+        localY = inverse.mapLocalY(worldX, worldY),
+      )
+    inverse != null && style.texture != null ->
+      TextureShaderSampler.sampleEffectiveColor(
+        resolved = style.texture,
+        paint = style.paint,
+        localX = inverse.mapLocalX(worldX, worldY),
+        localY = inverse.mapLocalY(worldX, worldY),
+      )
+    else -> style.solidColor
   }
 
 private fun blendOverBackdrop(
