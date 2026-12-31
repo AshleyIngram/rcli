@@ -199,4 +199,42 @@ class BrailleCanvasTest {
     assertThat(resetGrid[1, 0].bg).isEqualTo(TerminalColor.Default)
     assertThat(resetGrid[2, 0].bg).isEqualTo(TerminalColor.Default)
   }
+
+  @Test
+  fun compositeOnto_overlappingBrailleCells_mergesDotMasksWhenPreservingBackground() {
+    val red = TerminalColor.Rgb.of(220, 40, 40)
+    val blue = TerminalColor.Rgb.of(40, 80, 220)
+    val grid = CellGrid(columns = 2, rows = 1)
+
+    val first = BrailleCanvas(columns = 2, rows = 1)
+    first.setDot(0, 0, red) // bit 0x01
+    first.compositeOnto(grid, preserveBackground = true)
+
+    val second = BrailleCanvas(columns = 2, rows = 1)
+    second.setDot(1, 3, blue) // bit 0x80
+    second.compositeOnto(grid, preserveBackground = true)
+
+    // Both dots preserved in merged mask (0x01 | 0x80 = 0x81) with incoming fg color.
+    assertThat(grid[0, 0].grapheme).isEqualTo("\u2881")
+    assertThat(grid[0, 0].fg).isEqualTo(blue)
+
+    // Negative control 1: non-Braille text cell is overwritten normally without corrupting code
+    // point.
+    grid[1, 0] = Cell(grapheme = "A", fg = red)
+    val overText = BrailleCanvas(columns = 2, rows = 1)
+    overText.setDot(2, 0, blue) // col 1, bit 0x01
+    overText.compositeOnto(grid, preserveBackground = true)
+    assertThat(grid[1, 0].grapheme).isEqualTo("\u2801")
+
+    // Negative control 2: preserveBackground = false replaces existing Braille mask instead of
+    // merging.
+    val replace = BrailleCanvas(columns = 2, rows = 1)
+    replace.setDot(1, 0, red) // bit 0x08
+    replace.compositeOnto(grid, preserveBackground = false)
+    assertThat(grid[0, 0].grapheme).isEqualTo("\u2808")
+
+    // Negative control 3: non-Braille incoming char is returned unchanged over an existing Braille
+    // cell.
+    assertThat(mergeBrailleChar('X', "\u28FF")).isEqualTo('X')
+  }
 }
