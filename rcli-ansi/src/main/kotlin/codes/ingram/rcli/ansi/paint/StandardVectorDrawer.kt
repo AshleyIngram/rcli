@@ -43,6 +43,29 @@ internal data class CircleTextPlacement(
  * onto [StandardPaintContext.surface]'s cell grid while honoring active clipping and paint alpha.
  */
 internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
+  fun drawTransformedRect(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    radiusX: Float,
+    radiusY: Float,
+  ) {
+    val filled = owner.paintStateStack.current.style != PaintBundle.STYLE_STROKE
+    withBrailleSession(solidInterior = filled) { session ->
+      val (xs, ys) =
+        buildRectPolygon(
+          left = left.toDouble(),
+          top = top.toDouble(),
+          right = right.toDouble(),
+          bottom = bottom.toDouble(),
+          radiusX = radiusX.toDouble(),
+          radiusY = radiusY.toDouble(),
+        )
+      session.drawPolylineAndFill(xs, ys, closed = true, filled = filled)
+    }
+  }
+
   fun drawLine(x1: Float, y1: Float, x2: Float, y2: Float) {
     if (!StandardPaintSupport.allFinite(x1, y1, x2, y2)) return
     withBrailleSession { session ->
@@ -541,7 +564,6 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
 }
 
 private const val FULL_CIRCLE_DEG = 360.0
-private const val AXIS_ALIGN_EPS = 1e-5
 private const val BRAILLE_BLANK = '\u2800'
 private const val BRAILLE_FULL = '\u28FF'
 
@@ -635,13 +657,40 @@ private class SampledArcSpec(
 private fun normalizeAngleDeg(angle: Double): Double =
   ((angle % FULL_CIRCLE_DEG) + FULL_CIRCLE_DEG) % FULL_CIRCLE_DEG
 
-private fun isScaleRelativeAxisAligned(matrix: Matrix2D): Boolean {
-  val sx = abs(matrix.m00.toDouble())
-  val sy = abs(matrix.m11.toDouble())
-  return sx > 0.0 &&
-    sy > 0.0 &&
-    abs(matrix.m01.toDouble()) <= AXIS_ALIGN_EPS * sy &&
-    abs(matrix.m10.toDouble()) <= AXIS_ALIGN_EPS * sx
+private const val ROUND_RECT_CORNER_SEGMENTS: Int = 6
+
+private fun buildRectPolygon(
+  left: Double,
+  top: Double,
+  right: Double,
+  bottom: Double,
+  radiusX: Double,
+  radiusY: Double,
+): Pair<DoubleArray, DoubleArray> {
+  val rx = min(radiusX.coerceAtLeast(0.0), (right - left) * 0.5)
+  val ry = min(radiusY.coerceAtLeast(0.0), (bottom - top) * 0.5)
+  if (rx <= 0.0 || ry <= 0.0) {
+    return doubleArrayOf(left, right, right, left) to doubleArrayOf(top, top, bottom, bottom)
+  }
+  val ptsPerCorner = ROUND_RECT_CORNER_SEGMENTS + 1
+  val xs = DoubleArray(ptsPerCorner * 4)
+  val ys = DoubleArray(ptsPerCorner * 4)
+  val centersX = doubleArrayOf(right - rx, right - rx, left + rx, left + rx)
+  val centersY = doubleArrayOf(top + ry, bottom - ry, bottom - ry, top + ry)
+  val startAngles = doubleArrayOf(-90.0, 0.0, 90.0, 180.0)
+  var idx = 0
+  for (corner in 0 until 4) {
+    val cx = centersX[corner]
+    val cy = centersY[corner]
+    val startDeg = startAngles[corner]
+    for (step in 0..ROUND_RECT_CORNER_SEGMENTS) {
+      val rad = Math.toRadians(startDeg + 90.0 * step / ROUND_RECT_CORNER_SEGMENTS)
+      xs[idx] = cx + rx * cos(rad)
+      ys[idx] = cy + ry * sin(rad)
+      idx++
+    }
+  }
+  return xs to ys
 }
 
 private fun allFiniteDoubles(vararg values: Double): Boolean {

@@ -233,6 +233,32 @@ private fun resolveTextForeground(fg: TerminalColor, bg: TerminalColor): Termina
 
 private const val CELL_SNAP_EPSILON: Double = 1e-5
 private const val MAX_CELL_SNAP_EPSILON: Double = 1e-2
+private const val AXIS_ALIGN_EPS: Double = 1e-5
+
+/**
+ * Returns `true` when [matrix] has negligible off-diagonal shear/rotation relative to its scale.
+ */
+internal fun isScaleRelativeAxisAligned(matrix: Matrix2D): Boolean {
+  val sx = abs(matrix.m00.toDouble())
+  val sy = abs(matrix.m11.toDouble())
+  return sx > 0.0 &&
+    sy > 0.0 &&
+    abs(matrix.m01.toDouble()) <= AXIS_ALIGN_EPS * sy &&
+    abs(matrix.m10.toDouble()) <= AXIS_ALIGN_EPS * sx
+}
+
+/**
+ * Returns `true` when [matrix] maps axis-aligned rectangles to screen-axis-aligned rectangles (0°,
+ * 90°, 180°, or 270° rotations plus scale/reflection, with negligible shear).
+ */
+internal fun isRectScreenAxisAligned(matrix: Matrix2D): Boolean {
+  if (isScaleRelativeAxisAligned(matrix)) return true
+  val m00 = abs(matrix.m00.toDouble())
+  val m01 = abs(matrix.m01.toDouble())
+  val m10 = abs(matrix.m10.toDouble())
+  val m11 = abs(matrix.m11.toDouble())
+  return m01 > 0.0 && m10 > 0.0 && m00 <= AXIS_ALIGN_EPS * m10 && m11 <= AXIS_ALIGN_EPS * m01
+}
 
 private fun cellSnapEpsilon(scaled: Double): Double =
   minOf(CELL_SNAP_EPSILON * maxOf(1.0, abs(scaled)), MAX_CELL_SNAP_EPSILON)
