@@ -56,8 +56,8 @@ class StandardTerminalProfileTest {
     assertThat(profile.classifiedOpcodes).isSameInstanceAs(otherProfile.classifiedOpcodes)
     val countsByLevel = profile.classifiedOpcodes.values.groupingBy { it }.eachCount()
     assertThat(countsByLevel[SupportLevel.SUPPORTED]).isEqualTo(113)
-    assertThat(countsByLevel[SupportLevel.APPROXIMATED]).isEqualTo(49)
-    assertThat(countsByLevel[SupportLevel.UNSUPPORTED]).isEqualTo(22)
+    assertThat(countsByLevel[SupportLevel.APPROXIMATED]).isEqualTo(50)
+    assertThat(countsByLevel[SupportLevel.UNSUPPORTED]).isEqualTo(21)
     for ((opcode, level) in profile.classifiedOpcodes) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(level)
     }
@@ -204,9 +204,10 @@ class StandardTerminalProfileTest {
         Operations.MATRIX_ROTATE,
         Operations.MATRIX_SKEW,
         Operations.MATRIX_FROM_PATH,
+        Operations.MODIFIER_GRAPHICS_LAYER,
       )
 
-    assertThat(expectedApproximated).hasSize(49)
+    assertThat(expectedApproximated).hasSize(50)
     for (opcode in expectedApproximated) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.APPROXIMATED)
     }
@@ -248,10 +249,9 @@ class StandardTerminalProfileTest {
         Operations.SOUND_EXPRESSION,
         Operations.PLAY_SOUND,
         Operations.HAPTIC_FEEDBACK,
-        Operations.MODIFIER_GRAPHICS_LAYER,
       )
 
-    assertThat(expectedClassifiedUnsupported).hasSize(22)
+    assertThat(expectedClassifiedUnsupported).hasSize(21)
     for (opcode in expectedClassifiedUnsupported) {
       assertThat(profile.classifiedOpcodes).containsKey(opcode)
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.UNSUPPORTED)

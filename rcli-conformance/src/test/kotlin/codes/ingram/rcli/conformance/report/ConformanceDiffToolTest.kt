@@ -377,9 +377,9 @@ class ConformanceDiffToolTest {
 
     val standardDelta = delta.profileDeltas.first { it.profileId == "standard" }
     assertThat(standardDelta.supportedDelta).isEqualTo(113)
-    assertThat(standardDelta.approximatedDelta).isEqualTo(49)
-    assertThat(standardDelta.unsupportedDelta).isEqualTo(-162)
-    assertThat(standardDelta.newlySupported).hasSize(162)
+    assertThat(standardDelta.approximatedDelta).isEqualTo(50)
+    assertThat(standardDelta.unsupportedDelta).isEqualTo(-163)
+    assertThat(standardDelta.newlySupported).hasSize(163)
     assertThat(standardDelta.newlyRegressed).isEmpty()
 
     val kittyDelta = delta.profileDeltas.first { it.profileId == "kitty" }

@@ -86,23 +86,44 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     drawSampled(bitmap, clamped, adjDst)
   }
 
+  internal fun drawBitmapDirect(
+    bitmap: DecodedBitmap,
+    dst: BitmapDestRect,
+    alpha: Float,
+    matrix: Matrix2D,
+  ) {
+    drawSampled(
+      bitmap = bitmap,
+      src = BitmapSourceRect(0, 0, bitmap.width, bitmap.height),
+      dst = dst,
+      matrix = matrix,
+      paintAlpha = alpha,
+      colorFilter = null,
+      blendMode = PaintBundle.BLEND_MODE_SRC_OVER,
+    )
+  }
+
   private fun lookupBitmap(id: Int): DecodedBitmap? {
     val bitmap = owner.resolveBitmap(id) ?: return null
     return if (bitmap.width > 0 && bitmap.height > 0) bitmap else null
   }
 
-  private fun drawSampled(bitmap: DecodedBitmap, src: BitmapSourceRect, dst: BitmapDestRect) {
-    val paint = owner.paintStateStack.current
-    if (ArgbBlending.isDst(paint.blendMode)) return
-    val paintAlpha = paint.alpha
-    val matrix = owner.matrixStack.current
+  private fun drawSampled(
+    bitmap: DecodedBitmap,
+    src: BitmapSourceRect,
+    dst: BitmapDestRect,
+    matrix: Matrix2D = owner.matrixStack.current,
+    paintAlpha: Float = owner.paintStateStack.current.alpha,
+    colorFilter: ColorFilterSpec? = owner.paintStateStack.current.colorFilter,
+    blendMode: Int = owner.paintStateStack.current.blendMode,
+  ) {
+    if (ArgbBlending.isDst(blendMode)) return
     val grid = owner.surface.grid
-    val colorFilter = paint.colorFilter
     val srcFilterOpaque =
       colorFilter != null &&
         colorFilter.mode == PaintBundle.BLEND_MODE_SRC &&
         ArgbBlending.alpha(colorFilter.color) > 0
-    val transparentActive = ArgbBlending.affectsWhenSourceTransparent(paint.blendMode)
+    val transparentActive = ArgbBlending.affectsWhenSourceTransparent(blendMode)
     val validAlpha =
       paintAlpha.isFinite() && (paintAlpha > 0f || srcFilterOpaque || transparentActive)
     val canDraw =
@@ -123,10 +144,10 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
         dst = dst,
         paintAlpha = paintAlpha.toDouble(),
         colorFilter = colorFilter,
-        blendMode = paint.blendMode,
+        blendMode = blendMode,
       )
     for (row in visible.top until visible.bottom) {
-      paintRow(grid, visible.left until visible.right, row, sampler, paint.blendMode)
+      paintRow(grid, visible.left until visible.right, row, sampler, blendMode)
     }
   }
 
