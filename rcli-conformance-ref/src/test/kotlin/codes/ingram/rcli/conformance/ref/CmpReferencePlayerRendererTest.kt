@@ -1,6 +1,7 @@
 package codes.ingram.rcli.conformance.ref
 
 import com.google.common.truth.Truth.assertThat
+import ee.schimke.composeai.rcplayer.compose.RcTypefaceLoader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -84,6 +85,32 @@ class CmpReferencePlayerRendererTest {
     assertThat(darkImg.getRGB(239, 119)).isEqualTo(CmpReferencePlayerRenderer.DARK_BG_ARGB.toInt())
     assertThat(lightImg.getRGB(239, 119))
       .isEqualTo(CmpReferencePlayerRenderer.LIGHT_BG_ARGB.toInt())
+  }
+
+  @Test
+  fun renderToPng_bundledMonoVsDefaultTypefaces_overridesTextRendering() {
+    val bytes = loadCuratedFixtureBytes("c_text.rc")
+    val bundled = CmpReferencePlayerRenderer.renderToPng(bytes, widthPx = 240, heightPx = 120)
+    val bundledRepeat =
+      CmpReferencePlayerRenderer.renderToPng(
+        bytes,
+        widthPx = 240,
+        heightPx = 120,
+        options =
+          CmpReferencePlayerRenderer.RenderOptions(
+            typefaces = CmpReferencePlayerRenderer.bundledMonoTypefaces,
+          ),
+      )
+    val systemDefault =
+      CmpReferencePlayerRenderer.renderToPng(
+        bytes,
+        widthPx = 240,
+        heightPx = 120,
+        options = CmpReferencePlayerRenderer.RenderOptions(typefaces = RcTypefaceLoader.Default),
+      )
+
+    assertThat(bundled).isEqualTo(bundledRepeat)
+    assertThat(bundled).isNotEqualTo(systemDefault)
   }
 
   @Test
