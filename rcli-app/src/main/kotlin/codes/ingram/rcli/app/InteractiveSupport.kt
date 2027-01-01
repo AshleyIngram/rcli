@@ -96,6 +96,7 @@ private fun createKittyRenderer(
         variableTextSizing = profile.capabilities.variableTextSizing,
         allowFractionalTextSizing = profile.allowFractionalTextSizing,
         tmuxPassthrough = caps.tmuxPassthrough,
+        useUnicodePlaceholders = caps.tmuxPassthrough,
       ),
     )
   return TerminalRenderer(profile, emitter)

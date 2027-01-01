@@ -90,6 +90,7 @@ internal object DemosProfileSupport {
           variableTextSizing = profile.variableTextSizing,
           allowFractionalTextSizing = profile.allowFractionalTextSizing,
           tmuxPassthrough = capabilities.tmuxPassthrough,
+          useUnicodePlaceholders = capabilities.tmuxPassthrough,
         ),
       )
     return TerminalRenderer(profile, emitter)

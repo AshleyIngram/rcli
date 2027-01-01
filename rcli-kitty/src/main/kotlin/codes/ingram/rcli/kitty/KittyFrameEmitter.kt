@@ -28,6 +28,7 @@ data class KittyFrameEmitterConfig(
   val variableTextSizing: Boolean = true,
   val allowFractionalTextSizing: Boolean = true,
   val tmuxPassthrough: Boolean = false,
+  val useUnicodePlaceholders: Boolean = false,
 ) {
   init {
     require(originCol >= 0) { "originCol must be >= 0, was $originCol" }
@@ -37,12 +38,12 @@ data class KittyFrameEmitterConfig(
 
 /**
  * Kitty Hybrid [TerminalFrameEmitter] integrating ANSI/OSC 66 cell diff emission, Kitty Graphics
- * Protocol (`APC G`) layer diffing via [KittyGraphicsEncoder], explicit cursor positioning, and
- * Mode 2026 synchronized output framing (`CSI ? 2026 h` / `CSI ? 2026 l`).
+ * Protocol (`APC G`) layer diffing via [KittyGraphicsEncoder] (direct `C=1` or `U=1` Unicode
+ * placeholders), explicit cursor positioning, and Mode 2026 synchronized output framing.
  */
 class KittyFrameEmitter(
   val config: KittyFrameEmitterConfig = KittyFrameEmitterConfig(),
-  private val graphicsEncoder: KittyGraphicsEncoder =
+  internal val graphicsEncoder: KittyGraphicsEncoder =
     KittyGraphicsEncoder(tmuxPassthrough = config.tmuxPassthrough),
 ) : TerminalFrameEmitter {
   constructor(
@@ -65,7 +66,7 @@ class KittyFrameEmitter(
     graphicsEncoder,
   )
 
-  private val ansiEmitter =
+  internal val ansiEmitter =
     AnsiDiffEmitter(
       config.ansiLevel,
       config.originCol,
@@ -73,8 +74,9 @@ class KittyFrameEmitter(
       config.inlineMode,
       config.extendedUnderlines,
     )
+  internal val placeholderEmitter = KittyPlaceholderEmitter()
 
-  private data class LayerSyncKey(
+  internal data class LayerSyncKey(
     val id: Int,
     val zIndex: Int,
     val bounds: CellRect,
@@ -83,11 +85,12 @@ class KittyFrameEmitter(
     val contentHash: Long,
   )
 
-  private var lastEmittedLayerKeys: List<LayerSyncKey>? = null
-  private var wasReset: Boolean = false
+  internal var lastEmittedLayerKeys: List<LayerSyncKey>? = null
+  internal var wasReset: Boolean = false
   private var cursorHidden: Boolean = false
 
   override fun emitFull(frame: TerminalFrame): String {
+    if (config.useUnicodePlaceholders) return emitFullWithPlaceholders(frame)
     val cellSeq = emitFullCells(frame.grid)
     val graphicsSeq = emitFullGraphics(frame)
     val hasBody = cellSeq.isNotEmpty() || graphicsSeq.isNotEmpty()
@@ -106,6 +109,7 @@ class KittyFrameEmitter(
       if (previous?.cursor?.visible == false) cursorHidden = true
       return emitFull(current)
     }
+    if (config.useUnicodePlaceholders) return emitDiffWithPlaceholders(previous, current)
     val cellSeq = emitDiffCells(previous.grid, current.grid)
     val graphicsSeq = emitDiffGraphics(previous, current)
     val hasBody = cellSeq.isNotEmpty() || graphicsSeq.isNotEmpty()
@@ -121,6 +125,7 @@ class KittyFrameEmitter(
     lastEmittedLayerKeys = null
     wasReset = true
     cursorHidden = false
+    placeholderEmitter.reset()
     return graphicsEncoder.reset() + cursorSeq
   }
 
@@ -208,7 +213,7 @@ class KittyFrameEmitter(
     }
   }
 
-  private fun appendInlinePosition(sb: StringBuilder, rows: Int, row: Int, col: Int) {
+  internal fun appendInlinePosition(sb: StringBuilder, rows: Int, row: Int, col: Int) {
     sb.append(DECRC)
     val up = (rows - 1) - row.coerceIn(0, rows - 1)
     if (up > 0) sb.append(CSI).append(up).append('A')
@@ -217,7 +222,7 @@ class KittyFrameEmitter(
     if (right > 0L) sb.append(CSI).append(right).append('C')
   }
 
-  private fun layerKeys(layers: List<GraphicsLayer>): List<LayerSyncKey> =
+  internal fun layerKeys(layers: List<GraphicsLayer>): List<LayerSyncKey> =
     layers
       .map {
         LayerSyncKey(
@@ -242,7 +247,7 @@ class KittyFrameEmitter(
     return if (config.synchronizedOutput) "$BSU$body$ESU" else body
   }
 
-  private fun emitCursor(
+  internal fun emitCursor(
     previous: TerminalFrame?,
     current: TerminalFrame,
     isFull: Boolean,
@@ -286,7 +291,7 @@ class KittyFrameEmitter(
     }
   }
 
-  private fun emitFullCells(snapshot: CellGridSnapshot): String {
+  internal fun emitFullCells(snapshot: CellGridSnapshot): String {
     if (!config.variableTextSizing) return ansiEmitter.emitFull(snapshot)
     val covered = buildScaledFootprintOrNull(snapshot) ?: return ansiEmitter.emitFull(snapshot)
     val writer = Osc66CellWriter(snapshot.columns, snapshot.rows, isDiff = false)
@@ -313,7 +318,7 @@ class KittyFrameEmitter(
     }
   }
 
-  private fun emitDiffCells(previous: CellGridSnapshot, current: CellGridSnapshot): String {
+  internal fun emitDiffCells(previous: CellGridSnapshot, current: CellGridSnapshot): String {
     if (!config.variableTextSizing) return ansiEmitter.emitDiff(previous, current)
     val prevCovered = buildScaledFootprintOrNull(previous)
     val currCovered = buildScaledFootprintOrNull(current)
@@ -585,7 +590,7 @@ class KittyFrameEmitter(
   }
 }
 
-private fun formatCellSgr(cell: Cell, level: AnsiLevel, extendedUnderlines: Boolean): String {
+internal fun formatCellSgr(cell: Cell, level: AnsiLevel, extendedUnderlines: Boolean): String {
   val fg = AnsiColorQuantizer.quantize(cell.fg, level)
   val bg = AnsiColorQuantizer.quantize(cell.bg, level)
   val a = cell.attrs
@@ -622,18 +627,18 @@ private fun underlineSgrParam(style: UnderlineStyle): String =
     UnderlineStyle.DASHED -> "4:5"
   }
 
-private fun CellGridSnapshot.isZeroSized(): Boolean = columns == 0 || rows == 0
+internal fun CellGridSnapshot.isZeroSized(): Boolean = columns == 0 || rows == 0
 
 private fun sameStyle(prev: Cell, curr: Cell): Boolean =
   prev.fg == curr.fg && prev.bg == curr.bg && prev.attrs == curr.attrs
 
-private fun hasWideLeader(snapshot: CellGridSnapshot, col: Int, row: Int): Boolean =
+internal fun hasWideLeader(snapshot: CellGridSnapshot, col: Int, row: Int): Boolean =
   col > 0 && snapshot[col - 1, row].let { !it.isContinuation && it.displayWidth == 2 }
 
 private fun effectiveWidth(cell: Cell, col: Int, cols: Int): Int =
   if (cell.isContinuation || (cell.displayWidth == 2 && col + 1 >= cols)) 1 else cell.displayWidth
 
-private fun resolvedText(cell: Cell, col: Int, cols: Int): String {
+internal fun resolvedText(cell: Cell, col: Int, cols: Int): String {
   if (cell.isContinuation || (cell.displayWidth == 2 && col + 1 >= cols)) return " "
   var i = 0
   while (i < cell.grapheme.length) {
