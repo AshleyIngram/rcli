@@ -22,6 +22,7 @@ import org.jetbrains.skia.Matrix33
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.RRect
 import org.jetbrains.skia.Rect
+import org.jetbrains.skia.Shader
 import org.jetbrains.skia.Surface
 
 /** Half-open integer pixel rectangle `[left, right) x [top, bottom)`. */
@@ -152,6 +153,7 @@ private constructor(
   val paths: SkikoPathRegistry,
   private val ownsPaths: Boolean,
   internal val bitmapResolver: (Int) -> DecodedBitmap?,
+  internal val shaderResolver: (Int) -> Shader?,
 ) : AutoCloseable {
   private val rootSurface: Surface
   private val graphicsLayerStack: ArrayDeque<GraphicsLayerFrame> = ArrayDeque()
@@ -182,20 +184,46 @@ private constructor(
   private val rootSaveOffset: Int
     get() = if (graphicsLayerStack.isEmpty()) 1 else 0
 
-  /** Creates a backend owning a dedicated [SkikoPathRegistry]. */
+  /**
+   * Creates a backend owning a dedicated [SkikoPathRegistry].
+   *
+   * When provided, [shaderResolver] must return a freshly allocated [Shader] per call; the backend
+   * closes the returned [Shader] at the end of each draw operation.
+   */
   constructor(
     width: Int,
     height: Int,
     bitmapResolver: (Int) -> DecodedBitmap? = { null },
-  ) : this(width, height, SkikoPathRegistry(), ownsPaths = true, bitmapResolver = bitmapResolver)
+    shaderResolver: (Int) -> Shader? = { null },
+  ) : this(
+    width = width,
+    height = height,
+    paths = SkikoPathRegistry(),
+    ownsPaths = true,
+    bitmapResolver = bitmapResolver,
+    shaderResolver = shaderResolver,
+  )
 
-  /** Creates a backend sharing an externally managed [sharedPaths] registry. */
+  /**
+   * Creates a backend sharing an externally managed [sharedPaths] registry.
+   *
+   * When provided, [shaderResolver] must return a freshly allocated [Shader] per call; the backend
+   * closes the returned [Shader] at the end of each draw operation.
+   */
   constructor(
     width: Int,
     height: Int,
     sharedPaths: SkikoPathRegistry,
     bitmapResolver: (Int) -> DecodedBitmap? = { null },
-  ) : this(width, height, sharedPaths, ownsPaths = false, bitmapResolver = bitmapResolver)
+    shaderResolver: (Int) -> Shader? = { null },
+  ) : this(
+    width = width,
+    height = height,
+    paths = sharedPaths,
+    ownsPaths = false,
+    bitmapResolver = bitmapResolver,
+    shaderResolver = shaderResolver,
+  )
 
   init {
     require(width in 1..MAX_SURFACE_DIMENSION) {

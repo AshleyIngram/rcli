@@ -106,20 +106,20 @@ class SchemaAuditTest {
     assertThat(result.countsBySupportLevel)
       .containsExactly(
         SupportLevel.SUPPORTED,
-        164,
+        165,
         SupportLevel.APPROXIMATED,
         3,
         SupportLevel.UNSUPPORTED,
-        17,
+        16,
       )
     assertThat(result.schemaCountsBySupportLevel)
       .containsExactly(
         SupportLevel.SUPPORTED,
-        164,
+        165,
         SupportLevel.APPROXIMATED,
         3,
         SupportLevel.UNSUPPORTED,
-        7,
+        6,
       )
 
     for (unregistered in listOf(-1, 255, 9999)) {
@@ -129,8 +129,8 @@ class SchemaAuditTest {
     val summary = result.formatSummary()
     assertThat(summary).contains("[PASS]")
     assertThat(summary).contains("profile='kitty'")
-    assertThat(summary).contains("runtimeCounts=(164/3/17)")
-    assertThat(summary).contains("schemaCounts=(164/3/7)")
+    assertThat(summary).contains("runtimeCounts=(165/3/16)")
+    assertThat(summary).contains("schemaCounts=(165/3/6)")
   }
 
   @Test
@@ -157,9 +157,9 @@ class SchemaAuditTest {
             )
           assertThat(result.passed).isTrue()
           assertThat(result.classifiedOpcodeCount).isEqualTo(184)
-          assertThat(result.countsBySupportLevel[SupportLevel.SUPPORTED]).isEqualTo(164)
+          assertThat(result.countsBySupportLevel[SupportLevel.SUPPORTED]).isEqualTo(165)
           assertThat(result.countsBySupportLevel[SupportLevel.APPROXIMATED]).isEqualTo(3)
-          assertThat(result.countsBySupportLevel[SupportLevel.UNSUPPORTED]).isEqualTo(17)
+          assertThat(result.countsBySupportLevel[SupportLevel.UNSUPPORTED]).isEqualTo(16)
         }
       }
     }
