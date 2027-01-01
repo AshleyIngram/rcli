@@ -21,6 +21,19 @@ data class VirtualPlacement(
   val apcSequence: String,
 )
 
+internal data class ResolvedVirtualPlacement(
+  val layerId: Int,
+  val imageId: Int,
+  val placementId: Int,
+  val bounds: CellRect,
+  val zIndex: Int,
+)
+
+internal data class VirtualLayerBatch(
+  val apcSequence: String,
+  val placements: List<ResolvedVirtualPlacement>,
+)
+
 /**
  * Stateful Kitty Graphics Protocol (`APC G`) encoder supporting RFC 1950 zlib compression (`o=z`),
  * 4096-byte Base64 chunking, quiet mode (`q=2`), content-addressed LRU caching, z-indexed direct
@@ -33,11 +46,11 @@ class KittyGraphicsEncoder(
   val quietLevel: Int = DEFAULT_QUIET_LEVEL,
   val tmuxPassthrough: Boolean = false,
 ) {
-  private data class CacheKey(val contentHash: Long, val pixelWidth: Int, val pixelHeight: Int)
+  internal data class CacheKey(val contentHash: Long, val pixelWidth: Int, val pixelHeight: Int)
 
-  private data class CacheEntry(val imageId: Int, val byteSize: Long)
+  internal data class CacheEntry(val imageId: Int, val byteSize: Long)
 
-  private data class ActivePlacement(
+  internal data class ActivePlacement(
     val cacheKey: CacheKey,
     val imageId: Int,
     val placementId: Int,
@@ -48,10 +61,10 @@ class KittyGraphicsEncoder(
     val ephemeral: Boolean,
   )
 
-  private val cache = LinkedHashMap<CacheKey, CacheEntry>(16, 0.75f, true)
-  private val activePlacements = LinkedHashMap<Int, ActivePlacement>()
+  internal val cache = LinkedHashMap<CacheKey, CacheEntry>(16, 0.75f, true)
+  internal val activePlacements = LinkedHashMap<Int, ActivePlacement>()
   private val ephemeralVirtualImageIds = LinkedHashSet<Int>()
-  private var totalCachedBytes: Long = 0L
+  internal var totalCachedBytes: Long = 0L
   private var nextImageId: Int = 1
   private var nextPlacementId: Int = 1
 
@@ -383,7 +396,7 @@ class KittyGraphicsEncoder(
     )
   }
 
-  private fun evictUnpinnedEntries(sb: StringBuilder, pinnedImageIds: Set<Int>) {
+  internal fun evictUnpinnedEntries(sb: StringBuilder, pinnedImageIds: Set<Int>) {
     if (cache.size <= maxCacheEntries && totalCachedBytes <= maxCacheBytes) {
       return
     }
@@ -400,7 +413,7 @@ class KittyGraphicsEncoder(
     }
   }
 
-  private fun activePinnedIds(): MutableSet<Int> {
+  internal fun activePinnedIds(): MutableSet<Int> {
     val pinned = HashSet<Int>(activePlacements.size)
     for (placement in activePlacements.values) {
       if (!placement.ephemeral) {
@@ -410,7 +423,7 @@ class KittyGraphicsEncoder(
     return pinned
   }
 
-  private fun validateFrameInputs(layers: List<GraphicsLayer>, offsetCol: Int, offsetRow: Int) {
+  internal fun validateFrameInputs(layers: List<GraphicsLayer>, offsetCol: Int, offsetRow: Int) {
     require(offsetCol >= 0) { "offsetCol must be >= 0, was $offsetCol" }
     require(offsetRow >= 0) { "offsetRow must be >= 0, was $offsetRow" }
     val seenIds = HashSet<Int>(layers.size)
@@ -433,19 +446,19 @@ class KittyGraphicsEncoder(
       existing.offsetRow == offsetRow
   }
 
-  private fun encodePayload(rgbaPixels: ByteArray): String {
+  internal fun encodePayload(rgbaPixels: ByteArray): String {
     val wireBytes = if (compress) compressZlib(rgbaPixels) else rgbaPixels
     return Base64.getEncoder().encodeToString(wireBytes)
   }
 
-  private fun compressionSuffix(): String = if (compress) ",o=z" else ""
+  internal fun compressionSuffix(): String = if (compress) ",o=z" else ""
 
-  private fun formatApc(body: String): String {
+  internal fun formatApc(body: String): String {
     val raw = "$APC_PREFIX$body$ST"
     return if (tmuxPassthrough) TmuxPassthrough.wrap(raw) else raw
   }
 
-  private fun quietSuffix(): String = if (quietLevel > 0) ",q=$quietLevel" else ""
+  internal fun quietSuffix(): String = if (quietLevel > 0) ",q=$quietLevel" else ""
 
   internal fun setNextIdsForTesting(
     nextImageId: Int = this.nextImageId,
@@ -460,7 +473,7 @@ class KittyGraphicsEncoder(
     this.nextPlacementId = nextPlacementId
   }
 
-  private fun allocateImageId(): Int {
+  internal fun allocateImageId(): Int {
     val liveCount =
       cache.size.toLong() + activePlacements.size.toLong() + ephemeralVirtualImageIds.size.toLong()
     val maxAttempts = minOf(liveCount + 1L, Int.MAX_VALUE.toLong()).toInt()
@@ -479,7 +492,7 @@ class KittyGraphicsEncoder(
       cache.values.any { it.imageId == imageId } ||
       activePlacements.values.any { it.imageId == imageId }
 
-  private fun allocatePlacementId(): Int {
+  internal fun allocatePlacementId(): Int {
     val maxId = KittyUnicodePlaceholders.MAX_24_BIT_ID
     val maxAttempts = minOf(activePlacements.size + 1, maxId)
     repeat(maxAttempts) {
