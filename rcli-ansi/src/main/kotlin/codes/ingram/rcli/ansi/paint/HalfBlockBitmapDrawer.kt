@@ -93,6 +93,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
 
   private fun drawSampled(bitmap: DecodedBitmap, src: BitmapSourceRect, dst: BitmapDestRect) {
     val paint = owner.paintStateStack.current
+    if (ArgbBlending.isDst(paint.blendMode)) return
     val paintAlpha = paint.alpha
     val matrix = owner.matrixStack.current
     val grid = owner.surface.grid
@@ -101,7 +102,9 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
       colorFilter != null &&
         colorFilter.mode == PaintBundle.BLEND_MODE_SRC &&
         ArgbBlending.alpha(colorFilter.color) > 0
-    val validAlpha = paintAlpha.isFinite() && (paintAlpha > 0f || srcFilterOpaque)
+    val transparentActive = ArgbBlending.affectsWhenSourceTransparent(paint.blendMode)
+    val validAlpha =
+      paintAlpha.isFinite() && (paintAlpha > 0f || srcFilterOpaque || transparentActive)
     val canDraw =
       validAlpha &&
         !StandardPaintSupport.isSingular(matrix) &&
@@ -112,9 +115,18 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     val visible = destCells.intersect(grid.currentClip)
     if (visible.isEmpty) return
 
-    val sampler = InverseBitmapSampler(matrix, bitmap, src, dst, paintAlpha.toDouble(), colorFilter)
+    val sampler =
+      InverseBitmapSampler(
+        matrix = matrix,
+        bitmap = bitmap,
+        src = src,
+        dst = dst,
+        paintAlpha = paintAlpha.toDouble(),
+        colorFilter = colorFilter,
+        blendMode = paint.blendMode,
+      )
     for (row in visible.top until visible.bottom) {
-      paintRow(grid, visible.left until visible.right, row, sampler)
+      paintRow(grid, visible.left until visible.right, row, sampler, paint.blendMode)
     }
   }
 
@@ -165,6 +177,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     colRange: IntRange,
     row: Int,
     sampler: InverseBitmapSampler,
+    blendMode: Int,
   ) {
     val cellW = owner.metrics.cellPixelWidth.toDouble()
     val cellH = owner.metrics.cellPixelHeight.toDouble()
@@ -194,7 +207,9 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
         savedContCol = col + 1
         savedContBg = grid[col + 1, row].bg
       }
-      composeHalfBlockCell(topSample, botSample, baseTop, baseBot)?.let { grid[col, row] = it }
+      composeHalfBlockCell(topSample, botSample, baseTop, baseBot, blendMode)?.let {
+        grid[col, row] = it
+      }
     }
   }
 
@@ -203,43 +218,30 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     botSample: AlphaSample?,
     baseTop: TerminalColor,
     baseBot: TerminalColor,
+    blendMode: Int,
   ): Cell? {
-    val topRgb = topSample?.let { blendOver(it, baseTop) }
-    val botRgb = botSample?.let { blendOver(it, baseBot) }
+    if (topSample == null && botSample == null) return null
+    val topColor = topSample?.let { blendSample(it, baseTop, blendMode) } ?: baseTop
+    val botColor = botSample?.let { blendSample(it, baseBot, blendMode) } ?: baseBot
     return when {
-      topRgb != null && botRgb != null ->
-        if (topRgb == botRgb) {
-          Cell(grapheme = " ", fg = TerminalColor.Default, bg = topRgb)
-        } else {
-          Cell(grapheme = UPPER_HALF_BLOCK, fg = topRgb, bg = botRgb)
-        }
-      topRgb != null -> Cell(grapheme = UPPER_HALF_BLOCK, fg = topRgb, bg = baseBot)
-      botRgb != null -> Cell(grapheme = LOWER_HALF_BLOCK, fg = botRgb, bg = baseTop)
-      else -> null
+      topColor == botColor -> Cell(grapheme = " ", fg = TerminalColor.Default, bg = topColor)
+      topColor == TerminalColor.Default ->
+        Cell(grapheme = LOWER_HALF_BLOCK, fg = botColor, bg = topColor)
+      botColor == TerminalColor.Default ->
+        Cell(grapheme = UPPER_HALF_BLOCK, fg = topColor, bg = botColor)
+      topSample == null -> Cell(grapheme = LOWER_HALF_BLOCK, fg = botColor, bg = topColor)
+      else -> Cell(grapheme = UPPER_HALF_BLOCK, fg = topColor, bg = botColor)
     }
   }
 
-  private fun blendOver(sample: AlphaSample, dst: TerminalColor): TerminalColor.Rgb {
-    val sr = (sample.rgb ushr 16) and CHANNEL_MASK
-    val sg = (sample.rgb ushr 8) and CHANNEL_MASK
-    val sb = sample.rgb and CHANNEL_MASK
-    if (sample.alpha == CHANNEL_MASK) {
-      return TerminalColor.Rgb(OPAQUE_ALPHA or sample.rgb)
-    }
-    val dstRgb = dst as? TerminalColor.Rgb ?: owner.activeDefaultBackdrop
-    val dr = dstRgb?.red ?: 0
-    val dg = dstRgb?.green ?: 0
-    val db = dstRgb?.blue ?: 0
-    val a = sample.alpha / 255.0
-    val invA = 1.0 - a
-    val r = (sr * a + dr * invA).roundToInt().coerceIn(0, CHANNEL_MASK)
-    val g = (sg * a + dg * invA).roundToInt().coerceIn(0, CHANNEL_MASK)
-    val b = (sb * a + db * invA).roundToInt().coerceIn(0, CHANNEL_MASK)
-    return TerminalColor.Rgb(OPAQUE_ALPHA or (r shl 16) or (g shl 8) or b)
+  private fun blendSample(sample: AlphaSample, dst: TerminalColor, blendMode: Int): TerminalColor {
+    val sampled = TerminalColor.Rgb((sample.alpha shl ALPHA_SHIFT) or sample.rgb)
+    return blendWithMode(sampled, dst, blendMode, owner.activeDefaultBackdrop)
   }
 
   private class AlphaSample(val rgb: Int, val alpha: Int)
 
+  @Suppress("LongParameterList")
   private class InverseBitmapSampler(
     matrix: Matrix2D,
     private val bitmap: DecodedBitmap,
@@ -247,6 +249,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     private val dst: BitmapDestRect,
     private val paintAlpha: Double,
     private val colorFilter: ColorFilterSpec?,
+    blendMode: Int,
   ) {
     private val m00 = matrix.m00.toDouble()
     private val m01 = matrix.m01.toDouble()
@@ -259,6 +262,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     private val dstHeight = dst.bottom - dst.top
     private val srcWidth = (src.right - src.left).toDouble()
     private val srcHeight = (src.bottom - src.top).toDouble()
+    private val transparentActive = ArgbBlending.affectsWhenSourceTransparent(blendMode)
 
     fun sample(wx: Double, wy: Double): AlphaSample? {
       val tx = wx - m02
@@ -277,7 +281,11 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
       val modulatedArgb = (modulatedAlpha shl ALPHA_SHIFT) or (rawArgb and RGB_MASK)
       val filteredArgb = colorFilter?.let { ArgbBlending.tint(modulatedArgb, it) } ?: modulatedArgb
       val effAlpha = ArgbBlending.alpha(filteredArgb)
-      return if (effAlpha == 0) null else AlphaSample(filteredArgb and RGB_MASK, effAlpha)
+      return when {
+        effAlpha > 0 -> AlphaSample(filteredArgb and RGB_MASK, effAlpha)
+        transparentActive -> AlphaSample(0, 0)
+        else -> null
+      }
     }
   }
 
@@ -287,7 +295,6 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     const val ALPHA_SHIFT = 24
     const val CHANNEL_MASK = 0xFF
     const val RGB_MASK = 0x00FFFFFF
-    const val OPAQUE_ALPHA = 0xFF000000.toInt()
   }
 }
 

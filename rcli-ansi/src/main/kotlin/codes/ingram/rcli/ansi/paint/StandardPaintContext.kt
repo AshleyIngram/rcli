@@ -291,6 +291,7 @@ class StandardPaintContext(
         fg = fg,
         attrs = StandardPaintSupport.resolveTextAttrs(paintStateStack.current),
         defaultBackdrop = activeDefaultBackdrop,
+        blendMode = paintStateStack.current.blendMode,
       )
     }
   }
@@ -364,6 +365,7 @@ class StandardPaintContext(
             fg = fg,
             attrs = attrs,
             defaultBackdrop = activeDefaultBackdrop,
+            blendMode = paint.blendMode,
           )
         }
       }
@@ -378,6 +380,8 @@ class StandardPaintContext(
     radiusX: Float = 0f,
     radiusY: Float = 0f,
   ) {
+    val paint = paintStateStack.current
+    if (ArgbBlending.isDst(paint.blendMode)) return
     if (
       !StandardPaintSupport.allFinite(left, top, right, bottom) || left == right || top == bottom
     ) {
@@ -392,7 +396,6 @@ class StandardPaintContext(
       return
     }
     val rounded = radiusX > 0f && radiusY > 0f
-    val paint = paintStateStack.current
     val cellRect =
       StandardPaintSupport.mapRectToCellRect(
         matrix = matrixStack.current,
@@ -407,29 +410,43 @@ class StandardPaintContext(
     when (paint.style) {
       PaintBundle.STYLE_STROKE -> {
         StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
-          BoxDrawingPainter.drawBorder(
-            grid = surface.grid,
-            rect = cellRect,
-            style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
-            fg = color,
-            bg = null,
-          )
+          drawBorderWithBlendMode(cellRect, color, paint, rounded)
         }
       }
       PaintBundle.STYLE_FILL_AND_STROKE -> {
         fillAxisAlignedRect(cellRect, paint)
         StandardPaintSupport.resolveEffectiveColor(paint)?.let { borderColor ->
-          BoxDrawingPainter.drawBorder(
-            grid = surface.grid,
-            rect = cellRect,
-            style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
-            fg = borderColor,
-            bg = null,
-          )
+          drawBorderWithBlendMode(cellRect, borderColor, paint, rounded)
         }
       }
       else -> fillAxisAlignedRect(cellRect, paint)
     }
+  }
+
+  private fun drawBorderWithBlendMode(
+    cellRect: CellRect,
+    color: TerminalColor.Rgb,
+    paint: PaintState,
+    rounded: Boolean,
+  ) {
+    if (ArgbBlending.isSrcOver(paint.blendMode)) {
+      BoxDrawingPainter.drawBorder(
+        grid = surface.grid,
+        rect = cellRect,
+        style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
+        fg = color,
+        bg = null,
+      )
+      return
+    }
+    drawNonSrcOverBorder(
+      grid = surface.grid,
+      rect = cellRect,
+      color = color,
+      blendMode = paint.blendMode,
+      style = StandardPaintSupport.resolveBorderStyle(paint, rounded),
+      defaultBackdrop = activeDefaultBackdrop,
+    )
   }
 
   internal fun resolveBitmap(id: Int): DecodedBitmap? =
@@ -442,7 +459,7 @@ class StandardPaintContext(
       texture != null -> fillTexture(cellRect, paint, texture)
       else ->
         StandardPaintSupport.resolveEffectiveColor(paint)?.let { color ->
-          fillBlended(cellRect, color)
+          fillBlended(cellRect, color, paint.blendMode)
         }
     }
   }
@@ -497,21 +514,25 @@ class StandardPaintContext(
             localX = inverse.mapLocalX(wx, wy),
             localY = inverse.mapLocalY(wx, wy),
           ) ?: return@forEachIndexed
-        val bg = blendOverBackdrop(sampled, backdrop, activeDefaultBackdrop)
+        val bg = blendWithMode(sampled, backdrop, paint.blendMode, activeDefaultBackdrop)
         grid[col, row] = Cell(grapheme = " ", bg = bg)
       }
     }
   }
 
   /**
-   * Fills [rect] with [color], showing a translucent one over the background already in each cell.
-   * A cell still on the terminal's own background blends over [activeDefaultBackdrop] when known,
-   * or takes [color] as-is when [activeDefaultBackdrop] is `null`.
+   * Fills [rect] with [color] composited via [blendMode] over each cell's existing background. A
+   * cell still on the terminal's own background blends over [activeDefaultBackdrop] when known, or
+   * takes [color] as-is when [activeDefaultBackdrop] is `null`.
    */
-  private fun fillBlended(rect: CellRect, color: TerminalColor.Rgb) {
+  private fun fillBlended(rect: CellRect, color: TerminalColor.Rgb, blendMode: Int) {
     val grid = surface.grid
-    if (ArgbBlending.isOpaque(color.argb)) {
+    if (ArgbBlending.isSrcOver(blendMode) && ArgbBlending.isOpaque(color.argb)) {
       BoxDrawingPainter.fillRect(grid = grid, rect = rect, bg = color)
+      return
+    }
+    if (blendMode == PaintBundle.BLEND_MODE_CLEAR) {
+      BoxDrawingPainter.fillRect(grid = grid, rect = rect, bg = TerminalColor.Default)
       return
     }
     val visible = rect.intersect(grid.currentClip)
@@ -519,7 +540,7 @@ class StandardPaintContext(
       // Read first: writing over half of a wide character also resets the other half.
       val backdrops = List(visible.width) { grid[visible.left + it, row].bg }
       backdrops.forEachIndexed { offset, backdrop ->
-        val bg = blendOverBackdrop(color, backdrop, activeDefaultBackdrop)
+        val bg = blendWithMode(color, backdrop, blendMode, activeDefaultBackdrop)
         grid[visible.left + offset, row] = Cell(grapheme = " ", bg = bg)
       }
     }

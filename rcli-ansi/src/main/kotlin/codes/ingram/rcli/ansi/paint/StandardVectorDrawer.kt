@@ -235,6 +235,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       fg = fg,
       attrs = StandardPaintSupport.resolveTextAttrs(owner.paintStateStack.current),
       defaultBackdrop = owner.activeDefaultBackdrop,
+      blendMode = owner.paintStateStack.current.blendMode,
     )
   }
 
@@ -393,6 +394,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       return
     }
     val paint = owner.paintStateStack.current
+    if (ArgbBlending.isDst(paint.blendMode)) return
     val texture = TextureShaderSampler.resolve(paint, owner::resolveBitmap)
     val hasShader = paint.gradient != null || texture != null
     val solidColor =
@@ -408,7 +410,12 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       )
     val effectiveSolidInterior = solidInterior || strokeRadii != null
     val canvas = BrailleCanvas(clip.width, clip.height)
-    val sessionColor = solidColor ?: TerminalColor.Rgb(OPAQUE_BLACK)
+    val sessionColor =
+      if (solidColor != null && ArgbBlending.alpha(solidColor.argb) > 0) {
+        solidColor
+      } else {
+        TerminalColor.Rgb(OPAQUE_BLACK)
+      }
     val session = BrailleSession(canvas, clip, matrix, owner.metrics, sessionColor, strokeRadii)
     block(session)
     compositeVectorSession(
@@ -623,8 +630,11 @@ private fun compositeVectorSession(
 ) {
   val solidColor = style.solidColor
   val hasShader = style.paint.gradient != null || style.texture != null
-  val isTranslucentSolid = solidColor != null && !ArgbBlending.isOpaque(solidColor.argb)
-  if (hasShader || style.solidInterior || isTranslucentSolid) {
+  val needsCustomComposite = hasShader || style.solidInterior
+  val needsBlend =
+    (solidColor != null && !ArgbBlending.isOpaque(solidColor.argb)) ||
+      !ArgbBlending.isSrcOver(style.paint.blendMode)
+  if (needsCustomComposite || needsBlend) {
     compositeVectorBraille(canvas, grid, clip, matrix, metrics, style)
   } else if (solidColor != null) {
     canvas.compositeOnto(
@@ -706,23 +716,27 @@ private fun resolveVectorCell(
     sampled = sampled,
     backdrop = existing.bg,
     existingGrapheme = existing.grapheme,
-    solidInterior = style.solidInterior,
-    defaultBackdrop = style.defaultBackdrop,
+    style = style,
   )
 }
 
-@Suppress("LongParameterList")
 private fun buildVectorCell(
   ch: Char,
   sampled: TerminalColor.Rgb,
   backdrop: TerminalColor,
   existingGrapheme: String,
-  solidInterior: Boolean,
-  defaultBackdrop: TerminalColor.Rgb?,
+  style: VectorCompositeStyle,
 ): Cell {
-  val resolved = blendOverBackdrop(sampled, backdrop, defaultBackdrop)
-  return if (solidInterior && ch == BRAILLE_FULL) {
-    Cell(grapheme = " ", fg = TerminalColor.Default, bg = resolved)
+  val resolved = blendWithMode(sampled, backdrop, style.paint.blendMode, style.defaultBackdrop)
+  if (style.solidInterior && ch == BRAILLE_FULL) {
+    return Cell(grapheme = " ", fg = TerminalColor.Default, bg = resolved)
+  }
+  return if (resolved == TerminalColor.Default) {
+    Cell(
+      grapheme = ch.toString(),
+      fg = style.defaultBackdrop ?: TerminalColor.Default,
+      bg = backdrop,
+    )
   } else {
     Cell(grapheme = mergeBrailleChar(ch, existingGrapheme).toString(), fg = resolved, bg = backdrop)
   }
