@@ -9,11 +9,18 @@ import codes.ingram.rcli.demos.catalog.DemoCatalog
 import codes.ingram.rcli.demos.pack.AMBER
 import codes.ingram.rcli.demos.pack.BG_CANVAS
 import codes.ingram.rcli.demos.pack.BG_CARD
+import codes.ingram.rcli.demos.pack.BLEND_CLEAR_ID
+import codes.ingram.rcli.demos.pack.BLEND_DST_OUT_ID
+import codes.ingram.rcli.demos.pack.BLEND_PLUS_ID
+import codes.ingram.rcli.demos.pack.BLEND_SRC_OVER_ID
 import codes.ingram.rcli.demos.pack.BitmapsDemos
+import codes.ingram.rcli.demos.pack.CLIP_PATH_CANVAS_ID
 import codes.ingram.rcli.demos.pack.CYAN
 import codes.ingram.rcli.demos.pack.CanvasDemos
 import codes.ingram.rcli.demos.pack.EMERALD
+import codes.ingram.rcli.demos.pack.LAYER_CARD_BG
 import codes.ingram.rcli.demos.pack.ROSE
+import codes.ingram.rcli.demos.pack.ROTATED_LAYER_BOX_ID
 import codes.ingram.rcli.demos.pack.VIOLET
 import codes.ingram.rcli.demos.pack.encodeArgbPng
 import com.google.common.truth.Truth.assertThat
@@ -280,6 +287,67 @@ class CanvasAndBitmapsDemoTest {
       checkNotNull(grid.findTextPosition("Translucent Overlays"))
     assertThat(grid[overlayTitleCol, overlayTitleRow].fg).isEqualTo(rgb(EMERALD))
     assertThat(shaderColors(overlayCells).size).isAtLeast(4)
+  }
+
+  @Test
+  fun blendModesDemo_standardProfile_rendersDistinctCompositedOutputs() {
+    val bytes = DemoCatalog.default.findDemoById("canvas-blend-modes")!!.buildDocument()
+    val rendered = renderDemo(bytes)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isFalse()
+
+    val grid = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val srcOver =
+      cardCanvasCells(grid, "SRC_OVER", nodes.getValue(BLEND_SRC_OVER_ID)).map { it.third }
+    val plus = cardCanvasCells(grid, "PLUS", nodes.getValue(BLEND_PLUS_ID)).map { it.third }
+    val dstOut = cardCanvasCells(grid, "DST_OUT", nodes.getValue(BLEND_DST_OUT_ID)).map { it.third }
+    val clear = cardCanvasCells(grid, "CLEAR", nodes.getValue(BLEND_CLEAR_ID)).map { it.third }
+
+    // All 4 Porter-Duff modes produce pairwise-distinct cell grids over the same geometry.
+    assertThat(setOf(srcOver, plus, dstOut, clear)).hasSize(4)
+    // Negative control: blend mode resets cleanly so downstream card titles keep their exact fg.
+    val (dstOutCol, dstOutRow) = checkNotNull(grid.findTextPosition("DST_OUT"))
+    val (clearCol, clearRow) = checkNotNull(grid.findTextPosition("CLEAR"))
+    assertThat(grid[dstOutCol, dstOutRow].fg).isEqualTo(rgb(VIOLET))
+    assertThat(grid[clearCol, clearRow].fg).isEqualTo(rgb(ROSE))
+  }
+
+  @Test
+  fun clipPathAndLayersDemo_standardProfile_clipsDiamondAndRendersGraphicsLayers() {
+    val bytes = DemoCatalog.default.findDemoById("canvas-clip-path-and-layers")!!.buildDocument()
+    val rendered = renderDemo(bytes)
+    assertThat(rendered.report.unsupportedOpcodeCount).isEqualTo(0)
+    assertThat(rendered.result.needsRepaint).isFalse()
+
+    val grid = rendered.frame.grid
+    val nodes = parseLayoutNodes(rendered.layoutTree).associateBy { it.id }
+    val diamondCells =
+      cardCanvasCells(grid, "Diamond ClipPath", nodes.getValue(CLIP_PATH_CANVAS_ID))
+    assertThat(shaderColors(diamondCells).size).isAtLeast(3)
+    // ClipPath negative control: opposite outer corners stay card background with blank graphemes.
+    assertThat(diamondCells.first().third.bg).isEqualTo(rgb(BG_CARD))
+    assertThat(diamondCells.first().third.grapheme.isBlank()).isTrue()
+    assertThat(diamondCells.last().third.bg).isEqualTo(rgb(BG_CARD))
+    assertThat(diamondCells.last().third.grapheme.isBlank()).isTrue()
+
+    // Unscaled alpha GraphicsLayer blends LAYER_CARD_BG over BG_CARD (distinct from both).
+    val alphaLabelPos = checkNotNull(grid.findTextPosition("Alpha 0.72 Layer"))
+    val blendedBg = grid[alphaLabelPos.first, alphaLabelPos.second].bg
+    assertThat(blendedBg).isNotEqualTo(rgb(BG_CARD))
+    assertThat(blendedBg).isNotEqualTo(rgb(LAYER_CARD_BG))
+
+    // Transformed (rotate + scale) GraphicsLayer renders non-background content inside its bounds.
+    val rotatedNode = nodes.getValue(ROTATED_LAYER_BOX_ID)
+    val rotatedCells =
+      grid.cellsInRect(
+        (rotatedNode.x / 8f).toInt(),
+        (rotatedNode.y / 16f).toInt(),
+        ((rotatedNode.x + rotatedNode.w) / 8f).toInt(),
+        ((rotatedNode.y + rotatedNode.h) / 16f).toInt(),
+      )
+    assertThat(shaderColors(rotatedCells).any { it != rgb(BG_CARD) && it != rgb(BG_CANVAS) })
+      .isTrue()
   }
 
   private fun cardCanvasCells(

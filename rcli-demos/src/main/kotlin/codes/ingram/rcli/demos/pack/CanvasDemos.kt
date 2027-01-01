@@ -43,11 +43,34 @@ internal object CanvasDemos {
         "canvas,transforms,clip",
         ::transformsAndClip,
       )
+    val blendModesEntry =
+      entry(
+        "canvas-blend-modes",
+        "Porter-Duff BlendModes",
+        "Overlapping shapes composited with SRC_OVER, PLUS, DST_OUT & CLEAR.",
+        "canvas,compositing,blend",
+        ::blendModesDocument,
+      )
+    val clipPathAndLayersEntry =
+      entry(
+        "canvas-clip-path-and-layers",
+        "ClipPath & GraphicsLayer",
+        "Diamond clipPath mask alongside alpha & transformed GraphicsLayer cards.",
+        "canvas,clip,graphics-layer",
+        ::clipPathAndLayersDocument,
+      )
     return Category(
       id = "canvas",
       title = "Canvas, Paths & Charts",
-      description = "Charts, rings, curves & transforms.",
-      children = listOf(pieAndRingsEntry, sparklineAndBezierEntry, transformsAndClipEntry),
+      description = "Charts, rings, curves, blend modes & layers.",
+      children =
+        listOf(
+          pieAndRingsEntry,
+          sparklineAndBezierEntry,
+          transformsAndClipEntry,
+          blendModesEntry,
+          clipPathAndLayersEntry,
+        ),
     )
   }
 
