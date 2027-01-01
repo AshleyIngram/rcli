@@ -20,7 +20,15 @@ internal object ThemesDemos {
   fun category(): Category {
     val id = "themes-adaptive-light-dark"
     val d = entry(id, "Adaptive Theme", "Live ColorTheme.", "theme,light,dark", ::adaptive)
-    return Category("themes", "Themes", "Adaptive Light & Dark palettes.", listOf(d))
+    val material =
+      entry(
+        "themes-material-palette",
+        "Material 3 Palette",
+        "Android Material 3 SystemColorPalette Light & Dark tokens.",
+        "theme,material,palette",
+        ::materialPaletteDocument,
+      )
+    return Category("themes", "Themes", "Adaptive Light & Dark palettes.", listOf(d, material))
   }
 
   private fun adaptive() =
