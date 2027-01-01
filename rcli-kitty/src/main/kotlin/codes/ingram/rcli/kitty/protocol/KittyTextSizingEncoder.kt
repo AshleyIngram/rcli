@@ -72,6 +72,9 @@ data class TextSizeSpec(
   }
 }
 
+private const val OSC_66_PREFIX: String = "\u001b]66;"
+private const val OSC_66_ST: String = "\u001b\\"
+
 /**
  * Encodes variable-size terminal text using the Kitty Text Sizing Protocol (`OSC 66`):
  * `\u001b]66;<k>=<v>:<k>=<v>;<sanitizedText>\u001b\\`.
@@ -79,8 +82,6 @@ data class TextSizeSpec(
 object KittyTextSizingEncoder {
   const val MAX_PAYLOAD_UTF8_BYTES: Int = 4096
 
-  private const val OSC_66_PREFIX: String = "\u001b]66;"
-  private const val ST: String = "\u001b\\"
   private const val REPLACEMENT_CHAR: Char = '\uFFFD'
   private const val TIE_EPSILON: Float = 1e-6f
 
@@ -146,7 +147,8 @@ object KittyTextSizingEncoder {
     text: String,
     textScale: TextScale,
     allowFractional: Boolean = true,
-  ): String = encode(text, quantize(textScale, allowFractional))
+    tmuxPassthrough: Boolean = false,
+  ): String = encode(text, quantize(textScale, allowFractional), tmuxPassthrough)
 
   /**
    * Sanitizes [text] (stripping ISO control code points and replacing unpaired UTF-16 surrogates
@@ -157,7 +159,7 @@ object KittyTextSizingEncoder {
    * [MAX_PAYLOAD_UTF8_BYTES] along code point boundaries when `spec.width == 0`, or throws
    * [IllegalArgumentException] when `spec.width > 0`.
    */
-  fun encode(text: String, spec: TextSizeSpec): String {
+  fun encode(text: String, spec: TextSizeSpec, tmuxPassthrough: Boolean = false): String {
     val sanitized = sanitizeText(text)
     if (sanitized.isEmpty()) {
       return ""
@@ -172,9 +174,10 @@ object KittyTextSizingEncoder {
         "OSC 66 payload with explicit width (${spec.width}) exceeds $MAX_PAYLOAD_UTF8_BYTES " +
           "UTF-8 bytes (was $utf8Bytes)"
       }
-      return "$OSC_66_PREFIX$metadata;$sanitized$ST"
+      val raw = "$OSC_66_PREFIX$metadata;$sanitized$OSC_66_ST"
+      return if (tmuxPassthrough) TmuxPassthrough.wrap(raw) else raw
     }
-    return encodeChunkedByUtf8Bytes(sanitized, metadata)
+    return encodeChunkedByUtf8Bytes(sanitized, metadata, tmuxPassthrough)
   }
 
   private fun isBetterCandidate(
@@ -212,7 +215,11 @@ object KittyTextSizingEncoder {
     return parts.joinToString(":")
   }
 
-  private fun encodeChunkedByUtf8Bytes(sanitized: String, metadata: String): String {
+  private fun encodeChunkedByUtf8Bytes(
+    sanitized: String,
+    metadata: String,
+    tmuxPassthrough: Boolean,
+  ): String {
     val sb = StringBuilder(sanitized.length + metadata.length + 16)
     var chunkStart = 0
     var chunkBytes = 0
@@ -222,12 +229,7 @@ object KittyTextSizingEncoder {
       val charCount = Character.charCount(cp)
       val cpBytes = utf8ByteLength(cp)
       if (chunkBytes + cpBytes > MAX_PAYLOAD_UTF8_BYTES) {
-        sb
-          .append(OSC_66_PREFIX)
-          .append(metadata)
-          .append(';')
-          .append(sanitized, chunkStart, index)
-          .append(ST)
+        appendOsc66Chunk(sb, metadata, sanitized.substring(chunkStart, index), tmuxPassthrough)
         chunkStart = index
         chunkBytes = 0
       }
@@ -235,12 +237,12 @@ object KittyTextSizingEncoder {
       index += charCount
     }
     if (chunkStart < sanitized.length) {
-      sb
-        .append(OSC_66_PREFIX)
-        .append(metadata)
-        .append(';')
-        .append(sanitized, chunkStart, sanitized.length)
-        .append(ST)
+      appendOsc66Chunk(
+        sb,
+        metadata,
+        sanitized.substring(chunkStart, sanitized.length),
+        tmuxPassthrough,
+      )
     }
     return sb.toString()
   }
@@ -306,4 +308,14 @@ object KittyTextSizingEncoder {
     }
     return x
   }
+}
+
+private fun appendOsc66Chunk(
+  sb: StringBuilder,
+  metadata: String,
+  chunk: String,
+  tmuxPassthrough: Boolean,
+) {
+  val raw = "$OSC_66_PREFIX$metadata;$chunk$OSC_66_ST"
+  sb.append(if (tmuxPassthrough) TmuxPassthrough.wrap(raw) else raw)
 }

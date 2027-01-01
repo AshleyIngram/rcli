@@ -89,6 +89,8 @@ data class TerminalProtocolOptions(
   val enableSgrPixelsMouse: Boolean = true,
   val enableBracketedPaste: Boolean = true,
   val enableKittyKeyboard: Boolean = true,
+  /** `null` auto-detects from [TerminalCapabilities.tmuxPassthrough]. */
+  val tmuxPassthrough: Boolean? = null,
   val exitOnInterrupt: Boolean = true,
   val escapeTimeoutMs: Long = InputRouter.DEFAULT_ESCAPE_TIMEOUT_MS,
   val idlePollTimeoutMs: Long = DEFAULT_IDLE_POLL_TIMEOUT_MS,
@@ -140,12 +142,28 @@ internal data class EnteredTerminalModes(
   val themeEvents: Boolean,
   val inBandResize: Boolean,
   val kittyKeyboard: Boolean,
+  val tmuxPassthrough: Boolean = false,
 )
 
 internal object TerminalSessionVt {
   const val SYNC_OUTPUT_BEGIN: String = "\u001B[?2026h"
   const val SYNC_OUTPUT_END: String = "\u001B[?2026l"
   const val KITTY_CLEAR_GRAPHICS: String = "\u001B_Ga=d,d=A,q=2\u001B\\"
+
+  fun wrapTmuxDcs(sequence: String): String {
+    if (sequence.isEmpty()) return ""
+    val sb = StringBuilder(sequence.length + 12)
+    sb.append("\u001BPtmux;")
+    for (ch in sequence) {
+      if (ch == '\u001B') sb.append('\u001B')
+      sb.append(ch)
+    }
+    sb.append("\u001B\\")
+    return sb.toString()
+  }
+
+  fun kittyClearGraphics(tmuxPassthrough: Boolean): String =
+    if (tmuxPassthrough) wrapTmuxDcs(KITTY_CLEAR_GRAPHICS) else KITTY_CLEAR_GRAPHICS
 
   fun resolveModes(
     mode: TerminalSessionMode,
@@ -166,6 +184,7 @@ internal object TerminalSessionVt {
       themeEvents = capabilities.themeEvents,
       inBandResize = capabilities.inBandResize && fs,
       kittyKeyboard = capabilities.kittyKeyboard && protocol.enableKittyKeyboard,
+      tmuxPassthrough = protocol.tmuxPassthrough ?: capabilities.tmuxPassthrough,
     )
   }
 
@@ -188,7 +207,7 @@ internal object TerminalSessionVt {
     inlineDrawnRows: Int,
     clearKittyGraphics: Boolean,
   ): String = buildString {
-    if (clearKittyGraphics) append(KITTY_CLEAR_GRAPHICS)
+    if (clearKittyGraphics) append(kittyClearGraphics(modes.tmuxPassthrough))
     if (modes.kittyKeyboard) append("\u001B[<u")
     if (modes.inBandResize) append("\u001B[?2048l")
     if (modes.themeEvents) append("\u001B[?2031l")

@@ -31,6 +31,7 @@ class KittyGraphicsEncoder(
   val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
   val compress: Boolean = true,
   val quietLevel: Int = DEFAULT_QUIET_LEVEL,
+  val tmuxPassthrough: Boolean = false,
 ) {
   private data class CacheKey(val contentHash: Long, val pixelWidth: Int, val pixelHeight: Int)
 
@@ -188,8 +189,10 @@ class KittyGraphicsEncoder(
     if (cached != null) {
       imageId = cached.imageId
       sb.append(
-        "${APC_PREFIX}a=p,U=1,i=$imageId,p=$placementId," +
-          "c=${layer.bounds.width},r=${layer.bounds.height}${quietSuffix()}$ST",
+        formatApc(
+          "a=p,U=1,i=$imageId,p=$placementId," +
+            "c=${layer.bounds.width},r=${layer.bounds.height}${quietSuffix()}",
+        ),
       )
     } else {
       imageId = allocateImageId()
@@ -197,7 +200,7 @@ class KittyGraphicsEncoder(
         "a=T,U=1,f=32,s=${layer.pixelWidth},v=${layer.pixelHeight}," +
           "i=$imageId,p=$placementId,c=${layer.bounds.width},r=${layer.bounds.height}" +
           "${compressionSuffix()}${quietSuffix()}"
-      appendChunkedApc(sb, header, encodePayload(layer.copyRgbaPixels()))
+      appendChunkedApc(sb, header, encodePayload(layer.copyRgbaPixels()), tmuxPassthrough)
       val byteSize = layer.pixelByteSize.toLong()
       if (byteSize <= maxCacheBytes) {
         cache[key] = CacheEntry(imageId, byteSize)
@@ -261,7 +264,7 @@ class KittyGraphicsEncoder(
     val header =
       "a=t,f=32,s=$pixelWidth,v=$pixelHeight,i=$imageId${compressionSuffix()}${quietSuffix()}"
     val sb = StringBuilder()
-    appendChunkedApc(sb, header, encodePayload(rgbaPixels))
+    appendChunkedApc(sb, header, encodePayload(rgbaPixels), tmuxPassthrough)
     return sb.toString()
   }
 
@@ -283,8 +286,10 @@ class KittyGraphicsEncoder(
     val sb = StringBuilder()
     appendCup(sb, bounds.top, bounds.left, offsetCol, offsetRow)
     sb.append(
-      "${APC_PREFIX}a=p,i=$imageId,p=$placementId," +
-        "c=${bounds.width},r=${bounds.height},z=$zIndex,C=1${quietSuffix()}$ST",
+      formatApc(
+        "a=p,i=$imageId,p=$placementId," +
+          "c=${bounds.width},r=${bounds.height},z=$zIndex,C=1${quietSuffix()}",
+      ),
     )
     return sb.toString()
   }
@@ -297,7 +302,7 @@ class KittyGraphicsEncoder(
     require(imageId > 0) { "imageId must be > 0, was $imageId" }
     require(placementId > 0) { "placementId must be > 0, was $placementId" }
     val selector = if (freeData) 'I' else 'i'
-    return "${APC_PREFIX}a=d,d=$selector,i=$imageId,p=$placementId${quietSuffix()}$ST"
+    return formatApc("a=d,d=$selector,i=$imageId,p=$placementId${quietSuffix()}")
   }
 
   /**
@@ -307,7 +312,7 @@ class KittyGraphicsEncoder(
   fun encodeDeleteImage(imageId: Int, freeData: Boolean = true): String {
     require(imageId > 0) { "imageId must be > 0, was $imageId" }
     val selector = if (freeData) 'I' else 'i'
-    return "${APC_PREFIX}a=d,d=$selector,i=$imageId${quietSuffix()}$ST"
+    return formatApc("a=d,d=$selector,i=$imageId${quietSuffix()}")
   }
 
   /**
@@ -318,7 +323,7 @@ class KittyGraphicsEncoder(
    */
   fun encodeDeleteAll(freeData: Boolean = false): String {
     val selector = if (freeData) 'A' else 'a'
-    return "${APC_PREFIX}a=d,d=$selector${quietSuffix()}$ST"
+    return formatApc("a=d,d=$selector${quietSuffix()}")
   }
 
   private fun emitDirectLayer(
@@ -334,9 +339,11 @@ class KittyGraphicsEncoder(
     if (cached != null) {
       appendPosition(sb, layer.bounds.top, layer.bounds.left)
       sb.append(
-        "${APC_PREFIX}a=p,i=${cached.imageId},p=$placementId," +
-          "c=${layer.bounds.width},r=${layer.bounds.height}," +
-          "z=${layer.zIndex},C=1${quietSuffix()}$ST",
+        formatApc(
+          "a=p,i=${cached.imageId},p=$placementId," +
+            "c=${layer.bounds.width},r=${layer.bounds.height}," +
+            "z=${layer.zIndex},C=1${quietSuffix()}",
+        ),
       )
       return ActivePlacement(
         cacheKey = key,
@@ -356,7 +363,7 @@ class KittyGraphicsEncoder(
       "a=T,f=32,s=${layer.pixelWidth},v=${layer.pixelHeight}," +
         "i=$imageId,p=$placementId,c=${layer.bounds.width},r=${layer.bounds.height}," +
         "z=${layer.zIndex},C=1${compressionSuffix()}${quietSuffix()}"
-    appendChunkedApc(sb, header, encodePayload(layer.copyRgbaPixels()))
+    appendChunkedApc(sb, header, encodePayload(layer.copyRgbaPixels()), tmuxPassthrough)
 
     val byteSize = layer.pixelByteSize.toLong()
     val ephemeral = byteSize > maxCacheBytes
@@ -433,6 +440,11 @@ class KittyGraphicsEncoder(
 
   private fun compressionSuffix(): String = if (compress) ",o=z" else ""
 
+  private fun formatApc(body: String): String {
+    val raw = "$APC_PREFIX$body$ST"
+    return if (tmuxPassthrough) TmuxPassthrough.wrap(raw) else raw
+  }
+
   private fun quietSuffix(): String = if (quietLevel > 0) ",q=$quietLevel" else ""
 
   internal fun setNextIdsForTesting(
@@ -491,28 +503,33 @@ class KittyGraphicsEncoder(
     private const val ST: String = "\u001b\\"
     private const val DEFLATE_BUFFER_SIZE: Int = 4096
 
-    internal fun appendChunkedApc(sb: StringBuilder, header: String, payload: String) {
+    internal fun appendChunkedApc(
+      sb: StringBuilder,
+      header: String,
+      payload: String,
+      tmuxPassthrough: Boolean = false,
+    ) {
       if (payload.isEmpty()) {
-        sb.append(APC_PREFIX).append(header).append(",m=0").append(ST)
+        appendSingleApc(sb, "$header,m=0", tmuxPassthrough)
         return
       }
       if (payload.length <= MAX_CHUNK_SIZE) {
-        sb.append(APC_PREFIX).append(header).append(",m=0;").append(payload).append(ST)
+        appendSingleApc(sb, "$header,m=0;$payload", tmuxPassthrough)
         return
       }
       var offset = 0
       while (offset < payload.length) {
         val end = minOf(offset + MAX_CHUNK_SIZE, payload.length)
         val moreFlag = if (end == payload.length) 0 else 1
-        sb.append(APC_PREFIX)
-        if (offset == 0) {
-          sb.append(header).append(",m=").append(moreFlag)
-        } else {
-          sb.append("m=").append(moreFlag)
-        }
-        sb.append(';').append(payload, offset, end).append(ST)
+        val prefix = if (offset == 0) "$header,m=$moreFlag;" else "m=$moreFlag;"
+        appendSingleApc(sb, prefix + payload.substring(offset, end), tmuxPassthrough)
         offset = end
       }
+    }
+
+    private fun appendSingleApc(sb: StringBuilder, body: String, tmuxPassthrough: Boolean) {
+      val raw = "$APC_PREFIX$body$ST"
+      sb.append(if (tmuxPassthrough) TmuxPassthrough.wrap(raw) else raw)
     }
 
     private fun appendCup(

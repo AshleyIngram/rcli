@@ -31,12 +31,16 @@ internal class ProbeResponseParser(private val expectOsc66Cprs: Boolean) {
     }
   }
 
-  fun buildCapabilities(ansiLevel: AnsiLevel): TerminalCapabilities {
+  fun buildCapabilities(
+    ansiLevel: AnsiLevel,
+    tmuxPassthrough: Boolean = false,
+  ): TerminalCapabilities {
     val ok = expectOsc66Cprs && cprCount == 4
     return caps.copy(
       ansiLevel = ansiLevel,
       kittyTextSizingScale = ok && (cprCols[3] - cprCols[2]) == 2,
       kittyTextSizingWidth = ok && (cprCols[1] - cprCols[0]) == 2,
+      tmuxPassthrough = tmuxPassthrough,
     )
   }
 

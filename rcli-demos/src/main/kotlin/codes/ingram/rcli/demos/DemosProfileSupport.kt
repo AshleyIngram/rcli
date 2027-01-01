@@ -89,6 +89,7 @@ internal object DemosProfileSupport {
           synchronizedOutput = profile.synchronizedOutput,
           variableTextSizing = profile.variableTextSizing,
           allowFractionalTextSizing = profile.allowFractionalTextSizing,
+          tmuxPassthrough = capabilities.tmuxPassthrough,
         ),
       )
     return TerminalRenderer(profile, emitter)

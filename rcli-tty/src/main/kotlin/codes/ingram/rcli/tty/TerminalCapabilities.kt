@@ -16,6 +16,7 @@ data class TerminalCapabilities(
   val kittyTextSizingScale: Boolean = false,
   val kittyTextSizingWidth: Boolean = false,
   val sgrPixelsMouse: Boolean = false,
+  val tmuxPassthrough: Boolean = false,
   val theme: TerminalTheme = TerminalTheme.UNKNOWN,
   val cellPixelWidth: Int? = null,
   val cellPixelHeight: Int? = null,
