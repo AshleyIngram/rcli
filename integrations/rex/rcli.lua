@@ -1,8 +1,150 @@
 -- Shows RemoteCompose documents as blocks in Rex (https://www.superlogical.com/rex).
 --
--- Each block runs one `rcli stream`, sends it sizes, keys and the mouse as JSON lines, and draws the
--- frames that come back. See README.md. Rex runs this with Lua 5.1, and its API for blocks
--- (`rex.block_type`) is experimental.
+-- Rex stops a program that a block starts within 30 seconds. So this file runs in three places:
+--   * As the plugin, it draws blocks. Each asks the configuration for a player of its own.
+--   * In the configuration, `setup` has the action that starts a player.
+--   * As a script, it is the player: it runs one `rcli stream`, passes the block what rcli says, and
+--     rcli the block's sizes, keys and mouse events.
+--
+-- See README.md. Rex runs this with Lua 5.1, and its API for blocks (`rex.block_type`) is
+-- experimental.
+
+local PLAY = "rcli_play"
+
+-- The document as rcli's binary frame: a 2, the length in four bytes, and the bytes.
+local function binary_frame(bytes)
+  local length = {}
+  for i = 1, 4 do length[i] = math.floor(#bytes / 256 ^ (4 - i)) % 256 end
+  return "\2" .. string.char(unpack(length)) .. bytes
+end
+
+-- The session that the block is in. A script hears from a session, and can look into it, once it is
+-- attached to it.
+local function attach_to_session_of(block)
+  local listed = rex.call("session.list", {})
+  for _, session in ipairs(listed and listed.sessions or {}) do
+    local id = { session_id = session.session_id }
+    rex.call("session.attach", id)
+    local blocks = rex.call("session.list_blocks", id)
+    for _, one in ipairs(blocks and blocks.blocks or {}) do
+      if one.block_id == block then return session.session_id end
+    end
+    rex.call("session.detach", id)
+  end
+end
+
+-- The player. It ends with the block, and rcli ends with it.
+local function play(job)
+  local session = attach_to_session_of(job.block)
+  local process, output, telling = nil, "", false
+
+  -- Calls the block. It answers with nothing once it is closed, or has another player.
+  local function tell(message)
+    message.token = job.token
+    local function call()
+      local reply = session and rex.call("block.method", {
+        session_id = session, block_id = job.block, method = "player", args = message,
+      })
+      return reply and (reply.result or reply)
+    end
+    local answer = call()
+    if not answer then
+      session = attach_to_session_of(job.block) -- its window may have moved to another session
+      answer = call()
+    end
+    if not answer or not answer.playing then rex.stop(0) end
+    return answer
+  end
+
+  -- Passes output on in order: more may arrive while the block is being told. Only whole lines,
+  -- because a piece may end inside a character.
+  local function pass_on()
+    if telling then return end
+    telling = true
+    while true do
+      local lines, rest = output:match("^(.*\n)(.*)$")
+      if not lines then break end
+      output = rest
+      tell({ output = lines })
+    end
+    telling = false
+  end
+
+  local function stop(problem)
+    tell({ problem = problem })
+    rex.stop(0)
+  end
+
+  local file, problem = io.open(job.path, "rb")
+  if not file then return stop(problem) end
+  local document = file:read("*a")
+  file:close()
+
+  rex.on("block_event", function(ctx, event)
+    local fields = event.payload or event
+    if ctx.block_id ~= job.block or event.name ~= "player_input" then return end
+    fields = fields.payload or fields
+    if fields.token == job.token and process then process:write(fields.line .. "\n") end
+  end)
+  rex.on("block_closed", function(_, event)
+    -- This also happens when the block's window moves to another session.
+    if event.block_id == job.block then tell({}) end
+  end)
+
+  process, problem = rex.exec.start({ job.rcli, "stream", "--profile", "standard" }, {
+    env = { PATH = rex.exec.login_path() },
+    stdin = true,
+    stdout = function(text)
+      output = output .. text
+      pass_on()
+    end,
+  })
+  if not process then return stop("Can't run " .. job.rcli .. ": " .. tostring(problem)) end
+  -- What the block wanted to say before now, which starts with its size.
+  for _, line in ipairs(tell({ ready = true }).lines or {}) do process:write(line .. "\n") end
+  process:write(binary_frame(document))
+
+  local checks = 0
+  rex.every(1, function()
+    if not process:running() then return stop("rcli stopped") end
+    -- In case the block went without an event.
+    checks = checks + 1
+    if checks % 5 == 0 then tell({}) end
+  end)
+end
+
+if rex.args and rex.args.rcli_block then
+  play({ block = rex.args.rcli_block, token = rex.args.token, path = rex.args.path, rcli = rex.args.rcli })
+  return
+end
+
+local THIS_FILE = debug.getinfo(1, "S").source:gsub("^@", "")
+
+-- Rex's own program, which is what runs this.
+local function rex_program()
+  local ask = "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"
+  local parent = rex.exec({ "/bin/sh", "-c", ask }, { timeout = 5 })
+  return os.getenv("REX_BIN") or parent and parent.stdout:match("^(/[^\n]*/rex)\n") or "rex"
+end
+
+local function setup()
+  rex.action{
+    name = PLAY,
+    title = "RemoteCompose: Start a Player",
+    description = "A RemoteCompose block does this itself.",
+    args = { rcli_block = "string", token = "string", path = "string", rcli = "string" },
+    run = function(_, args)
+      local command = {
+        rex_program(), "do", "--autostart=false", THIS_FILE, "--args", rex.json.encode(args),
+      }
+      -- Only what the configuration starts may run on by itself.
+      local player, problem = rex.exec.start(command, { detach = true, stdout = false, stderr = false })
+      if not player then error("Can't run " .. command[1] .. ": " .. tostring(problem), 0) end
+    end,
+  }
+end
+
+if not rex.block_type then return { setup = setup } end
 
 local RCLI = (rex.settings or {}).rcli or "rcli"
 
@@ -131,29 +273,16 @@ local function new_screen()
 end
 
 local function send(self, message)
-  local process = self.cache.process
-  if process then process:write(rex.json.encode(message) .. "\n") end
+  local cache, line = self.cache, rex.json.encode(message)
+  if cache.lines then
+    cache.lines[#cache.lines + 1] = line
+  else
+    self:emit("player_input", { token = cache.token, line = line })
+  end
 end
 
 local function send_size(self, width, height)
   send(self, { type = "resize", columns = width, rows = height })
-end
-
--- The document as rcli's binary frame: a 2, the length in four bytes, and the bytes.
-local function binary_frame(bytes)
-  local length = {}
-  for i = 1, 4 do length[i] = math.floor(#bytes / 256 ^ (4 - i)) % 256 end
-  return "\2" .. string.char(unpack(length)) .. bytes
-end
-
--- Sends the document once there are both a process and a size, so that it starts at the right size.
-local function send_document(self)
-  local cache = self.cache
-  if not cache.process or not cache.width or not cache.document then return end
-  send_size(self, cache.width, cache.height)
-  for _, message in ipairs(cache.queue) do send(self, message) end
-  cache.process:write(binary_frame(cache.document))
-  cache.document, cache.queue = nil, nil
 end
 
 local function fail(self, message)
@@ -180,11 +309,7 @@ end
 
 local function receive(self, output)
   local cache = self.cache
-  cache.output = cache.output .. output
-  while true do
-    local line, rest = cache.output:match("^([^\n]*)\n(.*)$")
-    if not line then return end
-    cache.output = rest
+  for line in output:gmatch("([^\n]*)\n") do
     local read, message = pcall(rex.json.decode, line)
     if not read or type(message) ~= "table" then
       rex.log("warn", "rcli said something that isn't JSON: " .. line)
@@ -212,68 +337,37 @@ local function receive(self, output)
   end
 end
 
--- Runs `action` in one of the block's own callbacks, if the block is still there.
-local function in_block(self, action)
-  if self.cache.closed then return end
-  local done, problem = pcall(self.after, self, 0, action)
-  if not done then rex.log("warn", "an rcli block is gone: " .. tostring(problem)) end
-end
-
--- Rex stops a program when the callback that started it returns, and a block gets no keys or sizes
--- while one of its own callbacks runs. So one timer of the plugin starts rcli for every block, and
--- returns only when none of them is left.
-local waiting, processes, supervising = {}, {}, false
-
-local function start_process(self)
-  if self.cache.closed then return end
-  local process, problem = rex.exec.start({ RCLI, "stream", "--profile", "standard" }, {
-    env = { PATH = rex.exec.login_path() },
-    stdin = true,
-    -- Rex shows a redraw only if it is asked for in one of the block's own callbacks.
-    stdout = function(output) in_block(self, function() receive(self, output) end) end,
-  })
-  if not process then
-    in_block(self, function() fail(self, "Can't run rcli: " .. tostring(problem)) end)
-  elseif self.cache.closed then
-    process:kill()
-  else
-    self.cache.process = process
-    processes[process] = self
-    in_block(self, function() send_document(self) end)
-  end
-end
-
-local function supervise()
-  if supervising then return end
-  supervising = true
-  repeat
-    local starting = waiting
-    waiting = {}
-    for _, self in ipairs(starting) do start_process(self) end
-    rex.sleep(0.1)
-    for process, self in pairs(processes) do
-      if not process:running() then
-        processes[process] = nil
-        self.cache.process = nil
-        in_block(self, function() fail(self, "rcli stopped") end)
-      end
-    end
-  until not next(processes) and #waiting == 0
-  supervising = false
-end
-
 -- Starts the block. Rex calls `create` for a new one, and may only `draw` one that it restores.
 local function start(self)
   local cache = self.cache
   if cache.screen then return end
-  cache.output, cache.queue, cache.screen = "", {}, new_screen()
-  self:after(0, function()
-    local document, problem = rex.fs.read(self.options.path)
-    if not document then return fail(self, tostring(problem)) end
-    cache.document = document
-    waiting[#waiting + 1] = self
-    rex.after(0, supervise)
+  cache.lines, cache.screen = {}, new_screen()
+  cache.token = self.id .. "-" .. rex.time.now()
+end
+
+-- Says so when the player has gone without a word. It calls at least every five seconds.
+local function watch_player(self)
+  local cache = self.cache
+  self:after(5, function()
+    if cache.error then return end
+    cache.silence = cache.silence + 1
+    if cache.silence > 3 then return fail(self, "The player of this block stopped") end
+    watch_player(self)
   end)
+end
+
+-- Starts the player, once the block has a size, so that the document starts at the right one.
+local function start_player(self)
+  self.cache.silence = 0
+  local _, problem = rex.call("client.action", {
+    action = PLAY,
+    args = { rcli_block = self.id, token = self.cache.token, path = self.options.path, rcli = RCLI },
+  })
+  if problem then
+    fail(self, "Can't start rcli. Is setup() in init.lua, as the README says? " .. tostring(problem))
+  else
+    watch_player(self)
+  end
 end
 
 -- The modifiers in `text`, such as "ctrl+shift+".
@@ -290,23 +384,34 @@ rex.block_type{
   title = "RemoteCompose",
   description = "Plays a RemoteCompose document with rcli.",
   options = { path = "string" },
-  events = { host_action = { id = "string", name = "string", value = "string" } },
+  events = {
+    host_action = { id = "string", name = "string", value = "string" },
+    player_input = { token = "string", line = "string" },
+  },
 
   create = start,
-
-  close = function(self)
-    self.cache.closed = true
-    if self.cache.process then self.cache.process:kill() end
-  end,
 
   methods = {
     set = {
       description = "Set a named text in the document.",
       args = { name = "string", value = "string" },
       run = function(self, args)
-        local message = { type = "set_variable", name = args.name, stringValue = args.value }
-        local queue = self.cache.queue
-        if queue then queue[#queue + 1] = message else send(self, message) end
+        start(self)
+        send(self, { type = "set_variable", name = args.name, stringValue = args.value })
+      end,
+    },
+    player = {
+      description = "For the block's own player.",
+      args = { token = "string", ready = "boolean?", output = "string?", problem = "string?" },
+      run = function(self, args)
+        local cache = self.cache
+        if args.token ~= cache.token then return { playing = false } end
+        cache.silence = 0
+        if args.output then receive(self, args.output) end
+        if args.problem then fail(self, args.problem) end
+        local lines = args.ready and cache.lines or nil
+        if lines then cache.lines = nil end
+        return { playing = true, lines = lines }
       end,
     },
   },
@@ -349,11 +454,13 @@ rex.block_type{
     end
     local width, height = frame.width, frame.height
     if cache.width ~= width or cache.height ~= height then
+      local first = not cache.width
       cache.width, cache.height, cache.screen = width, height, new_screen()
       -- Every size is sent, even one that has already changed again: rcli draws the whole document
       -- only for a size that differs from the last.
       self:after(0, function()
-        if cache.document then send_document(self) else send_size(self, width, height) end
+        send_size(self, width, height)
+        if first then start_player(self) end
       end)
     end
     for y, row in pairs(cache.screen.rows) do
