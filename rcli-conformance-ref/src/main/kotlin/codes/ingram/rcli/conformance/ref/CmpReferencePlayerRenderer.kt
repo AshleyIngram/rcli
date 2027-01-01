@@ -11,7 +11,10 @@ import androidx.compose.ui.unit.Density
 import ee.schimke.composeai.rcplayer.compose.LocalRcAnimationClock
 import ee.schimke.composeai.rcplayer.compose.LocalRcTimeSource
 import ee.schimke.composeai.rcplayer.compose.RcAnimationClock
+import ee.schimke.composeai.rcplayer.compose.RcBundledTypefaceLoader
 import ee.schimke.composeai.rcplayer.compose.RcComposePlayer
+import ee.schimke.composeai.rcplayer.compose.RcFontFace
+import ee.schimke.composeai.rcplayer.compose.RcFontFaces
 import ee.schimke.composeai.rcplayer.compose.RcPlayerTheme
 import ee.schimke.composeai.rcplayer.compose.RcTypefaceLoader
 import ee.schimke.composeai.rcplayer.protocol.RcDocumentCodec
@@ -29,8 +32,9 @@ import org.jetbrains.skia.Surface
  *
  * Isolated in `:rcli-conformance-ref` so Compose Multiplatform's Skiko runtime (`0.150.2`) never
  * collides with `:rcli-kitty`'s Skiko runtime (`0.158.0`). Composites the rendered document over
- * the same opaque dark/light backdrop RGB as `AnsiToPngRenderer` after `scene.render()` so
- * transparent documents and `SRC_OUT`/`CLEAR` blend modes compare cleanly pixel-for-pixel.
+ * the same opaque dark/light backdrop RGB as `AnsiToPngRenderer` after `scene.render()` and
+ * defaults generic font families to the same bundled `DejaVuSansMono` font so SSIM comparisons
+ * avoid cross-OS and monospace-vs-proportional font mismatch false negatives.
  */
 object CmpReferencePlayerRenderer {
   const val DEFAULT_EPOCH_MILLIS: Long = 1_700_000_000_000L
@@ -42,6 +46,22 @@ object CmpReferencePlayerRenderer {
   private const val FRAME_NANOS = 16_666_667L
   private val TSV_UNSAFE_WHITESPACE: Regex = Regex("[\\r\\n\\t]+")
 
+  /**
+   * Default [RcTypefaceLoader] mapping generic font families (`default`, `sans-serif`, `serif`,
+   * `monospace`) to the same bundled `DejaVuSansMono` regular/bold faces used by
+   * `AnsiToPngRenderer`, while preserving embedded document fonts.
+   */
+  val bundledMonoTypefaces: RcTypefaceLoader by lazy { loadBundledMonoTypefaces() }
+
+  /** Options controlling theme, clock, density, and typeface resolution for [renderToPng]. */
+  data class RenderOptions(
+    val density: Float = 1f,
+    val darkTheme: Boolean = true,
+    val initialEpochMillis: Long = DEFAULT_EPOCH_MILLIS,
+    val elapsedSeconds: Float = 0f,
+    val typefaces: RcTypefaceLoader = bundledMonoTypefaces,
+  )
+
   /** Renders [bytes] at [widthPx] × [heightPx] to deterministic PNG bytes. */
   fun renderToPng(
     bytes: ByteArray,
@@ -51,6 +71,26 @@ object CmpReferencePlayerRenderer {
     darkTheme: Boolean = true,
     initialEpochMillis: Long = DEFAULT_EPOCH_MILLIS,
     elapsedSeconds: Float = 0f,
+  ): ByteArray =
+    renderToPng(
+      bytes = bytes,
+      widthPx = widthPx,
+      heightPx = heightPx,
+      options =
+        RenderOptions(
+          density = density,
+          darkTheme = darkTheme,
+          initialEpochMillis = initialEpochMillis,
+          elapsedSeconds = elapsedSeconds,
+        ),
+    )
+
+  /** Renders [bytes] at [widthPx] × [heightPx] using [options] to deterministic PNG bytes. */
+  fun renderToPng(
+    bytes: ByteArray,
+    widthPx: Int,
+    heightPx: Int,
+    options: RenderOptions,
   ): ByteArray {
     require(bytes.isNotEmpty()) { "Document bytes must not be empty" }
     require(widthPx in 1..MAX_DIMENSION_PX) {
@@ -59,19 +99,23 @@ object CmpReferencePlayerRenderer {
     require(heightPx in 1..MAX_DIMENSION_PX) {
       "heightPx must be in 1..$MAX_DIMENSION_PX, was $heightPx"
     }
-    require(density.isFinite() && density > 0f) { "density must be finite and > 0, was $density" }
-    require(elapsedSeconds.isFinite() && elapsedSeconds in 0f..MAX_ELAPSED_SECONDS) {
-      "elapsedSeconds must be in 0..$MAX_ELAPSED_SECONDS, was $elapsedSeconds"
+    require(options.density.isFinite() && options.density > 0f) {
+      "density must be finite and > 0, was ${options.density}"
+    }
+    require(
+      options.elapsedSeconds.isFinite() && options.elapsedSeconds in 0f..MAX_ELAPSED_SECONDS,
+    ) {
+      "elapsedSeconds must be in 0..$MAX_ELAPSED_SECONDS, was ${options.elapsedSeconds}"
     }
 
     val document = RcDocumentCodec.decode(bytes)
-    val playerTheme = if (darkTheme) RcPlayerTheme.Dark else RcPlayerTheme.Light
-    val backdropArgb = (if (darkTheme) DARK_BG_ARGB else LIGHT_BG_ARGB).toInt()
+    val playerTheme = if (options.darkTheme) RcPlayerTheme.Dark else RcPlayerTheme.Light
+    val backdropArgb = (if (options.darkTheme) DARK_BG_ARGB else LIGHT_BG_ARGB).toInt()
     val elapsed = mutableFloatStateOf(0f)
     val clock = RcAnimationClock { elapsed.floatValue }
     val timeSource =
       object : RcTimeSource by RcTimeSource.System {
-        override fun currentTimeMillis(): Long = initialEpochMillis
+        override fun currentTimeMillis(): Long = options.initialEpochMillis
       }
 
     val fixedSizeModifier = Modifier.layout { measurable, _ ->
@@ -80,7 +124,7 @@ object CmpReferencePlayerRenderer {
     }
 
     val scene =
-      ImageComposeScene(width = widthPx, height = heightPx, density = Density(density)) {
+      ImageComposeScene(width = widthPx, height = heightPx, density = Density(options.density)) {
         CompositionLocalProvider(
           LocalRcAnimationClock provides clock,
           LocalRcTimeSource provides timeSource,
@@ -89,19 +133,19 @@ object CmpReferencePlayerRenderer {
             document = document,
             modifier = fixedSizeModifier,
             theme = playerTheme,
-            typefaces = RcTypefaceLoader.Default,
+            typefaces = options.typefaces,
           )
         }
       }
     return try {
       scene.render(0L).close()
-      val frames = (elapsedSeconds * FRAMES_PER_SECOND).roundToInt().coerceAtLeast(1)
+      val frames = (options.elapsedSeconds * FRAMES_PER_SECOND).roundToInt().coerceAtLeast(1)
       for (frame in 1 until frames) {
         elapsed.floatValue = frame.toFloat() / FRAMES_PER_SECOND
         Snapshot.sendApplyNotifications()
         scene.render(frame * FRAME_NANOS).close()
       }
-      elapsed.floatValue = elapsedSeconds
+      elapsed.floatValue = options.elapsedSeconds
       Snapshot.sendApplyNotifications()
       scene.render(frames * FRAME_NANOS).use { image ->
         compositeOverOpaqueBackdrop(image, widthPx, heightPx, backdropArgb)
@@ -168,6 +212,41 @@ object CmpReferencePlayerRenderer {
     val content = if (outcomes.isEmpty()) "" else outcomes.joinToString("\n", postfix = "\n")
     Files.writeString(resultsFile, content, Charsets.UTF_8)
   }
+}
+
+private fun loadBundledMonoTypefaces(): RcTypefaceLoader {
+  val regularBytes = readFontResource("fonts/DejaVuSansMono.ttf")
+  val boldBytes = readFontResource("fonts/DejaVuSansMono-Bold.ttf")
+  val monoFaces =
+    RcFontFaces(
+      listOf(
+        RcFontFace(identity = "DejaVuSansMono", data = regularBytes, weight = 400, italic = false),
+        RcFontFace(
+          identity = "DejaVuSansMono-Bold",
+          data = boldBytes,
+          weight = 700,
+          italic = false,
+        ),
+      ),
+    )
+  return RcBundledTypefaceLoader(
+    mapOf(
+      "default" to monoFaces,
+      "sans-serif" to monoFaces,
+      "serif" to monoFaces,
+      "monospace" to monoFaces,
+    ),
+  )
+}
+
+private fun readFontResource(resourcePath: String): ByteArray {
+  val stream =
+    checkNotNull(
+      CmpReferencePlayerRenderer::class.java.classLoader.getResourceAsStream(resourcePath),
+    ) {
+      "Bundled font resource not found on classpath: $resourcePath"
+    }
+  return stream.use { it.readBytes() }
 }
 
 private fun parseDarkTheme(raw: String): Boolean =
