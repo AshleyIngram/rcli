@@ -61,6 +61,7 @@ class StreamProtocolMessagesTest {
             pixelY = 88.25f,
             scrollDeltaY = -3,
           ),
+        "request_frame" to StreamInboundMessage.RequestFrame,
         "shutdown" to StreamInboundMessage.Shutdown,
       )
 

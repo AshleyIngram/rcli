@@ -203,6 +203,11 @@ private class StreamSession(
           emitFocusChangedIfNeeded()
           if (view.hasDocument) emitCurrentFrame(view)
         }
+      StreamInboundMessage.RequestFrame ->
+        runOrError("invalid_request_frame") {
+          check(view.hasDocument) { "Cannot render a frame before a document is loaded" }
+          emitCurrentFrame(view)
+        }
       StreamInboundMessage.Shutdown -> return false
     }
     return true

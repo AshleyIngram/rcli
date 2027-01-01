@@ -19,6 +19,7 @@ import androidx.compose.remote.core.operations.NamedVariable
 import androidx.compose.remote.core.operations.PaintData
 import androidx.compose.remote.core.operations.RootContentDescription
 import androidx.compose.remote.core.operations.TextData
+import androidx.compose.remote.core.operations.TextFromFloat
 import androidx.compose.remote.core.operations.Theme
 import androidx.compose.remote.core.operations.WakeIn
 import androidx.compose.remote.core.operations.layout.ClickModifierOperation
@@ -184,6 +185,14 @@ internal fun encodeWakeInDocument(wakeSeconds: Float): ByteArray = encodeDocumen
 internal fun encodeContinuousAnimationDocument(): ByteArray = encodeDocument { wb ->
   writeV8Header(wb, width = 80, height = 40)
   FloatExpression.apply(wb, 50, floatArrayOf(RemoteContext.FLOAT_CONTINUOUS_SEC), null)
+}
+
+/** Encodes a document that shows the continuously running seconds as text, such as `1`. */
+internal fun encodeSecondsDocument(): ByteArray = encodeDocument { wb ->
+  writeV8Header(wb, width = 160, height = 40)
+  TextFromFloat.apply(wb, 51, RemoteContext.FLOAT_CONTINUOUS_SEC, 2.toShort(), 0.toShort(), 0)
+  PaintData.apply(wb, PaintBundle().apply { setTextSize(16f) })
+  DrawText.apply(wb, 51, 0, -1, 0, -1, 0f, 16f, false)
 }
 
 internal fun encodeBitmapDocument(): ByteArray = encodeDocument { wb ->
