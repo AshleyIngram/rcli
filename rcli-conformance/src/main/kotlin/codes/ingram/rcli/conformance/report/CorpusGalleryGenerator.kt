@@ -9,6 +9,7 @@ import codes.ingram.rcli.conformance.tier3.ImageParityResult
 import codes.ingram.rcli.conformance.tier3.KittyTier3Result
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.profile.TerminalTheme
+import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.kitty.KittyTerminalProfile
 import java.io.ByteArrayInputStream
@@ -167,7 +168,14 @@ object CorpusGalleryGenerator {
     outputDir: Path,
     corpusLabel: String = "curated",
     config: CorpusGalleryConfig = CorpusGalleryConfig(),
-    standardProfile: StandardTerminalProfile = StandardTerminalProfile(),
+    standardProfile: StandardTerminalProfile =
+      StandardTerminalProfile(
+        defaultBackdrop =
+          TerminalColor.Rgb(
+            if (config.theme == TerminalTheme.LIGHT) AnsiToPngRenderer.LIGHT_BG_ARGB
+            else AnsiToPngRenderer.DARK_BG_ARGB,
+          ),
+      ),
     kittyProfile: KittyTerminalProfile = KittyTerminalProfile(),
     referenceRenderer: ReferenceBatchRenderer? =
       SubprocessCmpReferenceRenderer.fromSystemPropertyOrNull(),

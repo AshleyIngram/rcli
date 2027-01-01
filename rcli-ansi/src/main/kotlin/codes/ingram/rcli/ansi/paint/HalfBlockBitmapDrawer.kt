@@ -226,7 +226,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
     if (sample.alpha == CHANNEL_MASK) {
       return TerminalColor.Rgb(OPAQUE_ALPHA or sample.rgb)
     }
-    val dstRgb = dst as? TerminalColor.Rgb
+    val dstRgb = dst as? TerminalColor.Rgb ?: owner.activeDefaultBackdrop
     val dr = dstRgb?.red ?: 0
     val dg = dstRgb?.green ?: 0
     val db = dstRgb?.blue ?: 0

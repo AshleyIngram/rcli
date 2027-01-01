@@ -8,6 +8,7 @@ import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.profile.ProfileCapabilities
 import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
+import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import java.util.Collections
@@ -34,10 +35,14 @@ import java.util.Collections
  * @property ansiLevel Target ANSI color quantization depth exposed via [capabilities].
  * @property useQuadrantCanvas Configuration flag reserved for optional 2x2 quadrant sub-cell vector
  *   rendering; Wave 1 [StandardPaintContext] renders vector shapes using 2x4 Braille cells.
+ * @property defaultBackdrop Optional known terminal background RGB color used to alpha-blend
+ *   translucent fills, gradients, textures, bitmaps, vectors, and text over [TerminalColor.Default]
+ *   cells. When `null`, translucent colors over `TerminalColor.Default` are left unblended.
  */
 class StandardTerminalProfile(
   val ansiLevel: AnsiLevel = AnsiLevel.TRUECOLOR,
   val useQuadrantCanvas: Boolean = false,
+  val defaultBackdrop: TerminalColor.Rgb? = null,
 ) : TerminalProfile {
   override val id: String = PROFILE_ID
 
@@ -56,18 +61,31 @@ class StandardTerminalProfile(
     context: RemoteContext,
     metrics: TerminalMetrics,
     surface: TerminalSurfaceWriter,
-  ): PaintContext = StandardPaintContext(context = context, metrics = metrics, surface = surface)
+  ): PaintContext =
+    StandardPaintContext(
+      context = context,
+      metrics = metrics,
+      surface = surface,
+      defaultBackdrop = defaultBackdrop,
+    )
 
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
     if (other !is StandardTerminalProfile) return false
-    return ansiLevel == other.ansiLevel && useQuadrantCanvas == other.useQuadrantCanvas
+    return ansiLevel == other.ansiLevel &&
+      useQuadrantCanvas == other.useQuadrantCanvas &&
+      defaultBackdrop == other.defaultBackdrop
   }
 
-  override fun hashCode(): Int = 31 * ansiLevel.hashCode() + useQuadrantCanvas.hashCode()
+  override fun hashCode(): Int {
+    var result = 31 * ansiLevel.hashCode() + useQuadrantCanvas.hashCode()
+    result = 31 * result + (defaultBackdrop?.hashCode() ?: 0)
+    return result
+  }
 
   override fun toString(): String =
-    "StandardTerminalProfile(ansiLevel=$ansiLevel, useQuadrantCanvas=$useQuadrantCanvas)"
+    "StandardTerminalProfile(ansiLevel=$ansiLevel, useQuadrantCanvas=$useQuadrantCanvas, " +
+      "defaultBackdrop=$defaultBackdrop)"
 
   companion object {
     /** Stable profile identifier for CLI flags, conformance reports, and IPC negotiation. */

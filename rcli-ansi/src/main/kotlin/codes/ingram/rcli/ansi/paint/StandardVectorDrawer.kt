@@ -234,6 +234,7 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       graphemes = graphemes,
       fg = fg,
       attrs = StandardPaintSupport.resolveTextAttrs(owner.paintStateStack.current),
+      defaultBackdrop = owner.activeDefaultBackdrop,
     )
   }
 
@@ -416,7 +417,14 @@ internal class StandardVectorDrawer(private val owner: StandardPaintContext) {
       clip = clip,
       matrix = matrix,
       metrics = owner.metrics,
-      style = VectorCompositeStyle(paint, solidColor, texture, effectiveSolidInterior),
+      style =
+        VectorCompositeStyle(
+          paint = paint,
+          solidColor = solidColor,
+          texture = texture,
+          solidInterior = effectiveSolidInterior,
+          defaultBackdrop = owner.activeDefaultBackdrop,
+        ),
     )
   }
 
@@ -602,6 +610,7 @@ private class VectorCompositeStyle(
   val solidColor: TerminalColor.Rgb?,
   val texture: ResolvedTextureShader?,
   val solidInterior: Boolean,
+  val defaultBackdrop: TerminalColor.Rgb?,
 )
 
 private fun compositeVectorSession(
@@ -688,20 +697,30 @@ private fun resolveVectorCell(
       worldYTop = worldYTop,
       worldYBot = worldYBot,
       backdrop = existing.bg,
+      defaultBackdrop = style.defaultBackdrop,
     )
   }
   val sampled = sampleVectorCell(style, inverse, worldX, worldY) ?: return null
-  return buildVectorCell(ch, sampled, existing.bg, existing.grapheme, style.solidInterior)
+  return buildVectorCell(
+    ch = ch,
+    sampled = sampled,
+    backdrop = existing.bg,
+    existingGrapheme = existing.grapheme,
+    solidInterior = style.solidInterior,
+    defaultBackdrop = style.defaultBackdrop,
+  )
 }
 
+@Suppress("LongParameterList")
 private fun buildVectorCell(
   ch: Char,
   sampled: TerminalColor.Rgb,
   backdrop: TerminalColor,
   existingGrapheme: String,
   solidInterior: Boolean,
+  defaultBackdrop: TerminalColor.Rgb?,
 ): Cell {
-  val resolved = blendOverBackdrop(sampled, backdrop)
+  val resolved = blendOverBackdrop(sampled, backdrop, defaultBackdrop)
   return if (solidInterior && ch == BRAILLE_FULL) {
     Cell(grapheme = " ", fg = TerminalColor.Default, bg = resolved)
   } else {
@@ -730,16 +749,6 @@ private fun sampleVectorCell(
         localY = inverse.mapLocalY(worldX, worldY),
       )
     else -> style.solidColor
-  }
-
-private fun blendOverBackdrop(
-  sampled: TerminalColor.Rgb,
-  backdrop: TerminalColor,
-): TerminalColor.Rgb =
-  if (!ArgbBlending.isOpaque(sampled.argb) && backdrop is TerminalColor.Rgb) {
-    TerminalColor.Rgb(ArgbBlending.over(sampled.argb, backdrop.argb))
-  } else {
-    sampled
   }
 
 private class ArcBounds(val left: Double, val top: Double, val right: Double, val bottom: Double)

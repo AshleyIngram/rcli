@@ -75,6 +75,7 @@ internal object TextureShaderSampler {
    * Samples upper (`yTop`) and lower (`yBot`) halves of a terminal cell and builds a half-block
    * (`▀`) or solid space cell blended over [backdrop], or `null` when both halves are transparent.
    */
+  @Suppress("LongParameterList")
   fun sampleHalfBlockCell(
     resolved: ResolvedTextureShader,
     paint: PaintState,
@@ -83,6 +84,7 @@ internal object TextureShaderSampler {
     worldYTop: Double,
     worldYBot: Double,
     backdrop: TerminalColor,
+    defaultBackdrop: TerminalColor.Rgb? = null,
   ): Cell? {
     val top =
       sampleEffectiveColor(
@@ -99,8 +101,8 @@ internal object TextureShaderSampler {
         localY = inverse.mapLocalY(worldX, worldYBot),
       )
     if (top == null && bot == null) return null
-    val resolvedTop = resolveHalf(top, backdrop)
-    val resolvedBot = resolveHalf(bot, backdrop)
+    val resolvedTop = resolveHalf(top, backdrop, defaultBackdrop)
+    val resolvedBot = resolveHalf(bot, backdrop, defaultBackdrop)
     return when {
       resolvedTop == resolvedBot ->
         Cell(grapheme = " ", fg = TerminalColor.Default, bg = resolvedTop)
@@ -109,14 +111,12 @@ internal object TextureShaderSampler {
     }
   }
 
-  private fun resolveHalf(sample: TerminalColor.Rgb?, backdrop: TerminalColor): TerminalColor {
-    if (sample == null) return backdrop
-    return if (!ArgbBlending.isOpaque(sample.argb) && backdrop is TerminalColor.Rgb) {
-      TerminalColor.Rgb(ArgbBlending.over(sample.argb, backdrop.argb))
-    } else {
-      sample
-    }
-  }
+  private fun resolveHalf(
+    sample: TerminalColor.Rgb?,
+    backdrop: TerminalColor,
+    defaultBackdrop: TerminalColor.Rgb?,
+  ): TerminalColor =
+    if (sample == null) backdrop else blendOverBackdrop(sample, backdrop, defaultBackdrop)
 
   internal fun mapTileCoord(coord: Double, size: Int, tileMode: Int): Int {
     if (!coord.isFinite() || size <= 0) return -1
