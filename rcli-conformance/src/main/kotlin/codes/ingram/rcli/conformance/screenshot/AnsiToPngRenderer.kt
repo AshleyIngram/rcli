@@ -38,9 +38,9 @@ object AnsiToPngRenderer {
   private const val DEFAULT_CELL_WIDTH_PX = 10
   private const val DEFAULT_CELL_HEIGHT_PX = 20
   private const val MAX_IMAGE_DIMENSION_PX = 16_384
-  private const val DARK_BG_ARGB = 0xFF181A1F.toInt()
+  internal const val DARK_BG_ARGB = 0xFF181A1F.toInt()
   private const val DARK_FG_ARGB = 0xFFE6EDF3.toInt()
-  private const val LIGHT_BG_ARGB = 0xFFFAFAFA.toInt()
+  internal const val LIGHT_BG_ARGB = 0xFFFAFAFA.toInt()
   private const val LIGHT_FG_ARGB = 0xFF1F2328.toInt()
   private const val DIM_ALPHA_FACTOR = 0.55f
 

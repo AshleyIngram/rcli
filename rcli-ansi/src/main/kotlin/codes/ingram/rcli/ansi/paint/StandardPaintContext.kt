@@ -37,12 +37,16 @@ class StandardPaintContext(
   context: RemoteContext,
   metrics: TerminalMetrics,
   surface: TerminalSurfaceWriter,
+  internal val defaultBackdrop: TerminalColor.Rgb? = null,
 ) : PaintContext(context) {
   internal var metrics: TerminalMetrics = metrics
     private set
 
   internal var surface: TerminalSurfaceWriter = surface
     private set
+
+  internal val activeDefaultBackdrop: TerminalColor.Rgb?
+    get() = if (savedMainState == null) defaultBackdrop else null
 
   internal val paintStateStack: PaintStateStack = PaintStateStack()
   internal var matrixStack: MatrixStack = MatrixStack()
@@ -286,6 +290,7 @@ class StandardPaintContext(
         graphemes = graphemes,
         fg = fg,
         attrs = StandardPaintSupport.resolveTextAttrs(paintStateStack.current),
+        defaultBackdrop = activeDefaultBackdrop,
       )
     }
   }
@@ -358,6 +363,7 @@ class StandardPaintContext(
             graphemes = line.graphemes,
             fg = fg,
             attrs = attrs,
+            defaultBackdrop = activeDefaultBackdrop,
           )
         }
       }
@@ -464,6 +470,7 @@ class StandardPaintContext(
             worldYTop = wyTop,
             worldYBot = wyBot,
             backdrop = backdrop,
+            defaultBackdrop = activeDefaultBackdrop,
           ) ?: return@forEachIndexed
         grid[col, row] = cell
       }
@@ -490,12 +497,7 @@ class StandardPaintContext(
             localX = inverse.mapLocalX(wx, wy),
             localY = inverse.mapLocalY(wx, wy),
           ) ?: return@forEachIndexed
-        val bg =
-          if (!ArgbBlending.isOpaque(sampled.argb) && backdrop is TerminalColor.Rgb) {
-            TerminalColor.Rgb(ArgbBlending.over(sampled.argb, backdrop.argb))
-          } else {
-            sampled
-          }
+        val bg = blendOverBackdrop(sampled, backdrop, activeDefaultBackdrop)
         grid[col, row] = Cell(grapheme = " ", bg = bg)
       }
     }
@@ -503,8 +505,8 @@ class StandardPaintContext(
 
   /**
    * Fills [rect] with [color], showing a translucent one over the background already in each cell.
-   * A cell still on the terminal's own background, whose color is unknown, takes the color as it
-   * is.
+   * A cell still on the terminal's own background blends over [activeDefaultBackdrop] when known,
+   * or takes [color] as-is when [activeDefaultBackdrop] is `null`.
    */
   private fun fillBlended(rect: CellRect, color: TerminalColor.Rgb) {
     val grid = surface.grid
@@ -517,12 +519,7 @@ class StandardPaintContext(
       // Read first: writing over half of a wide character also resets the other half.
       val backdrops = List(visible.width) { grid[visible.left + it, row].bg }
       backdrops.forEachIndexed { offset, backdrop ->
-        val bg =
-          if (backdrop is TerminalColor.Rgb) {
-            TerminalColor.Rgb(ArgbBlending.over(color.argb, backdrop.argb))
-          } else {
-            color
-          }
+        val bg = blendOverBackdrop(color, backdrop, activeDefaultBackdrop)
         grid[visible.left + offset, row] = Cell(grapheme = " ", bg = bg)
       }
     }

@@ -189,6 +189,7 @@ internal object StandardPaintSupport {
     graphemes: List<GraphemeCluster>,
     fg: TerminalColor,
     attrs: CellAttrs,
+    defaultBackdrop: TerminalColor.Rgb? = null,
   ) {
     val clip = grid.currentClip
     if (clip.isEmpty || row !in clip.top until clip.bottom) return
@@ -213,7 +214,7 @@ internal object StandardPaintSupport {
         grid[targetCol, row] =
           Cell(
             grapheme = cluster.text,
-            fg = resolveTextForeground(fg, resolvedBg),
+            fg = resolveTextForeground(fg, resolvedBg, defaultBackdrop),
             bg = resolvedBg,
             attrs = attrs,
             displayWidth = width,
@@ -224,12 +225,34 @@ internal object StandardPaintSupport {
   }
 }
 
-private fun resolveTextForeground(fg: TerminalColor, bg: TerminalColor): TerminalColor =
-  if (fg is TerminalColor.Rgb && !ArgbBlending.isOpaque(fg.argb) && bg is TerminalColor.Rgb) {
-    TerminalColor.Rgb(ArgbBlending.over(fg.argb, bg.argb))
+private fun resolveTextForeground(
+  fg: TerminalColor,
+  bg: TerminalColor,
+  defaultBackdrop: TerminalColor.Rgb?,
+): TerminalColor = if (fg is TerminalColor.Rgb) blendOverBackdrop(fg, bg, defaultBackdrop) else fg
+
+/**
+ * Alpha-blends translucent [sampled] over [backdrop], falling back to [defaultBackdrop] when
+ * [backdrop] is [TerminalColor.Default]. Returns [sampled] unchanged when opaque or when no RGB
+ * backdrop is available.
+ */
+internal fun blendOverBackdrop(
+  sampled: TerminalColor.Rgb,
+  backdrop: TerminalColor,
+  defaultBackdrop: TerminalColor.Rgb? = null,
+): TerminalColor.Rgb {
+  if (ArgbBlending.isOpaque(sampled.argb)) return sampled
+  val effectiveBackdrop =
+    when (backdrop) {
+      is TerminalColor.Rgb -> backdrop
+      TerminalColor.Default -> defaultBackdrop
+    }
+  return if (effectiveBackdrop != null) {
+    TerminalColor.Rgb(ArgbBlending.over(sampled.argb, effectiveBackdrop.argb))
   } else {
-    fg
+    sampled
   }
+}
 
 private const val CELL_SNAP_EPSILON: Double = 1e-5
 private const val MAX_CELL_SNAP_EPSILON: Double = 1e-2
