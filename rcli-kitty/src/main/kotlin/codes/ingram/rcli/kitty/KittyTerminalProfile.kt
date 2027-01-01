@@ -20,13 +20,14 @@ import java.util.Collections
  * Skiko-rasterized Kitty Graphics Protocol (`APC G`) layers via [KittyHybridPaintContext]. Declares
  * an explicit [SupportLevel] for all 184 wire operations registered in
  * `Operations.getAllKnownOperations(CoreDocument.getDocumentApiLevel())`:
- * - [SupportLevel.SUPPORTED] (164): All 113 baseline [StandardTerminalProfile] core/layout opcodes
- *   plus 51 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer/offscreen opcodes.
+ * - [SupportLevel.SUPPORTED] (165): All 113 baseline [StandardTerminalProfile] core/layout opcodes
+ *   plus 52 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer/offscreen/shader
+ *   opcodes.
  * - [SupportLevel.APPROXIMATED] (3): `TEXT_MEASURE`, `ATTRIBUTE_TEXT`, and `DRAW_TEXT_ON_CIRCLE`
  *   (native monospace approximation unless Skiko fallback is forced or custom font bytes are bound;
  *   `DRAW_TEXT_ON_CIRCLE` currently ignores `alignment` and `placement`).
- * - [SupportLevel.UNSUPPORTED] (17): AGSL shaders, custom views, 2D mesh matrices, audio/sound,
- *   haptics, and experimental 3D / vector-expression opcodes.
+ * - [SupportLevel.UNSUPPORTED] (16): Custom views, 2D mesh matrices, audio/sound, haptics, and
+ *   experimental 3D / vector-expression opcodes.
  */
 data class KittyTerminalProfile(
   val ansiLevel: AnsiLevel = AnsiLevel.TRUECOLOR,
@@ -77,9 +78,9 @@ data class KittyTerminalProfile(
     const val PROFILE_ID: String = "kitty"
 
     /**
-     * 50 opcodes upgraded to [SupportLevel.SUPPORTED] over [StandardTerminalProfile]: 18 vector &
+     * 52 opcodes upgraded to [SupportLevel.SUPPORTED] over [StandardTerminalProfile]: 18 vector &
      * bitmap, 8 transform & clip, 11 shapes/borders/rounded clips/path text/bitmap fonts, 5 text
-     * rendering, and 8 Skiko-exclusive (`UNSUPPORTED` -> `SUPPORTED`).
+     * rendering, and 10 Skiko-exclusive (`UNSUPPORTED` -> `SUPPORTED`).
      */
     private val UPGRADED_TO_SUPPORTED_OPCODES: IntArray =
       intArrayOf(
@@ -129,13 +130,14 @@ data class KittyTerminalProfile(
         Operations.LAYOUT_TEXT,
         Operations.CORE_TEXT,
         Operations.TEXT_STYLE,
-        // 9 Skiko-exclusive upgrades (UNSUPPORTED -> SUPPORTED)
+        // 10 Skiko-exclusive upgrades (UNSUPPORTED -> SUPPORTED)
         Operations.CLIP_PATH,
         Operations.MODIFIER_CLIP_PATH,
         Operations.ADD_MESH_2D,
         Operations.DRAW_MESH_2D,
         Operations.MATRIX_FROM_PATH,
         Operations.DATA_FONT,
+        Operations.DATA_SHADER,
         Operations.MODIFIER_GRAPHICS_LAYER,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN_ON_PATH,
         Operations.DRAW_TO_BITMAP,

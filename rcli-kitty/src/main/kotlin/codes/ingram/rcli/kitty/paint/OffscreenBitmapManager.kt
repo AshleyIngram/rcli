@@ -10,6 +10,7 @@ import codes.ingram.rcli.kitty.raster.FloatRect
 import codes.ingram.rcli.kitty.raster.SkikoCanvasBackend
 import codes.ingram.rcli.kitty.raster.SkikoPathRegistry
 import codes.ingram.rcli.kitty.raster.drawBitmap
+import org.jetbrains.skia.Shader
 
 /** Active offscreen `DRAW_TO_BITMAP` target frame owned by [OffscreenBitmapManager]. */
 internal class ActiveBitmapTarget(
@@ -32,6 +33,7 @@ internal class ActiveBitmapTarget(
 internal class OffscreenBitmapManager(
   private val paths: SkikoPathRegistry,
   private val bitmapResolver: (Int) -> DecodedBitmap?,
+  private val shaderResolver: (Int) -> Shader? = { null },
 ) {
   private val surfaces: HashMap<Int, SkikoCanvasBackend> = HashMap()
   private val snapshots: HashMap<Int, DecodedBitmap> = HashMap()
@@ -89,7 +91,7 @@ internal class OffscreenBitmapManager(
         existing
       } else {
         existing?.close()
-        SkikoCanvasBackend(width, height, paths, bitmapResolver).also { created ->
+        SkikoCanvasBackend(width, height, paths, bitmapResolver, shaderResolver).also { created ->
           surfaces[bitmapId] = created
           if (preserveExisting && initialBitmap != null) {
             created.drawBitmap(

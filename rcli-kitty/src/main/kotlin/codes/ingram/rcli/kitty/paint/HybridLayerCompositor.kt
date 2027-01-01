@@ -28,6 +28,7 @@ import org.jetbrains.skia.Matrix33
 import org.jetbrains.skia.Path
 import org.jetbrains.skia.RRect
 import org.jetbrains.skia.Rect
+import org.jetbrains.skia.Shader
 import org.jetbrains.skia.Surface
 
 /** Dual z-order compositing planes relative to native terminal text cells. */
@@ -74,10 +75,14 @@ private class OffscreenLayerEntry(
  * clip and matrix state (including immutable path clip snapshots), ensuring text-only frames
  * allocate zero native surfaces. Offscreen `GraphicsLayer`s render into isolated surfaces and defer
  * plane selection until [endGraphicsLayer] so layer transforms and blur route to the true z-plane.
+ *
+ * When provided, [shaderResolver] must return a freshly allocated [Shader] per call; each backend
+ * closes the returned [Shader] after completing the draw operation.
  */
 class HybridLayerCompositor(
   val metrics: TerminalMetrics,
   private val bitmapResolver: (Int) -> DecodedBitmap? = { null },
+  private val shaderResolver: (Int) -> Shader? = { null },
 ) : AutoCloseable {
   /** Shared compiled path registry used by both background and foreground Skiko planes. */
   val paths: SkikoPathRegistry = SkikoPathRegistry()
@@ -100,7 +105,7 @@ class HybridLayerCompositor(
   private var nonRectClipCount: Int = 0
   private val offscreenLayers: ArrayDeque<OffscreenLayerEntry> = ArrayDeque()
   internal val offscreenBitmaps: OffscreenBitmapManager =
-    OffscreenBitmapManager(paths, bitmapResolver)
+    OffscreenBitmapManager(paths, bitmapResolver, shaderResolver)
   private var flushed: Boolean = false
   private var closed: Boolean = false
 
@@ -258,7 +263,7 @@ class HybridLayerCompositor(
         w.toLong() * h.toLong() <= SkikoCanvasBackend.MAX_SURFACE_PIXELS
     val allocW = if (valid) w else 1
     val allocH = if (valid) h else 1
-    val offscreen = SkikoCanvasBackend(allocW, allocH, paths, bitmapResolver)
+    val offscreen = SkikoCanvasBackend(allocW, allocH, paths, bitmapResolver, shaderResolver)
     offscreenLayers.addLast(OffscreenLayerEntry(offscreen, allocW, allocH, valid, parentMatrix))
   }
 
@@ -341,7 +346,8 @@ class HybridLayerCompositor(
       existing.setMatrix(currentMatrix)
       return existing
     }
-    val created = SkikoCanvasBackend(surfaceWidth, surfaceHeight, paths, bitmapResolver)
+    val created =
+      SkikoCanvasBackend(surfaceWidth, surfaceHeight, paths, bitmapResolver, shaderResolver)
     var committed = false
     try {
       replayClips(created, clipFrames, currentMatrix)

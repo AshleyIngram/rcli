@@ -23,6 +23,7 @@ import codes.ingram.rcli.kitty.raster.FloatRect
 import codes.ingram.rcli.kitty.raster.Mesh2D
 import codes.ingram.rcli.kitty.raster.PixelRect
 import codes.ingram.rcli.kitty.raster.SkikoCanvasBackend
+import codes.ingram.rcli.kitty.raster.SkikoRuntimeShaderRegistry
 import codes.ingram.rcli.kitty.raster.allFinite
 import codes.ingram.rcli.kitty.raster.buildPathFromData
 import codes.ingram.rcli.kitty.raster.drawArc
@@ -40,6 +41,7 @@ import java.util.HashMap
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import org.jetbrains.skia.Shader
 
 private class SyncedPathEntry(
   val data: FloatArray?,
@@ -81,8 +83,10 @@ class KittyHybridPaintContext(
   private val syncedPaths: HashMap<Int, SyncedPathEntry> = HashMap()
   private val meshes: HashMap<Int, Mesh2D> = HashMap()
   internal var lastNativeTextBounds: NativeTextBoundsMeasurement? = null
+  internal val runtimeShaders: SkikoRuntimeShaderRegistry = SkikoRuntimeShaderRegistry()
 
-  internal val compositor: HybridLayerCompositor = HybridLayerCompositor(metrics, ::resolveBitmap)
+  internal val compositor: HybridLayerCompositor =
+    HybridLayerCompositor(metrics, ::resolveBitmap, ::resolveRuntimeShader)
 
   override fun savePaint() = paintStack.savePaint()
 
@@ -128,7 +132,11 @@ class KittyHybridPaintContext(
 
   override fun close() {
     lastNativeTextBounds = null
-    compositor.close()
+    try {
+      compositor.close()
+    } finally {
+      runtimeShaders.close()
+    }
     syncedPaths.clear()
     meshes.clear()
     glFrames.clear()
@@ -694,15 +702,6 @@ class KittyHybridPaintContext(
     }
   }
 
-  internal fun popGridClip() {
-    try {
-      surface.grid.popClip()
-      gridClipDepth--
-    } catch (_: IllegalStateException) {
-      gridClipDepth = 0
-    }
-  }
-
   internal fun resolveBitmap(id: Int): DecodedBitmap? =
     compositor.offscreenBitmaps.resolveSnapshot(id)
       ?: (mContext as? TerminalRemoteContext)?.getBitmap(id)
@@ -723,6 +722,21 @@ class KittyHybridPaintContext(
       // Overflowing finite transforms leave currentMatrix intact.
     }
   }
+}
+
+internal fun KittyHybridPaintContext.popGridClip() {
+  try {
+    surface.grid.popClip()
+    gridClipDepth--
+  } catch (_: IllegalStateException) {
+    gridClipDepth = 0
+  }
+}
+
+internal fun KittyHybridPaintContext.resolveRuntimeShader(shaderId: Int): Shader? {
+  val shaderData = context.getShader(shaderId) ?: return null
+  val source = context.getText(shaderData.shaderTextId) ?: return null
+  return runtimeShaders.buildShader(shaderData, source, ::resolveBitmap)
 }
 
 private fun safeTextSize(paint: PaintState, metrics: TerminalMetrics): Float =

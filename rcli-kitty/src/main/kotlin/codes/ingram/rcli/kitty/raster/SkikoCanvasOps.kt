@@ -84,7 +84,7 @@ fun SkikoCanvasBackend.drawRect(
 ) {
   checkNotClosed()
   val rect = FloatRect.normalizedOrNull(left, top, right, bottom) ?: return
-  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
     activeCanvas.drawRect(Rect.makeLTRB(rect.left, rect.top, rect.right, rect.bottom), skPaint)
   }
   markDirtyLocalRect(rect.left, rect.top, rect.right, rect.bottom, drawPad(paint))
@@ -115,7 +115,7 @@ fun SkikoCanvasBackend.drawRoundRect(
       radiusX.coerceAtLeast(0f),
       radiusY.coerceAtLeast(0f),
     )
-  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
     activeCanvas.drawRRect(rrect, skPaint)
   }
   markDirtyLocalRect(rect.left, rect.top, rect.right, rect.bottom, drawPad(paint))
@@ -131,7 +131,7 @@ fun SkikoCanvasBackend.drawOval(
 ) {
   checkNotClosed()
   if (!FloatRect(left, top, right, bottom).isValid) return
-  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
     activeCanvas.drawOval(Rect.makeLTRB(left, top, right, bottom), skPaint)
   }
   markDirtyLocalRect(left, top, right, bottom, drawPad(paint))
@@ -146,7 +146,7 @@ fun SkikoCanvasBackend.drawCircle(
 ) {
   checkNotClosed()
   if (!allFinite(centerX, centerY, radius) || radius <= 0f) return
-  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
     activeCanvas.drawCircle(centerX, centerY, radius, skPaint)
   }
   markDirtyLocalRect(
@@ -168,7 +168,7 @@ fun SkikoCanvasBackend.drawArc(
 ) {
   checkNotClosed()
   if (!bounds.isValid || !allFinite(startAngle, sweepAngle) || sweepAngle == 0f) return
-  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
     activeCanvas.drawArc(
       bounds.left,
       bounds.top,
@@ -193,7 +193,7 @@ fun SkikoCanvasBackend.drawLine(
 ) {
   checkNotClosed()
   if (!allFinite(x1, y1, x2, y2)) return
-  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
     activeCanvas.drawLine(x1, y1, x2, y2, skPaint)
   }
   val pad = max(1f, drawPad(paint, forceStroke = true))
@@ -287,6 +287,7 @@ fun SkikoCanvasBackend.drawMesh2D(
       bitmapResolver,
       paths::get,
       activeDeviceScale,
+      shaderResolver = shaderResolver,
       overrideShader = textureShader,
     ) { skPaint ->
       activeCanvas.drawVertices(
@@ -318,7 +319,7 @@ fun SkikoCanvasBackend.drawText(
   val safeText = sanitizeUtf16(text)
   withResolvedFont(paint, fontBytes) { font ->
     var ink: Rect? = null
-    withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+    withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
       activeCanvas.drawString(safeText, x, y, font, skPaint)
       ink = font.measureText(safeText, skPaint)
     }
@@ -385,7 +386,8 @@ internal fun SkikoCanvasBackend.drawTextOnPath(
       if (visibleGlyphs.isNotEmpty()) {
         TextBlob.makeFromRSXform(visibleGlyphs.toShortArray(), xforms.toTypedArray(), font)?.use {
           blob ->
-          withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+          withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) {
+            skPaint ->
             activeCanvas.drawTextBlob(blob, 0f, 0f, skPaint)
           }
           val bounds = path.bounds
@@ -439,7 +441,7 @@ private fun collectPathGlyphs(
 private fun SkikoCanvasBackend.drawSkiaPath(path: Path, paint: PaintState) {
   val isInverseFill = path.fillMode.isInverse
   if (!isInverseFill && path.isEmpty) return
-  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale) { skPaint ->
+  withSkiaPaint(paint, bitmapResolver, paths::get, activeDeviceScale, shaderResolver) { skPaint ->
     activeCanvas.drawPath(path, skPaint)
   }
   if (isInverseFill) {

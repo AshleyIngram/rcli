@@ -144,6 +144,7 @@ internal fun withSkiaPaint(
   bitmapResolver: (Int) -> DecodedBitmap?,
   pathResolver: (Int) -> Path?,
   deviceScale: Double,
+  shaderResolver: (Int) -> Shader? = { null },
   overrideShader: Shader? = null,
   block: (Paint) -> Unit,
 ) {
@@ -153,7 +154,7 @@ internal fun withSkiaPaint(
   var paint: Paint? = null
   try {
     if (overrideShader == null) {
-      ownedShader = resolvePaintShader(paintState, bitmapResolver)
+      ownedShader = resolvePaintShader(paintState, bitmapResolver, shaderResolver)
     }
     val activeShader = overrideShader ?: ownedShader
     colorFilter =
@@ -192,6 +193,7 @@ internal fun withBitmapSkiaPaint(paintState: PaintState, block: (Paint) -> Unit)
 private fun resolvePaintShader(
   paintState: PaintState,
   bitmapResolver: (Int) -> DecodedBitmap?,
+  shaderResolver: (Int) -> Shader?,
 ): Shader? =
   paintState.gradient?.let { buildGradientShader(it) }
     ?: paintState.textureShader?.let { spec ->
@@ -206,6 +208,7 @@ private fun resolvePaintShader(
         )
       }
     }
+    ?: paintState.shaderId.takeIf { it != 0 }?.let(shaderResolver)
 
 private fun configureSkiaPaint(
   paint: Paint,
