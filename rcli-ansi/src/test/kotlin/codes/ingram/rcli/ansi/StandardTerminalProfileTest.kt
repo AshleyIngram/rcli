@@ -56,8 +56,8 @@ class StandardTerminalProfileTest {
     assertThat(profile.classifiedOpcodes).isSameInstanceAs(otherProfile.classifiedOpcodes)
     val countsByLevel = profile.classifiedOpcodes.values.groupingBy { it }.eachCount()
     assertThat(countsByLevel[SupportLevel.SUPPORTED]).isEqualTo(113)
-    assertThat(countsByLevel[SupportLevel.APPROXIMATED]).isEqualTo(45)
-    assertThat(countsByLevel[SupportLevel.UNSUPPORTED]).isEqualTo(26)
+    assertThat(countsByLevel[SupportLevel.APPROXIMATED]).isEqualTo(49)
+    assertThat(countsByLevel[SupportLevel.UNSUPPORTED]).isEqualTo(22)
     for ((opcode, level) in profile.classifiedOpcodes) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(level)
     }
@@ -192,17 +192,21 @@ class StandardTerminalProfileTest {
         Operations.DRAW_BITMAP,
         Operations.DRAW_BITMAP_INT,
         Operations.DRAW_BITMAP_SCALED,
+        Operations.DRAW_TO_BITMAP,
         Operations.CLIP_RECT,
+        Operations.CLIP_PATH,
         Operations.MODIFIER_CLIP_RECT,
+        Operations.MODIFIER_CLIP_PATH,
         Operations.MATRIX_SAVE,
         Operations.MATRIX_RESTORE,
         Operations.MATRIX_TRANSLATE,
         Operations.MATRIX_SCALE,
         Operations.MATRIX_ROTATE,
         Operations.MATRIX_SKEW,
+        Operations.MATRIX_FROM_PATH,
       )
 
-    assertThat(expectedApproximated).hasSize(45)
+    assertThat(expectedApproximated).hasSize(49)
     for (opcode in expectedApproximated) {
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.APPROXIMATED)
     }
@@ -225,8 +229,6 @@ class StandardTerminalProfileTest {
       listOf(
         Operations.DATA_SHADER,
         Operations.DATA_FONT,
-        Operations.CLIP_PATH,
-        Operations.MODIFIER_CLIP_PATH,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN_ON_PATH,
         Operations.LAYOUT_CUSTOM,
         Operations.ADD_MESH_2D,
@@ -246,12 +248,10 @@ class StandardTerminalProfileTest {
         Operations.SOUND_EXPRESSION,
         Operations.PLAY_SOUND,
         Operations.HAPTIC_FEEDBACK,
-        Operations.MATRIX_FROM_PATH,
-        Operations.DRAW_TO_BITMAP,
         Operations.MODIFIER_GRAPHICS_LAYER,
       )
 
-    assertThat(expectedClassifiedUnsupported).hasSize(26)
+    assertThat(expectedClassifiedUnsupported).hasSize(22)
     for (opcode in expectedClassifiedUnsupported) {
       assertThat(profile.classifiedOpcodes).containsKey(opcode)
       assertThat(profile.opcodeSupport(opcode)).isEqualTo(SupportLevel.UNSUPPORTED)
@@ -332,7 +332,7 @@ class StandardTerminalProfileTest {
     assertThat(report.isFullySupported).isFalse()
     assertThat(report.supportedOpcodeCount).isGreaterThan(0)
     assertThat(report.approximatedOpcodeCount).isGreaterThan(0)
-    assertThat(report.unsupportedOpcodeCount).isEqualTo(2)
+    assertThat(report.unsupportedOpcodeCount).isEqualTo(1)
     assertThat(byOpcode.getValue(Operations.HEADER).supportLevel).isEqualTo(SupportLevel.SUPPORTED)
     assertThat(byOpcode.getValue(Operations.LAYOUT_ROOT).supportLevel)
       .isEqualTo(SupportLevel.SUPPORTED)
@@ -347,7 +347,7 @@ class StandardTerminalProfileTest {
     assertThat(byOpcode.getValue(Operations.HAPTIC_FEEDBACK).supportLevel)
       .isEqualTo(SupportLevel.UNSUPPORTED)
     assertThat(byOpcode.getValue(Operations.CLIP_PATH).supportLevel)
-      .isEqualTo(SupportLevel.UNSUPPORTED)
+      .isEqualTo(SupportLevel.APPROXIMATED)
 
     val metrics = TerminalMetrics(columns = 44, rows = 14)
     val surface = FakeTerminalSurfaceWriter(columns = metrics.columns, rows = metrics.rows)

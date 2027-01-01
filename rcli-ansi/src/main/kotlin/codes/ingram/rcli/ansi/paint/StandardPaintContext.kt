@@ -185,9 +185,13 @@ class StandardPaintContext(
         right = right,
         bottom = bottom,
       )
-    surface.grid.pushClip(clipCellRect)
     val mappedPx = mapRectToPixelClip(matrixStack.current, left, top, right, bottom)
-    val nextPx = pixelClipStack.lastOrNull()?.intersect(mappedPx) ?: mappedPx
+    pushClipRect(clipCellRect, mappedPx)
+  }
+
+  internal fun pushClipRect(cellRect: CellRect, pixelRect: PixelClipRect) {
+    surface.grid.pushClip(cellRect)
+    val nextPx = pixelClipStack.lastOrNull()?.intersect(pixelRect) ?: pixelRect
     pixelClipStack.addLast(nextPx)
     currentClipDepth++
   }
@@ -666,7 +670,7 @@ class StandardPaintContext(
     )
   }
 
-  override fun clipPath(pathId: Int, regionOp: Int) = Unit
+  override fun clipPath(pathId: Int, regionOp: Int) = executeClipPath(pathId, regionOp)
 
   override fun matrixFromPath(pathId: Int, fraction: Float, vOffset: Float, flags: Int) {
     if (!StandardPaintSupport.allFinite(fraction, vOffset)) return
