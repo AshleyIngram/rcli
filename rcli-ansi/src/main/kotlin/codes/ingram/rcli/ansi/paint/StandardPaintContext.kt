@@ -35,17 +35,48 @@ import kotlin.math.atan2
 @Suppress("TooManyFunctions") // Mandatory subclass of upstream 40-abstract-method PaintContext
 class StandardPaintContext(
   context: RemoteContext,
-  internal val metrics: TerminalMetrics,
-  internal val surface: TerminalSurfaceWriter,
+  metrics: TerminalMetrics,
+  surface: TerminalSurfaceWriter,
 ) : PaintContext(context) {
-  internal val paintStateStack: PaintStateStack = PaintStateStack()
-  internal val matrixStack: MatrixStack = MatrixStack()
+  internal var metrics: TerminalMetrics = metrics
+    private set
 
-  private val clipDepthStack: ArrayDeque<Int> = ArrayDeque()
-  private val pixelClipStack: ArrayDeque<PixelClipRect> = ArrayDeque()
-  private var currentClipDepth: Int = 0
+  internal var surface: TerminalSurfaceWriter = surface
+    private set
+
+  internal val paintStateStack: PaintStateStack = PaintStateStack()
+  internal var matrixStack: MatrixStack = MatrixStack()
+    private set
+
+  internal var clipDepthStack: ArrayDeque<Int> = ArrayDeque()
+    private set
+
+  internal var pixelClipStack: ArrayDeque<PixelClipRect> = ArrayDeque()
+    private set
+
+  internal var currentClipDepth: Int = 0
+    private set
+
   private val vectorDrawer: StandardVectorDrawer = StandardVectorDrawer(this)
   private val bitmapDrawer: HalfBlockBitmapDrawer = HalfBlockBitmapDrawer(this)
+  internal val offscreenBitmaps: StandardOffscreenBitmaps = StandardOffscreenBitmaps()
+  internal var savedMainState: SavedCanvasState? = null
+
+  internal fun swapCanvasState(
+    newSurface: TerminalSurfaceWriter,
+    newMetrics: TerminalMetrics,
+    newMatrixStack: MatrixStack,
+    newClipDepthStack: ArrayDeque<Int>,
+    newPixelClipStack: ArrayDeque<PixelClipRect>,
+    newClipDepth: Int,
+  ) {
+    surface = newSurface
+    metrics = newMetrics
+    matrixStack = newMatrixStack
+    clipDepthStack = newClipDepthStack
+    pixelClipStack = newPixelClipStack
+    currentClipDepth = newClipDepth
+  }
 
   override fun savePaint() {
     paintStateStack.savePaint()
@@ -72,6 +103,10 @@ class StandardPaintContext(
    * unbalanced clips.
    */
   override fun reset() {
+    if (savedMainState != null) {
+      offscreenBitmaps.finishActiveTarget()
+      restoreMainCanvasState()
+    }
     while (currentClipDepth > 0) {
       try {
         surface.grid.popClip()
@@ -392,7 +427,7 @@ class StandardPaintContext(
   }
 
   internal fun resolveBitmap(id: Int): DecodedBitmap? =
-    (mContext as? TerminalRemoteContext)?.getBitmap(id)
+    offscreenBitmaps.resolveSnapshot(id) ?: (mContext as? TerminalRemoteContext)?.getBitmap(id)
 
   private fun fillAxisAlignedRect(cellRect: CellRect, paint: PaintState) {
     val texture = TextureShaderSampler.resolve(paint, ::resolveBitmap)
@@ -634,7 +669,10 @@ class StandardPaintContext(
     }
   }
 
-  override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) = Unit
+  override fun drawToBitmap(bitmapId: Int, mode: Int, color: Int) =
+    executeDrawToBitmap(bitmapId, mode, color)
+
+  override fun releaseOffscreenBitmaps() = executeReleaseOffscreenBitmaps()
 
   override fun startGraphicsLayer(w: Int, h: Int) = Unit
 
@@ -643,7 +681,16 @@ class StandardPaintContext(
   override fun endGraphicsLayer() = Unit
 }
 
-private data class PixelClipRect(
+internal class SavedCanvasState(
+  val surface: TerminalSurfaceWriter,
+  val metrics: TerminalMetrics,
+  val matrixStack: MatrixStack,
+  val clipDepthStack: ArrayDeque<Int>,
+  val pixelClipStack: ArrayDeque<PixelClipRect>,
+  val currentClipDepth: Int,
+)
+
+internal data class PixelClipRect(
   val left: Double,
   val top: Double,
   val right: Double,
