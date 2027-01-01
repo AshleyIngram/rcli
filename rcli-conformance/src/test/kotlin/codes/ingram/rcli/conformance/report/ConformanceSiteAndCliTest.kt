@@ -137,8 +137,8 @@ class ConformanceSiteAndCliTest {
     assertThat(standard.approximatedCount).isEqualTo(50)
     assertThat(standard.unsupportedCount).isEqualTo(11)
     val kitty = liveReport.profiles.first { it.profileId == "kitty" }
-    assertThat(kitty.supportedCount).isEqualTo(165)
-    assertThat(kitty.approximatedCount).isEqualTo(3)
+    assertThat(kitty.supportedCount).isEqualTo(166)
+    assertThat(kitty.approximatedCount).isEqualTo(2)
     assertThat(kitty.unsupportedCount).isEqualTo(6)
     val tiers = liveReport.tiers.associateBy { it.tierId }
     assertThat(tiers.getValue("Tier 0").passed).isEqualTo(368)

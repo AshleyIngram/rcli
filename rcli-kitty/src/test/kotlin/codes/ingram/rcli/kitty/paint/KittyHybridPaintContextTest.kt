@@ -2,6 +2,7 @@ package codes.ingram.rcli.kitty.paint
 
 import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.operations.ClipPath
+import androidx.compose.remote.core.operations.DrawTextOnCircle
 import androidx.compose.remote.core.operations.MatrixFromPath
 import androidx.compose.remote.core.operations.PathCombine
 import androidx.compose.remote.core.operations.PathData
@@ -23,6 +24,7 @@ import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.core.surface.TextScale
 import codes.ingram.rcli.core.surface.UnderlineStyle
 import java.util.HashMap
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -1478,5 +1480,83 @@ class KittyHybridPaintContextPathLifecycleTest {
       it.matrixRotate(90f, Float.NEGATIVE_INFINITY, 0f)
       assertEquals(Matrix2D.IDENTITY, it.currentMatrix)
     }
+  }
+
+  @Test
+  fun drawTextOnCircle_alignmentAndPlacement_rendersDistinctInkPositions() {
+    fun renderCenterOfMassX(alignment: Int, placement: Int): Double {
+      val wideMetrics =
+        TerminalMetrics(columns = 32, rows = 16, cellPixelWidth = 8f, cellPixelHeight = 16f)
+      val remote = TerminalRemoteContext()
+      val surface = MutableTerminalSurface(wideMetrics.columns, wideMetrics.rows)
+      val ctx = KittyHybridPaintContext(remote, wideMetrics, surface)
+      remote.loadText(1, "HELLO")
+      ctx.use {
+        applySolidColor(it, 0xFFFF2222.toInt(), textSize = 18f)
+        it.drawTextOnCircle(
+          textId = 1,
+          centerX = 128f,
+          centerY = 128f,
+          radius = 72f,
+          startAngle = 270f,
+          warpRadiusOffset = 0f,
+          alignment = alignment,
+          placement = placement,
+        )
+        it.endFrame()
+      }
+      val layer = surface.buildFrame().graphicsLayers.single()
+      val rgba = layer.copyRgbaPixels()
+      var sumX = 0.0
+      var count = 0
+      for (y in 0 until layer.pixelHeight) {
+        for (x in 0 until layer.pixelWidth) {
+          val alpha = rgba[(y * layer.pixelWidth + x) * 4 + 3].toInt() and 0xFF
+          if (alpha > 32) {
+            sumX += (layer.bounds.left * wideMetrics.cellPixelWidth) + x
+            count++
+          }
+        }
+      }
+      assertTrue(
+        count > 20,
+        "Expected rendered ink pixels for alignment=$alignment placement=$placement",
+      )
+      return sumX / count
+    }
+
+    val startOutside =
+      renderCenterOfMassX(
+        DrawTextOnCircle.Alignment.START.ordinal,
+        DrawTextOnCircle.Placement.OUTSIDE.ordinal,
+      )
+    val centerOutside =
+      renderCenterOfMassX(
+        DrawTextOnCircle.Alignment.CENTER.ordinal,
+        DrawTextOnCircle.Placement.OUTSIDE.ordinal,
+      )
+    val endOutside =
+      renderCenterOfMassX(
+        DrawTextOnCircle.Alignment.END.ordinal,
+        DrawTextOnCircle.Placement.OUTSIDE.ordinal,
+      )
+    val startInside =
+      renderCenterOfMassX(
+        DrawTextOnCircle.Alignment.START.ordinal,
+        DrawTextOnCircle.Placement.INSIDE.ordinal,
+      )
+
+    // At 270 deg (top of circle): OUTSIDE sweeps clockwise (rightward), so START > CENTER > END.
+    assertTrue(
+      startOutside > centerOutside + 10.0,
+      "startOutside=$startOutside centerOutside=$centerOutside",
+    )
+    assertTrue(
+      centerOutside > endOutside + 10.0,
+      "centerOutside=$centerOutside endOutside=$endOutside",
+    )
+    assertTrue(abs(centerOutside - 128.0) < 12.0, "centerOutside=$centerOutside")
+    // INSIDE sweeps counter-clockwise (leftward), opposite of START+OUTSIDE.
+    assertTrue(startInside < 128.0 - 10.0, "startInside=$startInside")
   }
 }
