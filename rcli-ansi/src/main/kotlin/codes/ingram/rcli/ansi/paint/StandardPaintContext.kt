@@ -39,6 +39,9 @@ class StandardPaintContext(
   surface: TerminalSurfaceWriter,
   internal val defaultBackdrop: TerminalColor.Rgb? = null,
 ) : PaintContext(context) {
+  internal val rootMetrics: TerminalMetrics = metrics
+  internal val rootSurface: TerminalSurfaceWriter = surface
+
   internal var metrics: TerminalMetrics = metrics
     private set
 
@@ -46,7 +49,7 @@ class StandardPaintContext(
     private set
 
   internal val activeDefaultBackdrop: TerminalColor.Rgb?
-    get() = if (savedMainState == null) defaultBackdrop else null
+    get() = if (savedMainState == null && graphicsLayers.isEmpty) defaultBackdrop else null
 
   internal val paintStateStack: PaintStateStack = PaintStateStack()
   internal var matrixStack: MatrixStack = MatrixStack()
@@ -62,8 +65,9 @@ class StandardPaintContext(
     private set
 
   private val vectorDrawer: StandardVectorDrawer = StandardVectorDrawer(this)
-  private val bitmapDrawer: HalfBlockBitmapDrawer = HalfBlockBitmapDrawer(this)
+  internal val bitmapDrawer: HalfBlockBitmapDrawer = HalfBlockBitmapDrawer(this)
   internal val offscreenBitmaps: StandardOffscreenBitmaps = StandardOffscreenBitmaps()
+  internal val graphicsLayers: StandardGraphicsLayers = StandardGraphicsLayers()
   internal var savedMainState: SavedCanvasState? = null
 
   internal fun swapCanvasState(
@@ -104,26 +108,9 @@ class StandardPaintContext(
    * Resets transform, clip, and paint stacks back to their root state.
    *
    * Safe and idempotent even if `surface.grid.reset()` was called beforehand after a frame with
-   * unbalanced clips.
+   * unbalanced clips, or if `drawToBitmap` and `startGraphicsLayer` were arbitrarily interleaved.
    */
-  override fun reset() {
-    if (savedMainState != null) {
-      offscreenBitmaps.finishActiveTarget()
-      restoreMainCanvasState()
-    }
-    while (currentClipDepth > 0) {
-      try {
-        surface.grid.popClip()
-        currentClipDepth--
-      } catch (_: IllegalStateException) {
-        currentClipDepth = 0
-      }
-    }
-    clipDepthStack.clear()
-    pixelClipStack.clear()
-    matrixStack.reset()
-    paintStateStack.reset()
-  }
+  override fun reset() = executeReset()
 
   override fun matrixSave() {
     matrixStack.save()
@@ -696,11 +683,11 @@ class StandardPaintContext(
 
   override fun releaseOffscreenBitmaps() = executeReleaseOffscreenBitmaps()
 
-  override fun startGraphicsLayer(w: Int, h: Int) = Unit
+  override fun startGraphicsLayer(w: Int, h: Int) = executeStartGraphicsLayer(w, h)
 
-  override fun setGraphicsLayer(attributes: HashMap<Int, Any>) = Unit
+  override fun setGraphicsLayer(attributes: HashMap<Int, Any>) = executeSetGraphicsLayer(attributes)
 
-  override fun endGraphicsLayer() = Unit
+  override fun endGraphicsLayer() = executeEndGraphicsLayer()
 }
 
 internal class SavedCanvasState(

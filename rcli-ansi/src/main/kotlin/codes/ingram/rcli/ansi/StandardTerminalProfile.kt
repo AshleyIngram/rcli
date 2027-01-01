@@ -25,11 +25,12 @@ import java.util.Collections
  * - [SupportLevel.APPROXIMATED]: Visual drawing primitives and metrics rendered through
  *   deterministic cell-grid fallbacks (monospace text measurement/drawing, box-drawing
  *   rects/borders, 2x4 Braille vector paths/shapes, half-block RGB bitmaps, offscreen bitmap
- *   targets, cell-snapped rectangular/path-bounds clips, and 2D affine/path-tangent transforms).
+ *   targets, graphics layers, cell-snapped rectangular/path-bounds clips, and 2D
+ *   affine/path-tangent transforms).
  * - [SupportLevel.UNSUPPORTED]: Operations parsed safely without stream desync that have no
  *   rendering or side-effect support in the Standard ANSI profile (AGSL shaders, custom embedded
  *   fonts, 2D/3D meshes, experimental 3D / vector-expression reserved opcodes, audio/sound,
- *   haptics, native custom views, and graphics layers).
+ *   haptics, and native custom views).
  *
  * @property ansiLevel Target ANSI color quantization depth exposed via [capabilities].
  * @property useQuadrantCanvas Configuration flag reserved for optional 2x2 quadrant sub-cell vector
@@ -277,8 +278,8 @@ class StandardTerminalProfile(
 
     /**
      * Cell-snapped rectangular and path-bounds clips (canvas and modifier) and 2D affine/path
-     * transforms tracked in `MatrixStack` (quantized onto character cells, Braille sub-cells, and
-     * inverse-sampled bitmaps).
+     * transforms and graphics layers tracked in `MatrixStack` / `StandardGraphicsLayers` (quantized
+     * onto character cells, Braille sub-cells, and inverse-sampled bitmaps).
      */
     private val APPROXIMATED_TRANSFORM_AND_CLIP_OPCODES: IntArray =
       intArrayOf(
@@ -293,13 +294,14 @@ class StandardTerminalProfile(
         Operations.MATRIX_SAVE,
         Operations.MATRIX_RESTORE,
         Operations.MATRIX_FROM_PATH,
+        Operations.MODIFIER_GRAPHICS_LAYER,
       )
 
     /**
      * Operations with no rendering or side-effect support in [StandardPaintContext] (parsed safely
      * by `remote-core` with zero stream desync): AGSL shaders, custom embedded fonts, 2D/3D meshes,
-     * experimental 3D / vector-expression reserved opcodes, audio/sound, haptics, native custom
-     * views, and graphics layers.
+     * experimental 3D / vector-expression reserved opcodes, audio/sound, haptics, and native custom
+     * views.
      */
     private val UNSUPPORTED_OPCODES: IntArray =
       intArrayOf(
@@ -326,7 +328,6 @@ class StandardTerminalProfile(
         Operations.HAPTIC_FEEDBACK,
         Operations.DATA_FONT,
         Operations.SOUND_EXPRESSION,
-        Operations.MODIFIER_GRAPHICS_LAYER,
       )
 
     private val CLASSIFIED_OPCODES: Map<Int, SupportLevel> = buildClassifiedOpcodes()

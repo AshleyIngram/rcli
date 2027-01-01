@@ -124,8 +124,8 @@ class ConformanceReportGeneratorTest {
 
     val standard = report.profiles.first { it.profileId == "standard" }
     assertThat(standard.supportedCount).isEqualTo(113)
-    assertThat(standard.approximatedCount).isEqualTo(49)
-    assertThat(standard.unsupportedCount).isEqualTo(12)
+    assertThat(standard.approximatedCount).isEqualTo(50)
+    assertThat(standard.unsupportedCount).isEqualTo(11)
     assertThat(standard.opcodes).hasSize(174)
     for (entry in standard.opcodes) {
       assertThat(entry.supportLevel).isEqualTo(standardProfile.opcodeSupport(entry.id))
@@ -141,7 +141,7 @@ class ConformanceReportGeneratorTest {
     }
 
     val markdown = ConformanceReportGenerator.renderMarkdown(report)
-    assertThat(markdown).contains("| `standard` | 113 | 49 | 12 | 93.1% |")
+    assertThat(markdown).contains("| `standard` | 113 | 50 | 11 | 93.7% |")
     assertThat(markdown).contains("| `kitty` | 165 | 3 | 6 | 96.6% |")
 
     val tiersById = report.tiers.associateBy { it.tierId }

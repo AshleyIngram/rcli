@@ -134,8 +134,8 @@ class ConformanceSiteAndCliTest {
     val liveReport = checkNotNull(ConformanceDiffTool.readReportOrNull(reportJson))
     val standard = liveReport.profiles.first { it.profileId == "standard" }
     assertThat(standard.supportedCount).isEqualTo(113)
-    assertThat(standard.approximatedCount).isEqualTo(49)
-    assertThat(standard.unsupportedCount).isEqualTo(12)
+    assertThat(standard.approximatedCount).isEqualTo(50)
+    assertThat(standard.unsupportedCount).isEqualTo(11)
     val kitty = liveReport.profiles.first { it.profileId == "kitty" }
     assertThat(kitty.supportedCount).isEqualTo(165)
     assertThat(kitty.approximatedCount).isEqualTo(3)
