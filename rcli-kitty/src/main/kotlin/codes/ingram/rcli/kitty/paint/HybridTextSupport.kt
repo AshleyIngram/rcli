@@ -1,8 +1,6 @@
 package codes.ingram.rcli.kitty.paint
 
 import androidx.compose.remote.core.RcPlatformServices
-import androidx.compose.remote.core.operations.PathData
-import androidx.compose.remote.core.operations.Utils
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.ansi.text.GraphemeCluster
 import codes.ingram.rcli.ansi.text.TerminalTextLayout
@@ -29,14 +27,11 @@ import codes.ingram.rcli.kitty.raster.sanitizeUtf16
 import codes.ingram.rcli.kitty.raster.toMatrix33
 import codes.ingram.rcli.kitty.raster.withResolvedFont
 import java.text.Bidi
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 import org.jetbrains.skia.Font
 import org.jetbrains.skia.Path
 
@@ -296,7 +291,6 @@ internal object HybridTextSupport {
   }
 }
 
-private const val CIRCLE_KAPPA: Double = 0.5522847498307936
 private const val STROKE_CAP_SQUARE: Int = 2
 private const val SQRT_2: Float = 1.4142136f
 
@@ -448,44 +442,6 @@ internal fun reorderRtlIfNeeded(
     }
   }
   return result
-}
-
-internal fun buildCircleArcPathData(
-  cx: Float,
-  cy: Float,
-  radius: Float,
-  startAngleDeg: Float,
-): FloatArray {
-  val out = FloatArray(41)
-  val startRad = startAngleDeg.toDouble() * (PI / 180.0)
-  var prevX = (cx + radius * cos(startRad)).toFloat()
-  var prevY = (cy + radius * sin(startRad)).toFloat()
-  var idx = 0
-  out[idx++] = Utils.asNan(PathData.MOVE)
-  out[idx++] = prevX
-  out[idx++] = prevY
-  val step = PI * 0.5
-  val k = radius.toDouble() * CIRCLE_KAPPA
-  for (q in 0 until 4) {
-    val a0 = startRad + q * step
-    val a1 = a0 + step
-    val endX = (cx + radius * cos(a1)).toFloat()
-    val endY = (cy + radius * sin(a1)).toFloat()
-    out[idx++] = Utils.asNan(PathData.CUBIC)
-    out[idx++] = prevX
-    out[idx++] = prevY
-    out[idx++] = (prevX - k * sin(a0)).toFloat()
-    out[idx++] = (prevY + k * cos(a0)).toFloat()
-    out[idx++] = (endX + k * sin(a1)).toFloat()
-    out[idx++] = (endY - k * cos(a1)).toFloat()
-    out[idx++] = endX
-    out[idx++] = endY
-    prevX = endX
-    prevY = endY
-  }
-  out[idx++] = Utils.asNan(PathData.CLOSE)
-  out[idx] = Utils.asNan(PathData.DONE)
-  return out
 }
 
 internal class TextBoundsInput(

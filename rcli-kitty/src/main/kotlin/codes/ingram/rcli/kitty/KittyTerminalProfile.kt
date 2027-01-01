@@ -20,12 +20,11 @@ import java.util.Collections
  * Skiko-rasterized Kitty Graphics Protocol (`APC G`) layers via [KittyHybridPaintContext]. Declares
  * an explicit [SupportLevel] for all 184 wire operations registered in
  * `Operations.getAllKnownOperations(CoreDocument.getDocumentApiLevel())`:
- * - [SupportLevel.SUPPORTED] (165): All 113 baseline [StandardTerminalProfile] core/layout opcodes
- *   plus 52 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer/offscreen/shader
+ * - [SupportLevel.SUPPORTED] (166): All 113 baseline [StandardTerminalProfile] core/layout opcodes
+ *   plus 53 upgraded visual/text/vector/bitmap/clip/transform/mesh/font/layer/offscreen/shader
  *   opcodes.
- * - [SupportLevel.APPROXIMATED] (3): `TEXT_MEASURE`, `ATTRIBUTE_TEXT`, and `DRAW_TEXT_ON_CIRCLE`
- *   (native monospace approximation unless Skiko fallback is forced or custom font bytes are bound;
- *   `DRAW_TEXT_ON_CIRCLE` currently ignores `alignment` and `placement`).
+ * - [SupportLevel.APPROXIMATED] (2): `TEXT_MEASURE` and `ATTRIBUTE_TEXT` (native monospace
+ *   approximation unless Skiko fallback is forced or custom font bytes are bound).
  * - [SupportLevel.UNSUPPORTED] (16): Custom views, 2D mesh matrices, audio/sound, haptics, and
  *   experimental 3D / vector-expression opcodes.
  */
@@ -112,7 +111,7 @@ data class KittyTerminalProfile(
         Operations.MATRIX_ROTATE,
         Operations.MATRIX_SAVE,
         Operations.MATRIX_RESTORE,
-        // 11 Shapes, Borders, Rounded Clips, Path Text & Bitmap Fonts
+        // 12 Shapes, Borders, Rounded Clips, Path/Circle Text & Bitmap Fonts
         Operations.DRAW_RECT,
         Operations.DRAW_ROUND_RECT,
         Operations.MODIFIER_ROUNDED_CLIP_RECT,
@@ -120,6 +119,7 @@ data class KittyTerminalProfile(
         Operations.MODIFIER_BORDER,
         Operations.MODIFIER_RIPPLE,
         Operations.DRAW_TEXT_ON_PATH,
+        Operations.DRAW_TEXT_ON_CIRCLE,
         Operations.DATA_BITMAP_FONT,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN,
         Operations.BITMAP_TEXT_MEASURE,

@@ -25,7 +25,6 @@ import codes.ingram.rcli.kitty.raster.PixelRect
 import codes.ingram.rcli.kitty.raster.SkikoCanvasBackend
 import codes.ingram.rcli.kitty.raster.SkikoRuntimeShaderRegistry
 import codes.ingram.rcli.kitty.raster.allFinite
-import codes.ingram.rcli.kitty.raster.buildPathFromData
 import codes.ingram.rcli.kitty.raster.drawArc
 import codes.ingram.rcli.kitty.raster.drawBitmap
 import codes.ingram.rcli.kitty.raster.drawCircle
@@ -593,20 +592,16 @@ class KittyHybridPaintContext(
     alignment: Int,
     placement: Int,
   ) {
-    compositor.checkNotClosed()
-    val text = getText(textId)?.takeIf { it.isNotEmpty() } ?: return
-    if (!allFinite(centerX, centerY, radius, startAngle, warpRadiusOffset) || radius <= 0f) return
-    val paint = paintStack.current
-    val fontBytes = resolveFontBytes(paint)
-    val pad = abs(warpRadiusOffset) + safeTextSize(paint, metrics) + strokePad(paint)
-    val pathData = buildCircleArcPathData(centerX, centerY, radius, startAngle)
-    val b =
-      mapDrawBounds(centerX - radius, centerY - radius, centerX + radius, centerY + radius, pad)
-    drawVector(b, paint) { backend ->
-      buildPathFromData(pathData)?.use { circlePath ->
-        backend.drawTextOnPath(text, circlePath, 0f, warpRadiusOffset, paint, fontBytes)
-      }
-    }
+    executeDrawTextOnCircle(
+      textId,
+      centerX,
+      centerY,
+      radius,
+      startAngle,
+      warpRadiusOffset,
+      alignment,
+      placement,
+    )
   }
 
   internal fun canUseNative(paint: PaintState, fontBytes: ByteArray?): Boolean =
@@ -739,7 +734,7 @@ internal fun KittyHybridPaintContext.resolveRuntimeShader(shaderId: Int): Shader
   return runtimeShaders.buildShader(shaderData, source, ::resolveBitmap)
 }
 
-private fun safeTextSize(paint: PaintState, metrics: TerminalMetrics): Float =
+internal fun safeTextSize(paint: PaintState, metrics: TerminalMetrics): Float =
   if (paint.textSize.isFinite() && paint.textSize > 0f) paint.textSize else metrics.cellPixelHeight
 
 private fun isTransparentSrcOver(paint: PaintState): Boolean =
