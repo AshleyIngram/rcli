@@ -24,13 +24,12 @@ import java.util.Collections
  *   managers, and structural modifiers executed faithfully by `remote-core`.
  * - [SupportLevel.APPROXIMATED]: Visual drawing primitives and metrics rendered through
  *   deterministic cell-grid fallbacks (monospace text measurement/drawing, box-drawing
- *   rects/borders, 2x4 Braille vector paths/shapes, half-block RGB bitmaps, cell-snapped
- *   rectangular clips, and 2D affine transforms).
+ *   rects/borders, 2x4 Braille vector paths/shapes, half-block RGB bitmaps, offscreen bitmap
+ *   targets, cell-snapped rectangular/path-bounds clips, and 2D affine/path-tangent transforms).
  * - [SupportLevel.UNSUPPORTED]: Operations parsed safely without stream desync that have no
  *   rendering or side-effect support in the Standard ANSI profile (AGSL shaders, custom embedded
  *   fonts, 2D/3D meshes, experimental 3D / vector-expression reserved opcodes, audio/sound,
- *   haptics, native custom views, path clipping, path-tangent matrices, offscreen bitmap targets,
- *   and graphics layers).
+ *   haptics, native custom views, and graphics layers).
  *
  * @property ansiLevel Target ANSI color quantization depth exposed via [capabilities].
  * @property useQuadrantCanvas Configuration flag reserved for optional 2x2 quadrant sub-cell vector
@@ -272,42 +271,44 @@ class StandardTerminalProfile(
         Operations.PATH_ADD,
         Operations.PATH_COMBINE,
         Operations.PATH_EXPRESSION,
+        Operations.DRAW_TO_BITMAP,
         Operations.LAYOUT_IMAGE,
       )
 
     /**
-     * Cell-snapped rectangular clips (canvas and modifier) and 2D affine transforms tracked in
-     * `MatrixStack` (quantized onto character cells, Braille sub-cells, and inverse-sampled
-     * bitmaps).
+     * Cell-snapped rectangular and path-bounds clips (canvas and modifier) and 2D affine/path
+     * transforms tracked in `MatrixStack` (quantized onto character cells, Braille sub-cells, and
+     * inverse-sampled bitmaps).
      */
     private val APPROXIMATED_TRANSFORM_AND_CLIP_OPCODES: IntArray =
       intArrayOf(
         Operations.CLIP_RECT,
+        Operations.CLIP_PATH,
         Operations.MODIFIER_CLIP_RECT,
+        Operations.MODIFIER_CLIP_PATH,
         Operations.MATRIX_SCALE,
         Operations.MATRIX_TRANSLATE,
         Operations.MATRIX_SKEW,
         Operations.MATRIX_ROTATE,
         Operations.MATRIX_SAVE,
         Operations.MATRIX_RESTORE,
+        Operations.MATRIX_FROM_PATH,
       )
 
     /**
      * Operations with no rendering or side-effect support in [StandardPaintContext] (parsed safely
      * by `remote-core` with zero stream desync): AGSL shaders, custom embedded fonts, 2D/3D meshes,
      * experimental 3D / vector-expression reserved opcodes, audio/sound, haptics, native custom
-     * views, path clipping, path-tangent matrices, offscreen bitmap targets, and graphics layers.
+     * views, and graphics layers.
      */
     private val UNSUPPORTED_OPCODES: IntArray =
       intArrayOf(
-        Operations.CLIP_PATH,
         Operations.DATA_SHADER,
         Operations.DRAW_BITMAP_FONT_TEXT_RUN_ON_PATH,
         Operations.LAYOUT_CUSTOM,
         Operations.ADD_MESH_2D,
         Operations.DRAW_MESH_2D,
         Operations.MATRIX_FROM_MESH_2D,
-        Operations.MODIFIER_CLIP_PATH,
         // Experimental 3D / vector-expression reserved opcodes
         // (registered in Operations.getAllKnownOperations)
         Operations.DEFINE_MESH_3D,
@@ -323,8 +324,6 @@ class StandardTerminalProfile(
         Operations.PLAY_SOUND,
         Operations.DATA_SOUND,
         Operations.HAPTIC_FEEDBACK,
-        Operations.MATRIX_FROM_PATH,
-        Operations.DRAW_TO_BITMAP,
         Operations.DATA_FONT,
         Operations.SOUND_EXPRESSION,
         Operations.MODIFIER_GRAPHICS_LAYER,
