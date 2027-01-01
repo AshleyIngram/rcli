@@ -75,11 +75,34 @@ internal object BitmapsDemos {
         "bitmaps,tint,alpha",
         ::tintAndOverlays,
       )
+    val agslShaderEntry =
+      entry(
+        "bitmaps-agsl-shader",
+        "AGSL Runtime Shader",
+        "Live animated AGSL plasma shader via ShaderData (Kitty/Skiko).",
+        "bitmaps,shader,agsl",
+        ::agslShaderDocument,
+      )
+    val offscreenTextureEntry =
+      entry(
+        "bitmaps-offscreen-texture",
+        "Offscreen & TextureShader",
+        "Procedural drawOnBitmap tile stamped and tiled via TextureShader.",
+        "bitmaps,offscreen,texture",
+        ::offscreenAndTextureDocument,
+      )
     return Category(
       id = "bitmaps",
       title = "Bitmaps & Color",
-      description = "Gradients, ramps, tinted icons & bitmaps.",
-      children = listOf(gradientsEntry, bitmapsEntry, tintAndOverlaysEntry),
+      description = "Gradients, shaders, offscreen bitmaps & color.",
+      children =
+        listOf(
+          gradientsEntry,
+          bitmapsEntry,
+          tintAndOverlaysEntry,
+          agslShaderEntry,
+          offscreenTextureEntry,
+        ),
     )
   }
 

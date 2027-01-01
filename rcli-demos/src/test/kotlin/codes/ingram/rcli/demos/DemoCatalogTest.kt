@@ -1,10 +1,12 @@
 package codes.ingram.rcli.demos
 
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
+import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.surface.CellGridSnapshot
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import codes.ingram.rcli.demos.catalog.DemoCatalog
 import codes.ingram.rcli.demos.catalog.DemoNode
+import codes.ingram.rcli.kitty.KittyTerminalProfile
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.assertFailsWith
 import org.junit.jupiter.api.Test
@@ -29,7 +31,7 @@ class DemoCatalogTest {
 
     val allDemos = catalog.allDemos()
     val allCategories = catalog.allCategories()
-    assertThat(allDemos.map { it.id }).hasSize(25)
+    assertThat(allDemos.map { it.id }).hasSize(27)
     assertThat(catalog.root.totalDemoCount).isEqualTo(allDemos.size)
     assertThat(allCategories.map { it.id })
       .containsExactly(
@@ -171,7 +173,14 @@ class DemoCatalogTest {
 
       val renderedA = renderDemo(firstBytes)
       val renderedB = renderDemo(secondBytes)
-      assertThat(renderedA.report.unsupportedOpcodeCount).isEqualTo(0)
+      if ("agsl" in demo.tags) {
+        val kittyPlayer =
+          TerminalDocumentPlayer(profile = KittyTerminalProfile(), clock = DemoTestClock())
+        kittyPlayer.setViewport(TerminalMetrics(columns = 80, rows = 24))
+        assertThat(kittyPlayer.load(firstBytes).unsupportedOpcodeCount).isEqualTo(0)
+      } else {
+        assertThat(renderedA.report.unsupportedOpcodeCount).isEqualTo(0)
+      }
       assertThat(renderedA.report.totalOperations).isGreaterThan(0)
       assertThat(renderedA.frame.grid).isEqualTo(renderedB.frame.grid)
 
