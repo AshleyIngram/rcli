@@ -113,9 +113,10 @@ public class TerminalDocumentPlayer(
       override.applyTo(name, newContext)
     }
 
+    val supportsShaders = profile.opcodeSupport(Operations.DATA_SHADER) != SupportLevel.UNSUPPORTED
     val initResult = runCatching {
       newDocument.initializeContext(newContext)
-      if (profile.opcodeSupport(Operations.DATA_SHADER) != SupportLevel.UNSUPPORTED) {
+      if (supportsShaders) {
         newDocument.checkShaders(newContext) { true }
       }
       if (activeMetrics != null) {
