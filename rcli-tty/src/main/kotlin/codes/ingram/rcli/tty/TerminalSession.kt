@@ -67,7 +67,7 @@ internal constructor(
   private val pendingHostActions = ArrayDeque<HostActionEvent>()
 
   private var capabilities: TerminalCapabilities =
-    config.capabilities ?: TerminalCapabilities.DEFAULT
+    applyProtocolOverrides(config.capabilities ?: TerminalCapabilities.DEFAULT, config.protocol)
   private var metrics: TerminalMetrics =
     TerminalSessionVt.deriveMetrics(
       backend.size(),
@@ -262,7 +262,11 @@ internal constructor(
       if (config.capabilities == null && config.protocol.probeCapabilities) {
         val probed =
           withContext(pollDispatcher) {
-            TerminalCapabilityProber(timeoutMs = config.protocol.probeTimeoutMs).probe(backend)
+            TerminalCapabilityProber(
+                timeoutMs = config.protocol.probeTimeoutMs,
+                tmuxPassthrough = config.protocol.tmuxPassthrough,
+              )
+              .probe(backend)
           }
         if (!shouldStop && !backend.isClosed) applyProbedCapabilities(probed)
       }
@@ -326,7 +330,8 @@ internal constructor(
     }
   }
 
-  private fun applyProbedCapabilities(probed: TerminalCapabilities) {
+  private fun applyProbedCapabilities(rawProbed: TerminalCapabilities) {
+    val probed = applyProtocolOverrides(rawProbed, config.protocol)
     val renderer = config.rendererFactory.create(probed, config.mode)
     val size =
       try {
@@ -498,7 +503,10 @@ internal constructor(
     val rewoundInline = config.mode is TerminalSessionMode.Inline && isFull && inlineDrawnRows > 0
     val prefix = buildString {
       if (pendingGraphicsClear) {
-        append(TerminalSessionVt.KITTY_CLEAR_GRAPHICS)
+        val tmux =
+          enteredModes?.tmuxPassthrough
+            ?: (config.protocol.tmuxPassthrough ?: capabilities.tmuxPassthrough)
+        append(TerminalSessionVt.kittyClearGraphics(tmux))
         pendingGraphicsClear = false
       }
       if (rewoundInline) {
@@ -634,3 +642,8 @@ private fun registerVtShutdownHandle(
     null
   }
 }
+
+private fun applyProtocolOverrides(
+  caps: TerminalCapabilities,
+  protocol: TerminalProtocolOptions,
+): TerminalCapabilities = protocol.tmuxPassthrough?.let { caps.copy(tmuxPassthrough = it) } ?: caps

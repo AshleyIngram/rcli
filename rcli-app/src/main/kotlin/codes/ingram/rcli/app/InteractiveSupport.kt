@@ -95,6 +95,7 @@ private fun createKittyRenderer(
         synchronizedOutput = profile.capabilities.synchronizedOutput,
         variableTextSizing = profile.capabilities.variableTextSizing,
         allowFractionalTextSizing = profile.allowFractionalTextSizing,
+        tmuxPassthrough = caps.tmuxPassthrough,
       ),
     )
   return TerminalRenderer(profile, emitter)

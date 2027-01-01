@@ -27,6 +27,7 @@ data class KittyFrameEmitterConfig(
   val synchronizedOutput: Boolean = true,
   val variableTextSizing: Boolean = true,
   val allowFractionalTextSizing: Boolean = true,
+  val tmuxPassthrough: Boolean = false,
 ) {
   init {
     require(originCol >= 0) { "originCol must be >= 0, was $originCol" }
@@ -41,7 +42,8 @@ data class KittyFrameEmitterConfig(
  */
 class KittyFrameEmitter(
   val config: KittyFrameEmitterConfig = KittyFrameEmitterConfig(),
-  private val graphicsEncoder: KittyGraphicsEncoder = KittyGraphicsEncoder(),
+  private val graphicsEncoder: KittyGraphicsEncoder =
+    KittyGraphicsEncoder(tmuxPassthrough = config.tmuxPassthrough),
 ) : TerminalFrameEmitter {
   constructor(
     ansiLevel: AnsiLevel = AnsiLevel.TRUECOLOR,
@@ -513,7 +515,13 @@ class KittyFrameEmitter(
       val text = resolvedText(cell, col, cols)
       val spec = quantizeCell(cell, col, row, cols, rows)
       if (!spec.isDefault) {
-        sb.append(KittyTextSizingEncoder.encode(text, spec))
+        sb.append(
+          KittyTextSizingEncoder.encode(
+            text,
+            spec,
+            tmuxPassthrough = config.tmuxPassthrough,
+          ),
+        )
         curCol = if (config.inlineMode) curCol + width.toLong() * spec.scale.toLong() else -1L
         if (isDiff) {
           val mask = clobbered ?: BooleanArray(cols * rows).also { clobbered = it }

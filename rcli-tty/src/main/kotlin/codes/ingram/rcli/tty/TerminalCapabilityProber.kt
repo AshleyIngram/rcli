@@ -12,12 +12,17 @@ internal constructor(
   private val timeoutMs: Long,
   private val probeTextSizing: Boolean,
   private val clockNanos: () -> Long,
+  private val tmuxPassthrough: Boolean? = null,
 ) {
-  /** Creates a prober with bounded wait [timeoutMs] (`0` for env-only) and [probeTextSizing]. */
+  /**
+   * Creates a prober with bounded wait [timeoutMs] (`0` for env-only), [probeTextSizing], and
+   * optional [tmuxPassthrough] override (`null` auto-detects from `$TMUX`).
+   */
   constructor(
     timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     probeTextSizing: Boolean = true,
-  ) : this(timeoutMs, probeTextSizing, System::nanoTime)
+    tmuxPassthrough: Boolean? = null,
+  ) : this(timeoutMs, probeTextSizing, System::nanoTime, tmuxPassthrough)
 
   init {
     require(timeoutMs >= 0L) { "timeoutMs must be >= 0, was $timeoutMs" }
@@ -30,18 +35,19 @@ internal constructor(
   fun probe(backend: TerminalBackend): TerminalCapabilities {
     val size = backend.size()
     val ansiLevel = detectAnsiLevel(backend::getEnv)
+    val inTmux = tmuxPassthrough ?: isInsideTmux(backend::getEnv)
     if (isDumbTerminal(backend::getEnv) || timeoutMs == 0L) {
-      return TerminalCapabilities(ansiLevel = ansiLevel)
+      return TerminalCapabilities(ansiLevel = ansiLevel, tmuxPassthrough = inTmux)
     }
 
     val sendOsc66 = probeTextSizing && size.columns >= MIN_OSC66_COLUMNS
     val parser = ProbeResponseParser(expectOsc66Cprs = sendOsc66)
     withRawModeIfNeeded(backend) {
-      backend.write(if (sendOsc66) FULL_PROBE_BATCH else CORE_PROBE_BATCH)
+      backend.write(buildProbeBatch(sendOsc66 = sendOsc66, tmuxPassthrough = inTmux))
       backend.flush()
       readUntilDa1OrTimeout(backend, parser)
     }
-    return parser.buildCapabilities(ansiLevel)
+    return parser.buildCapabilities(ansiLevel, tmuxPassthrough = inTmux)
   }
 
   private fun readUntilDa1OrTimeout(backend: TerminalBackend, parser: ProbeResponseParser) {
@@ -92,15 +98,34 @@ internal constructor(
 
     private const val NANOS_PER_MILLI = 1_000_000L
     private const val MIN_OSC66_COLUMNS = 3
-    private const val BASE_PROBE =
-      "\u001B[16t\u001B[14t\u001B[?1016\$p\u001B[?2026\$p" +
-        "\u001B[?2031\$p\u001B[?2048\$p\u001B[?996n" +
-        "\u001B_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u001B\\\u001B[?u"
-    private const val OSC66_PROBE =
-      "\u001B7\r\u001B[6n\u001B]66;w=2; \u001B\\\u001B[6n\r\u001B[K" +
-        "\u001B[6n\u001B]66;s=2; \u001B\\\u001B[6n\r\u001B[K\u001B8"
-    private const val CORE_PROBE_BATCH = BASE_PROBE + "\u001B[c"
-    private const val FULL_PROBE_BATCH = BASE_PROBE + OSC66_PROBE + "\u001B[c"
+    private const val CSI_PROBES =
+      "\u001B[16t\u001B[14t\u001B[?1016\$p\u001B[?2026\$p\u001B[?2031\$p\u001B[?2048\$p\u001B[?996n"
+    private const val KITTY_GRAPHICS_PROBE = "\u001B_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u001B\\"
+    private const val KITTY_KEYBOARD_PROBE = "\u001B[?u"
+    private const val OSC66_WIDTH_QUERY = "\u001B]66;w=2; \u001B\\"
+    private const val OSC66_SCALE_QUERY = "\u001B]66;s=2; \u001B\\"
+    private const val DA1_SENTINEL = "\u001B[c"
+
+    internal fun isInsideTmux(getEnv: (String) -> String?): Boolean =
+      !getEnv("TMUX").isNullOrBlank()
+
+    internal fun buildProbeBatch(sendOsc66: Boolean, tmuxPassthrough: Boolean): String =
+      buildString {
+        append(CSI_PROBES)
+        append(maybeWrapTmux(KITTY_GRAPHICS_PROBE, tmuxPassthrough))
+        append(KITTY_KEYBOARD_PROBE)
+        if (sendOsc66) {
+          append("\u001B7\r\u001B[6n")
+          append(maybeWrapTmux(OSC66_WIDTH_QUERY, tmuxPassthrough))
+          append("\u001B[6n\r\u001B[K\u001B[6n")
+          append(maybeWrapTmux(OSC66_SCALE_QUERY, tmuxPassthrough))
+          append("\u001B[6n\r\u001B[K\u001B8")
+        }
+        append(DA1_SENTINEL)
+      }
+
+    private fun maybeWrapTmux(sequence: String, tmuxPassthrough: Boolean): String =
+      if (tmuxPassthrough) TerminalSessionVt.wrapTmuxDcs(sequence) else sequence
 
     private val TRUECOLOR_COLORTERMS = setOf("truecolor", "24bit")
     private val TRUECOLOR_TERMS =
