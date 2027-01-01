@@ -86,6 +86,7 @@ data class TerminalProtocolOptions(
   val probeTimeoutMs: Long = TerminalCapabilityProber.DEFAULT_TIMEOUT_MS,
   /** `null` resolves to `true` in [TerminalSessionMode.Fullscreen] and `false` in `Inline`. */
   val enableMouse: Boolean? = null,
+  val enableSgrPixelsMouse: Boolean = true,
   val enableBracketedPaste: Boolean = true,
   val enableKittyKeyboard: Boolean = true,
   val exitOnInterrupt: Boolean = true,
@@ -134,6 +135,7 @@ internal data class EnteredTerminalModes(
   val altScreen: Boolean,
   val hideCursor: Boolean,
   val mouse: Boolean,
+  val sgrPixelsMouse: Boolean = false,
   val bracketedPaste: Boolean,
   val themeEvents: Boolean,
   val inBandResize: Boolean,
@@ -151,10 +153,15 @@ internal object TerminalSessionVt {
     protocol: TerminalProtocolOptions,
   ): EnteredTerminalModes {
     val fs = mode is TerminalSessionMode.Fullscreen
+    val mouse = protocol.enableMouse ?: fs
+    val hasPixelMetrics = capabilities.hasCellPixelSize || capabilities.hasWindowPixelSize
+    val sgrPixels =
+      mouse && protocol.enableSgrPixelsMouse && capabilities.sgrPixelsMouse && hasPixelMetrics
     return EnteredTerminalModes(
       altScreen = fs,
       hideCursor = true,
-      mouse = protocol.enableMouse ?: fs,
+      mouse = mouse,
+      sgrPixelsMouse = sgrPixels,
       bracketedPaste = protocol.enableBracketedPaste,
       themeEvents = capabilities.themeEvents,
       inBandResize = capabilities.inBandResize && fs,
@@ -165,7 +172,10 @@ internal object TerminalSessionVt {
   fun buildEnterSequence(modes: EnteredTerminalModes): String = buildString {
     if (modes.altScreen) append("\u001B[?1049h\u001B[2J\u001B[H")
     if (modes.hideCursor) append("\u001B[?25l")
-    if (modes.mouse) append("\u001B[?1000h\u001B[?1002h\u001B[?1006h")
+    if (modes.mouse) {
+      val sgrMode = if (modes.sgrPixelsMouse) "\u001B[?1016h" else "\u001B[?1006h"
+      append("\u001B[?1000h\u001B[?1002h").append(sgrMode)
+    }
     if (modes.bracketedPaste) append("\u001B[?2004h")
     if (modes.themeEvents) append("\u001B[?2031h")
     if (modes.inBandResize) append("\u001B[?2048h")
@@ -183,7 +193,10 @@ internal object TerminalSessionVt {
     if (modes.inBandResize) append("\u001B[?2048l")
     if (modes.themeEvents) append("\u001B[?2031l")
     if (modes.bracketedPaste) append("\u001B[?2004l")
-    if (modes.mouse) append("\u001B[?1006l\u001B[?1002l\u001B[?1000l")
+    if (modes.mouse) {
+      val sgrMode = if (modes.sgrPixelsMouse) "\u001B[?1016l" else "\u001B[?1006l"
+      append(sgrMode).append("\u001B[?1002l\u001B[?1000l")
+    }
     if (mode is TerminalSessionMode.Inline && inlineDrawnRows > 0) {
       append(if (mode.clearOnExit) buildInlineRewindAndClear(inlineDrawnRows) else "\r\n")
     }

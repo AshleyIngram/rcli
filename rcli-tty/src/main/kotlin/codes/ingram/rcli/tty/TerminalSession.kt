@@ -284,16 +284,17 @@ internal constructor(
           backend.write(enterSeq)
           backend.flush()
         }
-        val bounds = stateLock.withLock { TerminalSize(metrics.columns, metrics.rows) }
+        val initialMetrics = stateLock.withLock { metrics }
         InputRouter(
-          backend,
-          VtInputParser(),
-          config.protocol.escapeTimeoutMs,
-          bounds,
-          config.mode.originCol,
-          0,
-          clockNanos,
-        )
+            backend,
+            VtInputParser(sgrPixelsMouse = modes.sgrPixelsMouse),
+            config.protocol.escapeTimeoutMs,
+            TerminalSize(initialMetrics.columns, initialMetrics.rows),
+            config.mode.originCol,
+            0,
+            clockNanos,
+          )
+          .also { it.setViewportMetrics(initialMetrics, config.mode.originCol, 0) }
       }
     } catch (e: IllegalStateException) {
       if (backend.isClosed) null else throw e
@@ -448,7 +449,7 @@ internal constructor(
     if (next == metrics) return@withLock
     metrics = next
     player.setViewport(next)
-    router.setViewportBounds(TerminalSize(next.columns, next.rows), config.mode.originCol, 0)
+    router.setViewportMetrics(next, config.mode.originCol, 0)
     lastEmittedFrame = null
     stateGeneration++
     scheduler.markDirty(immediate = true)
