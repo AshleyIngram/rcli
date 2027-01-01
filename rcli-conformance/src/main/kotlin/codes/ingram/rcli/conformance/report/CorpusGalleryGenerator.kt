@@ -7,6 +7,7 @@ import codes.ingram.rcli.conformance.tier1.FakeRemoteClock
 import codes.ingram.rcli.conformance.tier3.ImageParityMetrics
 import codes.ingram.rcli.conformance.tier3.ImageParityResult
 import codes.ingram.rcli.conformance.tier3.KittyTier3Result
+import codes.ingram.rcli.core.context.SystemColorPalette
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalColor
@@ -735,7 +736,11 @@ private fun renderStandardPng(
   profile: StandardTerminalProfile,
 ): ByteArray {
   val player =
-    TerminalDocumentPlayer(profile = profile, clock = FakeRemoteClock(config.initialEpochMillis))
+    TerminalDocumentPlayer(
+        profile = profile,
+        clock = FakeRemoteClock(config.initialEpochMillis),
+        systemColorPalette = SystemColorPalette.NONE,
+      )
       .apply {
         setViewport(config.metrics)
         setTheme(config.theme)
