@@ -31,6 +31,9 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
       - name: Run Gradle check (compile, ktfmtCheck, detekt, tests)
         run: ./gradlew check ktfmtCheck --no-daemon --stacktrace
 
@@ -136,4 +139,5 @@ jobs:
         run: |
           luac5.1 -p integrations/rex/rcli.lua
           luac5.1 -p integrations/rex/rcli_test.lua
+          luac5.1 -p integrations/rex/rcli_e2e_test.lua
           lua5.1 integrations/rex/rcli_test.lua
