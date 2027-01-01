@@ -11,6 +11,7 @@ import codes.ingram.rcli.conformance.corpus.CuratedFixture
 import codes.ingram.rcli.conformance.corpus.SyntheticFixture
 import codes.ingram.rcli.conformance.corpus.SyntheticFixtureCatalog
 import codes.ingram.rcli.conformance.tier2.SkikoReferencePaintContext
+import codes.ingram.rcli.core.context.SystemColorPalette
 import codes.ingram.rcli.core.events.HostActionEvent
 import codes.ingram.rcli.core.events.MouseButton
 import codes.ingram.rcli.core.events.PointerKind
@@ -218,6 +219,7 @@ object StateTraceRunner {
           clock = candidateClock,
           onHostAction = candidateHostActions::add,
           onHaptic = candidateHaptics::add,
+          systemColorPalette = SystemColorPalette.NONE,
         )
         .apply {
           setViewport(config.metrics)

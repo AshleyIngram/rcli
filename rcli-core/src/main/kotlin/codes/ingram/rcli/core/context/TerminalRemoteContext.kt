@@ -6,6 +6,7 @@ import androidx.compose.remote.core.TouchListener
 import androidx.compose.remote.core.VariableSupport
 import androidx.compose.remote.core.operations.BitmapData
 import androidx.compose.remote.core.operations.FloatExpression
+import androidx.compose.remote.core.operations.NamedVariable
 import androidx.compose.remote.core.operations.ShaderData
 import androidx.compose.remote.core.operations.utilities.ArrayAccess
 import androidx.compose.remote.core.operations.utilities.DataMap
@@ -33,6 +34,7 @@ public class TerminalRemoteContext(
   private val bitmapLoader: BitmapLoader = DefaultBitmapLoader,
   private val onHostAction: (HostActionEvent) -> Unit = {},
   private val onHaptic: (Int) -> Unit = {},
+  private val systemColorPalette: SystemColorPalette = SystemColorPalette.NONE,
 ) : NullSafeRemoteContextAdapter(clock) {
 
   private enum class StateKind {
@@ -62,6 +64,7 @@ public class TerminalRemoteContext(
   private val baselineFloats: MutableMap<Int, Float> = HashMap()
   private val baselineInts: MutableMap<Int, Int> = HashMap()
   private val baselineColors: MutableMap<Int, Int> = HashMap()
+  private val defaultColorIds: MutableMap<Int, Int> = HashMap()
   private val baselineLongs: MutableMap<Int, Long> = HashMap()
   private val baselineData: MutableMap<Int, BaselineData> = HashMap()
 
@@ -107,6 +110,14 @@ public class TerminalRemoteContext(
   protected override fun onLoadVariableName(varName: String?, varId: Int, varType: Int) {
     if (varName == null) return
     namedVariables.registerVariable(varName, varId, varType, ::applyNamedOverride)
+    if (varType == NamedVariable.COLOR_TYPE && !isInvalidMapKey(varId)) {
+      val paletteArgb = systemColorPalette.resolveNamedColor(varName) ?: return
+      ensureStateContext()
+      defaultColorIds[varId] = paletteArgb
+      if (!namedVariables.hasPendingColorOverride(varName)) {
+        overrideColorInternal(varId, paletteArgb)
+      }
+    }
   }
 
   override fun loadColor(id: Int, color: Int) {
@@ -133,7 +144,12 @@ public class TerminalRemoteContext(
     if (clearedIds.isNotEmpty()) {
       mRemoteComposeState.clearColorOverride()
       namedVariables.reapplyPendingColorOverrides(::applyNamedOverride)
+      val explicitIds = namedVariables.overriddenColorIds()
+      for ((id, argb) in defaultColorIds) {
+        if (id !in explicitIds) overrideColorInternal(id, argb)
+      }
       for (id in clearedIds) {
+        if (id in defaultColorIds) continue
         val baseline = baselineColors[id]
         if (baseline != null) {
           mRemoteComposeState.updateColor(id, baseline)
@@ -477,6 +493,7 @@ public class TerminalRemoteContext(
     baselineFloats.clear()
     baselineInts.clear()
     baselineColors.clear()
+    defaultColorIds.clear()
     baselineLongs.clear()
     baselineData.clear()
   }
@@ -612,6 +629,7 @@ public class TerminalRemoteContext(
       baselineFloats.clear()
       baselineInts.clear()
       baselineColors.clear()
+      defaultColorIds.clear()
       baselineLongs.clear()
       baselineData.clear()
       fonts.clear()

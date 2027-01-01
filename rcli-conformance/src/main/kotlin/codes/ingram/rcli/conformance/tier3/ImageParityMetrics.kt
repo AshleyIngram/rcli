@@ -277,7 +277,11 @@ private fun renderKittyFrame(
         }
     }
   return try {
-    TerminalDocumentPlayer(profile = wrapper, clock = FakeRemoteClock(initialEpochMillis))
+    TerminalDocumentPlayer(
+        profile = wrapper,
+        clock = FakeRemoteClock(initialEpochMillis),
+        systemColorPalette = codes.ingram.rcli.core.context.SystemColorPalette.NONE,
+      )
       .apply {
         setViewport(metrics)
         setTheme(theme)
