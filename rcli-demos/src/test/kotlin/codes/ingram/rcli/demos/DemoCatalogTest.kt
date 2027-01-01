@@ -29,7 +29,7 @@ class DemoCatalogTest {
 
     val allDemos = catalog.allDemos()
     val allCategories = catalog.allCategories()
-    assertThat(allDemos.map { it.id }).hasSize(22)
+    assertThat(allDemos.map { it.id }).hasSize(24)
     assertThat(catalog.root.totalDemoCount).isEqualTo(allDemos.size)
     assertThat(allCategories.map { it.id })
       .containsExactly(

@@ -13,7 +13,20 @@ internal object TextDemos {
     val uId = "text-unicode-and-styles"
     val d1 = entry(wId, "Wrapping & Ellipsis", "Wrap & ellipsis.", "text,wrapping", ::wrap)
     val d2 = entry(uId, "Unicode & Styles", "CJK, emoji & SGR.", "text,unicode", ::unicode)
-    return Category("text", "Text & Typography", "Wrapping, ellipsis & styles.", listOf(d1, d2))
+    val d3 =
+      entry(
+        "text-sizing-and-path",
+        "Sized & Path Text",
+        "OSC 66 variable text scale & drawTextOnPath curves.",
+        "text,sizing,path",
+        ::sizedAndPathTextDocument,
+      )
+    return Category(
+      "text",
+      "Text & Typography",
+      "Wrapping, sizing, path text & styles.",
+      listOf(d1, d2, d3),
+    )
   }
 
   private fun wrap() =
