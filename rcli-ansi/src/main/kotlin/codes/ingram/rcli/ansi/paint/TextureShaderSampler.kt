@@ -62,13 +62,23 @@ internal object TextureShaderSampler {
     if (!localX.isFinite() || !localY.isFinite()) return null
     val ix = mapTileCoord(floor(localX), resolved.bitmap.width, resolved.tileX)
     val iy = mapTileCoord(floor(localY), resolved.bitmap.height, resolved.tileY)
-    if (ix < 0 || iy < 0) return null
+    if (ix < 0 || iy < 0) {
+      return if (ArgbBlending.affectsWhenSourceTransparent(paint.blendMode)) {
+        TerminalColor.Rgb(0)
+      } else {
+        null
+      }
+    }
     val rawArgb = resolved.bitmap.getPixel(ix, iy)
     val baseAlpha = ArgbBlending.alpha(rawArgb)
     val modulatedAlpha = (baseAlpha * paint.alpha).roundToInt().coerceIn(0, CHANNEL_MASK)
     val modulated = (modulatedAlpha shl ALPHA_SHIFT) or (rawArgb and RGB_MASK)
     val filtered = paint.colorFilter?.let { ArgbBlending.tint(modulated, it) } ?: modulated
-    return if (ArgbBlending.alpha(filtered) == 0) null else TerminalColor.Rgb(filtered)
+    return when {
+      ArgbBlending.alpha(filtered) > 0 -> TerminalColor.Rgb(filtered)
+      ArgbBlending.affectsWhenSourceTransparent(paint.blendMode) -> TerminalColor.Rgb(0)
+      else -> null
+    }
   }
 
   /**
@@ -101,11 +111,15 @@ internal object TextureShaderSampler {
         localY = inverse.mapLocalY(worldX, worldYBot),
       )
     if (top == null && bot == null) return null
-    val resolvedTop = resolveHalf(top, backdrop, defaultBackdrop)
-    val resolvedBot = resolveHalf(bot, backdrop, defaultBackdrop)
+    val resolvedTop = resolveHalf(top, backdrop, paint.blendMode, defaultBackdrop)
+    val resolvedBot = resolveHalf(bot, backdrop, paint.blendMode, defaultBackdrop)
     return when {
       resolvedTop == resolvedBot ->
         Cell(grapheme = " ", fg = TerminalColor.Default, bg = resolvedTop)
+      resolvedTop == TerminalColor.Default ->
+        Cell(grapheme = LOWER_HALF_BLOCK, fg = resolvedBot, bg = resolvedTop)
+      resolvedBot == TerminalColor.Default ->
+        Cell(grapheme = UPPER_HALF_BLOCK, fg = resolvedTop, bg = resolvedBot)
       top == null -> Cell(grapheme = LOWER_HALF_BLOCK, fg = resolvedBot, bg = resolvedTop)
       else -> Cell(grapheme = UPPER_HALF_BLOCK, fg = resolvedTop, bg = resolvedBot)
     }
@@ -114,9 +128,10 @@ internal object TextureShaderSampler {
   private fun resolveHalf(
     sample: TerminalColor.Rgb?,
     backdrop: TerminalColor,
+    blendMode: Int,
     defaultBackdrop: TerminalColor.Rgb?,
   ): TerminalColor =
-    if (sample == null) backdrop else blendOverBackdrop(sample, backdrop, defaultBackdrop)
+    if (sample == null) backdrop else blendWithMode(sample, backdrop, blendMode, defaultBackdrop)
 
   internal fun mapTileCoord(coord: Double, size: Int, tileMode: Int): Int {
     if (!coord.isFinite() || size <= 0) return -1

@@ -50,7 +50,11 @@ internal object GradientSampler {
     val modulatedAlpha = (baseAlpha * paint.alpha).roundToInt().coerceIn(0, CHANNEL_MASK)
     val modulated = (modulatedAlpha shl ALPHA_SHIFT) or (rawArgb and RGB_MASK)
     val filtered = paint.colorFilter?.let { ArgbBlending.tint(modulated, it) } ?: modulated
-    return if (ArgbBlending.alpha(filtered) == 0) null else TerminalColor.Rgb(filtered)
+    return when {
+      ArgbBlending.alpha(filtered) > 0 -> TerminalColor.Rgb(filtered)
+      ArgbBlending.affectsWhenSourceTransparent(paint.blendMode) -> TerminalColor.Rgb(0)
+      else -> null
+    }
   }
 
   /** Evaluates [spec] at local coordinates `([x], [y])` and returns a packed ARGB int. */

@@ -1,5 +1,6 @@
 package codes.ingram.rcli.ansi.paint
 
+import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.ansi.canvas.BoxBorderStyle
 import codes.ingram.rcli.ansi.text.GraphemeCluster
 import codes.ingram.rcli.core.paint.Matrix2D
@@ -63,16 +64,22 @@ internal object StandardPaintSupport {
 
   /**
    * Resolves the effective foreground/fill color from [paint] by combining base color alpha with
-   * [PaintState.alpha], then applying a tint [PaintState.colorFilter]. Returns `null` when the
-   * resulting alpha is fully transparent (`0`).
+   * [PaintState.alpha], then applying a tint [PaintState.colorFilter]. Returns `null` for
+   * `BLEND_MODE_DST` or when alpha is `0` under modes that ignore transparent sources; returns
+   * `TerminalColor.Rgb(0)` when alpha is `0` under transparent-active modes (`CLEAR`, `SRC`, etc.).
    */
   fun resolveEffectiveColor(paint: PaintState): TerminalColor.Rgb? {
+    if (ArgbBlending.isDst(paint.blendMode)) return null
     val baseArgb = paint.gradient?.colors?.firstOrNull() ?: paint.color
     val baseAlpha = (baseArgb ushr ALPHA_SHIFT) and ALPHA_CHANNEL_MASK
     val paintAlpha = (baseAlpha * paint.alpha).roundToInt().coerceIn(0, ALPHA_CHANNEL_MASK)
     val argb = (paintAlpha shl ALPHA_SHIFT) or (baseArgb and RGB_CHANNEL_MASK)
     val filtered = paint.colorFilter?.let { ArgbBlending.tint(argb, it) } ?: argb
-    return if (ArgbBlending.alpha(filtered) == 0) null else TerminalColor.Rgb(filtered)
+    return when {
+      ArgbBlending.alpha(filtered) > 0 -> TerminalColor.Rgb(filtered)
+      ArgbBlending.affectsWhenSourceTransparent(paint.blendMode) -> TerminalColor.Rgb(0)
+      else -> null
+    }
   }
 
   /** Builds [CellAttrs] from [paint] typeface flags plus optional text decorations. */
@@ -182,6 +189,7 @@ internal object StandardPaintSupport {
    * Paints a single visual row of [graphemes] onto [grid] starting at `([startCol], [row])`,
    * honoring [CellGrid.currentClip], wide graphemes, and existing cell backgrounds.
    */
+  @Suppress("LongParameterList")
   fun paintGraphemeRow(
     grid: CellGrid,
     startCol: Int,
@@ -190,6 +198,7 @@ internal object StandardPaintSupport {
     fg: TerminalColor,
     attrs: CellAttrs,
     defaultBackdrop: TerminalColor.Rgb? = null,
+    blendMode: Int = PaintBundle.BLEND_MODE_SRC_OVER,
   ) {
     val clip = grid.currentClip
     if (clip.isEmpty || row !in clip.top until clip.bottom) return
@@ -214,7 +223,7 @@ internal object StandardPaintSupport {
         grid[targetCol, row] =
           Cell(
             grapheme = cluster.text,
-            fg = resolveTextForeground(fg, resolvedBg, defaultBackdrop),
+            fg = resolveTextForeground(fg, resolvedBg, defaultBackdrop, blendMode),
             bg = resolvedBg,
             attrs = attrs,
             displayWidth = width,
@@ -229,7 +238,12 @@ private fun resolveTextForeground(
   fg: TerminalColor,
   bg: TerminalColor,
   defaultBackdrop: TerminalColor.Rgb?,
-): TerminalColor = if (fg is TerminalColor.Rgb) blendOverBackdrop(fg, bg, defaultBackdrop) else fg
+  blendMode: Int,
+): TerminalColor {
+  if (fg !is TerminalColor.Rgb) return fg
+  val blended = blendWithMode(fg, bg, blendMode, defaultBackdrop)
+  return if (blended == TerminalColor.Default) defaultBackdrop ?: TerminalColor.Default else blended
+}
 
 /**
  * Alpha-blends translucent [sampled] over [backdrop], falling back to [defaultBackdrop] when
@@ -251,6 +265,79 @@ internal fun blendOverBackdrop(
     TerminalColor.Rgb(ArgbBlending.over(sampled.argb, effectiveBackdrop.argb))
   } else {
     sampled
+  }
+}
+
+/**
+ * Composites [sampled] with [backdrop] using Porter-Duff [blendMode]. For `SRC_OVER` / `NULL`,
+ * preserves [blendOverBackdrop] semantics; for other modes, treats [TerminalColor.Default] as
+ * transparent (`0x00000000`) and returns [TerminalColor.Default] when the composited alpha is `0`.
+ */
+internal fun blendWithMode(
+  sampled: TerminalColor.Rgb,
+  backdrop: TerminalColor,
+  blendMode: Int,
+  defaultBackdrop: TerminalColor.Rgb? = null,
+): TerminalColor {
+  if (ArgbBlending.isSrcOver(blendMode)) {
+    return blendOverBackdrop(sampled, backdrop, defaultBackdrop)
+  }
+  val dstArgb = (backdrop as? TerminalColor.Rgb)?.argb ?: 0
+  val resultArgb = ArgbBlending.blend(sampled.argb, dstArgb, blendMode)
+  return when {
+    ArgbBlending.alpha(resultArgb) == 0 -> TerminalColor.Default
+    !ArgbBlending.isOpaque(resultArgb) && defaultBackdrop != null ->
+      TerminalColor.Rgb(ArgbBlending.over(resultArgb, defaultBackdrop.argb))
+    else -> TerminalColor.Rgb(resultArgb)
+  }
+}
+
+/**
+ * Draws a box-drawing border for non-`SRC_OVER` [blendMode]s. Resolves each perimeter cell through
+ * [blendWithMode]: cells that composite to transparent (`TerminalColor.Default`) are cleared to
+ * [Cell.EMPTY], while cells that resolve to an RGB color receive the box-drawing glyph.
+ */
+@Suppress("LongParameterList")
+internal fun drawNonSrcOverBorder(
+  grid: CellGrid,
+  rect: CellRect,
+  color: TerminalColor.Rgb,
+  blendMode: Int,
+  style: BoxBorderStyle,
+  defaultBackdrop: TerminalColor.Rgb?,
+) {
+  val visible = rect.intersect(grid.currentClip)
+  if (visible.isEmpty) return
+  val scratch = CellGrid(visible.width, visible.height)
+  val shiftedRect =
+    CellRect(
+      left = rect.left - visible.left,
+      top = rect.top - visible.top,
+      right = rect.right - visible.left,
+      bottom = rect.bottom - visible.top,
+    )
+  codes.ingram.rcli.ansi.canvas.BoxDrawingPainter.drawBorder(
+    grid = scratch,
+    rect = shiftedRect,
+    style = style,
+    fg = color,
+    bg = null,
+  )
+  for (row in 0 until visible.height) {
+    val dstRow = visible.top + row
+    for (col in 0 until visible.width) {
+      val glyph = scratch[col, row].grapheme
+      if (glyph == " ") continue
+      val dstCol = visible.left + col
+      val backdrop = grid[dstCol, dstRow].bg
+      val resolved = blendWithMode(color, backdrop, blendMode, defaultBackdrop)
+      grid[dstCol, dstRow] =
+        if (resolved == TerminalColor.Default) {
+          Cell.EMPTY
+        } else {
+          Cell(grapheme = glyph, fg = resolved, bg = backdrop)
+        }
+    }
   }
 }
 
