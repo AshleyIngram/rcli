@@ -22,6 +22,7 @@ import codes.ingram.rcli.core.events.RenderResult
 import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.inspect.DocumentInspector
 import codes.ingram.rcli.core.profile.ProfileCompatibilityReport
+import codes.ingram.rcli.core.profile.SupportLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.MutableTerminalSurface
@@ -112,8 +113,12 @@ public class TerminalDocumentPlayer(
       override.applyTo(name, newContext)
     }
 
+    val supportsShaders = profile.opcodeSupport(Operations.DATA_SHADER) != SupportLevel.UNSUPPORTED
     val initResult = runCatching {
       newDocument.initializeContext(newContext)
+      if (supportsShaders) {
+        newDocument.checkShaders(newContext) { true }
+      }
       if (activeMetrics != null) {
         applyViewportGeometry(newContext, activeMetrics, newDocument)
       }
