@@ -118,6 +118,18 @@ internal class NamedVariableStore {
     }
   }
 
+  fun hasPendingColorOverride(name: String): Boolean =
+    pendingOverrides[name]?.containsKey(OverrideSlot.COLOR) == true
+
+  fun overriddenColorIds(): Set<Int> {
+    val ids = HashSet<Int>()
+    for ((name, slots) in pendingOverrides) {
+      val colorOverride = slots[OverrideSlot.COLOR] ?: continue
+      ids.addAll(targetIdsFor(name, colorOverride))
+    }
+    return ids
+  }
+
   fun entriesFor(name: String): List<NamedVariableEntry> = entriesByName[name]?.toList().orEmpty()
 
   fun hasPendingOverride(name: String): Boolean = pendingOverrides[name]?.isNotEmpty() == true

@@ -15,6 +15,7 @@ import androidx.compose.remote.core.operations.Theme
 import androidx.compose.remote.core.operations.layout.Container
 import codes.ingram.rcli.core.context.BitmapLoader
 import codes.ingram.rcli.core.context.DefaultBitmapLoader
+import codes.ingram.rcli.core.context.SystemColorPalette
 import codes.ingram.rcli.core.context.TerminalRemoteContext
 import codes.ingram.rcli.core.events.HostActionEvent
 import codes.ingram.rcli.core.events.RenderResult
@@ -46,6 +47,7 @@ public class TerminalDocumentPlayer(
   private val bitmapLoader: BitmapLoader = DefaultBitmapLoader,
   private val onHostAction: (HostActionEvent) -> Unit = {},
   private val onHaptic: (Int) -> Unit = {},
+  private val systemColorPalette: SystemColorPalette = SystemColorPalette.ANDROID_MATERIAL,
 ) {
   private var document: CoreDocument? = null
   private var context: TerminalRemoteContext? = null
@@ -84,6 +86,7 @@ public class TerminalDocumentPlayer(
         bitmapLoader = bitmapLoader,
         onHostAction = onHostAction,
         onHaptic = onHaptic,
+        systemColorPalette = systemColorPalette,
       )
     wireDocumentCallbacks(newDocument)
 
@@ -114,6 +117,7 @@ public class TerminalDocumentPlayer(
       if (activeMetrics != null) {
         applyViewportGeometry(newContext, activeMetrics, newDocument)
       }
+      applyPaletteToColorThemes(newDocument, newContext, mappedTheme)
       applyThemeToLoadedDocument(newDocument, newContext, mappedTheme)
     }
     val initFailure = initResult.exceptionOrNull()
@@ -406,6 +410,25 @@ public class TerminalDocumentPlayer(
     val windowHeight = if (useNominalWindowSize) targetDocument.height.toFloat() else heightPx
     targetContext.mRemoteComposeState.setWindowWidth(windowWidth)
     targetContext.mRemoteComposeState.setWindowHeight(windowHeight)
+  }
+
+  private fun applyPaletteToColorThemes(
+    targetDocument: CoreDocument,
+    targetContext: TerminalRemoteContext,
+    mappedTheme: Int,
+  ) {
+    val themedColors = targetDocument.themedColors ?: return
+    for (colorTheme in themedColors) {
+      val light =
+        systemColorPalette.resolveGroupColor(colorTheme.mColorGroupName, colorTheme.mLightModeIndex)
+      val dark =
+        systemColorPalette.resolveGroupColor(colorTheme.mColorGroupName, colorTheme.mDarkModeIndex)
+      if (light != null) colorTheme.mLightMode = light
+      if (dark != null) colorTheme.mDarkMode = dark
+      if ((light != null || dark != null) && mappedTheme == Theme.UNSPECIFIED) {
+        colorTheme.apply(targetContext)
+      }
+    }
   }
 
   private fun applyThemeToLoadedDocument(
