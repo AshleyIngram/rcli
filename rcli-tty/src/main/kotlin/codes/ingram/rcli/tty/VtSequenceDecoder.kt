@@ -96,10 +96,14 @@ internal object VtSequenceDecoder {
     intermediates: String,
     finalByte: Char,
     out: MutableList<TerminalEvent>,
+    sgrPixelsMouse: Boolean = false,
   ) {
     if (intermediates.isNotEmpty()) return
     when (prefix) {
-      '<' -> if (finalByte == 'M' || finalByte == 'm') decodeSgrMouse(params, finalByte == 'M', out)
+      '<' ->
+        if (finalByte == 'M' || finalByte == 'm') {
+          decodeSgrMouse(params, finalByte == 'M', sgrPixelsMouse, out)
+        }
       '?' -> if (finalByte == 'n') decodeThemeReport(params, out)
       '\u0000' -> decodePlainCsi(params, finalByte, out)
     }
@@ -187,29 +191,56 @@ internal object VtSequenceDecoder {
     }
   }
 
-  private fun decodeSgrMouse(params: String, pressed: Boolean, out: MutableList<TerminalEvent>) {
-    val nums = parseUnsignedInts(params) ?: return
-    if (nums.size != 3 || (nums[0] and 0x7F.inv()) != 0) return
+  private fun decodeSgrMouse(
+    params: String,
+    pressed: Boolean,
+    sgrPixelsMouse: Boolean,
+    out: MutableList<TerminalEvent>,
+  ) {
+    val nums = if (sgrPixelsMouse) parseSgrPixelNums(params) else parseUnsignedInts(params)
+    if (nums == null || nums.size != 3 || (nums[0] and 0x7F.inv()) != 0) return
 
     val cb = nums[0]
-    val col = (nums[1] - 1).coerceAtLeast(0)
-    val row = (nums[2] - 1).coerceAtLeast(0)
+    val col = if (sgrPixelsMouse) 0 else (nums[1] - 1).coerceAtLeast(0)
+    val row = if (sgrPixelsMouse) 0 else (nums[2] - 1).coerceAtLeast(0)
+    val pixelX = if (sgrPixelsMouse) nums[1].toFloat() else null
+    val pixelY = if (sgrPixelsMouse) nums[2].toFloat() else null
+    val pointer = buildSgrPointer(pressed, cb, col, row, pixelX, pixelY)
+    if (pointer != null) out.add(TerminalEvent.Input(pointer))
+  }
+
+  private fun buildSgrPointer(
+    pressed: Boolean,
+    cb: Int,
+    col: Int,
+    row: Int,
+    pixelX: Float?,
+    pixelY: Float?,
+  ): TerminalInputEvent.Pointer? {
     val mods = KeyModifiers(shift = (cb and 4) != 0, alt = (cb and 8) != 0, ctrl = (cb and 16) != 0)
     val code = cb and 3
-    val pointer =
-      when {
-        (cb and 64) != 0 -> buildSgrWheel(pressed, cb, col, row, mods)
-        (cb and 32) != 0 ->
-          if (pressed)
-            TerminalInputEvent.Pointer(PointerKind.MOVE, col, row, mouseButton(code), mods)
-          else null
-        else -> {
-          val button = mouseButton(code)
-          val kind = if (pressed && button != MouseButton.NONE) PointerKind.DOWN else PointerKind.UP
-          TerminalInputEvent.Pointer(kind, col, row, button, mods)
+    return when {
+      (cb and 64) != 0 -> buildSgrWheel(pressed, cb, col, row, mods, pixelX, pixelY)
+      (cb and 32) != 0 ->
+        if (pressed) {
+          TerminalInputEvent.Pointer(
+            PointerKind.MOVE,
+            col,
+            row,
+            mouseButton(code),
+            mods,
+            pixelX = pixelX,
+            pixelY = pixelY,
+          )
+        } else {
+          null
         }
+      else -> {
+        val button = mouseButton(code)
+        val kind = if (pressed && button != MouseButton.NONE) PointerKind.DOWN else PointerKind.UP
+        TerminalInputEvent.Pointer(kind, col, row, button, mods, pixelX = pixelX, pixelY = pixelY)
       }
-    if (pointer != null) out.add(TerminalEvent.Input(pointer))
+    }
   }
 
   private fun decodeThemeReport(params: String, out: MutableList<TerminalEvent>) {
@@ -288,10 +319,21 @@ private fun buildSgrWheel(
   col: Int,
   row: Int,
   mods: KeyModifiers,
+  pixelX: Float? = null,
+  pixelY: Float? = null,
 ): TerminalInputEvent.Pointer? {
   if (!pressed || (cb and 32) != 0) return null
   val deltaY = if ((cb and 3) == 0) -1 else if ((cb and 3) == 1) 1 else return null
-  return TerminalInputEvent.Pointer(PointerKind.SCROLL, col, row, MouseButton.NONE, mods, deltaY)
+  return TerminalInputEvent.Pointer(
+    PointerKind.SCROLL,
+    col,
+    row,
+    MouseButton.NONE,
+    mods,
+    deltaY,
+    pixelX = pixelX,
+    pixelY = pixelY,
+  )
 }
 
 private fun buildResizeEvent(size: TerminalSize, nums: IntArray): TerminalEvent.Resize? {
@@ -345,6 +387,24 @@ private fun parseOptionalUnsignedInt(raw: String?): Int =
 
 private fun parseUnsignedInt(raw: String): Int? =
   if (raw.isNotEmpty() && raw.all { it in '0'..'9' }) raw.toIntOrNull() else null
+
+private fun parseSgrPixelNums(raw: String): IntArray? {
+  val parts = if (raw.isNotEmpty()) raw.split(';') else return null
+  val cb = if (parts.size == 3) parseUnsignedInt(parts[0]) else null
+  val x = if (cb != null) parseSignedInt(parts[1]) else null
+  val y = if (x != null) parseSignedInt(parts[2]) else null
+  return if (cb != null && x != null && y != null) intArrayOf(cb, x, y) else null
+}
+
+private fun parseSignedInt(raw: String): Int? {
+  if (raw.isEmpty()) return null
+  val start = if (raw[0] == '-') 1 else 0
+  if (start >= raw.length) return null
+  for (i in start until raw.length) {
+    if (raw[i] !in '0'..'9') return null
+  }
+  return raw.toIntOrNull()
+}
 
 private fun isPrintableScalar(cp: Int): Boolean {
   if (cp < 0x20 || cp == 0x7F || cp in 0x80..0x9F) return false

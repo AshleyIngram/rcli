@@ -16,10 +16,20 @@ internal constructor(
   private val onCsi: ((Char, String, String, Char, MutableList<TerminalEvent>) -> Unit)?,
   private val onSs3: ((Char, Int, MutableList<TerminalEvent>) -> Unit)?,
 ) {
-  /** Creates a parser with bracketed paste cap [maxPasteBytes] (`> 0`). */
+  /**
+   * Creates a parser with bracketed paste cap [maxPasteBytes] (`> 0`) and optional SGR-Pixels
+   * (`?1016h`) mouse coordinate decoding via [sgrPixelsMouse].
+   */
   constructor(
     maxPasteBytes: Int = DEFAULT_MAX_PASTE_BYTES,
-  ) : this(maxPasteBytes, VtSequenceDecoder::decodeCsi, VtSequenceDecoder::decodeSs3)
+    sgrPixelsMouse: Boolean = false,
+  ) : this(
+    maxPasteBytes,
+    { prefix, params, intermediates, finalByte, out ->
+      VtSequenceDecoder.decodeCsi(prefix, params, intermediates, finalByte, out, sgrPixelsMouse)
+    },
+    VtSequenceDecoder::decodeSs3,
+  )
 
   init {
     require(maxPasteBytes > 0) { "maxPasteBytes must be > 0, was $maxPasteBytes" }
@@ -207,6 +217,9 @@ internal constructor(
       in 0x3C..0x3F -> if (len == 0) csiPrefix = byte.toChar() else csiInvalid = true
       in 0x30..0x3B ->
         if (csiIntermediates.isEmpty()) csiParams.append(byte.toChar()) else csiInvalid = true
+      '-'.code ->
+        if (csiPrefix == '<' && csiIntermediates.isEmpty()) csiParams.append('-')
+        else csiIntermediates.append('-')
       in 0x20..0x2F -> csiIntermediates.append(byte.toChar())
       else -> csiInvalid = true
     }

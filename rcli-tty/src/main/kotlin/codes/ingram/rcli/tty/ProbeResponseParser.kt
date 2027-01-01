@@ -147,6 +147,7 @@ internal class ProbeResponseParser(private val expectOsc66Cprs: Boolean) {
     if (status !in 0..4) return
     caps =
       when (mode) {
+        1016 -> caps.copy(sgrPixelsMouse = status == 1 || status == 2)
         2026 -> caps.copy(synchronizedOutput = status == 1 || status == 2)
         2031 -> caps.copy(themeEvents = status in 1..3)
         2048 -> caps.copy(inBandResize = status in 1..3)

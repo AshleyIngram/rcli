@@ -6,19 +6,22 @@ import codes.ingram.rcli.core.events.KeyModifiers
 import codes.ingram.rcli.core.events.PointerKind
 import codes.ingram.rcli.core.events.TerminalInputEvent
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
+import codes.ingram.rcli.core.surface.TerminalMetrics
 import java.io.IOError
 import java.io.IOException
 import java.io.UncheckedIOException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.floor
 
 /**
  * Coordinates non-blocking terminal input polling, monotonic escape-key disambiguation, lock-free
  * OS signal coalescing (`SIGINT` / `SIGWINCH`), sub-viewport pointer translation, and safe
  * bracketed-paste dispatch into [TerminalDocumentPlayer].
  *
- * [poll], [setViewportBounds], [mapPointer], [dispatch], and [dispatchPaste] are confined to a
- * single polling/event-loop thread, while OS signal delivery and [close] are thread-safe. Closing
- * this router unregisters its signal handlers idempotently without closing [backend].
+ * [poll], [setViewportBounds], [setViewportMetrics], [mapPointer], [dispatch], and [dispatchPaste]
+ * are confined to a single polling/event-loop thread, while OS signal delivery and [close] are
+ * thread-safe. Closing this router unregisters its signal handlers idempotently without closing
+ * [backend].
  */
 class InputRouter
 internal constructor(
@@ -57,6 +60,7 @@ internal constructor(
   private var subMilliTimeouts: Int = 0
 
   private var viewportSize: TerminalSize? = viewportSize
+  private var viewportMetrics: TerminalMetrics? = null
   private var originCol: Int = originCol
   private var originRow: Int = originRow
 
@@ -104,21 +108,39 @@ internal constructor(
     require(originCol >= 0) { "originCol must be >= 0, was $originCol" }
     require(originRow >= 0) { "originRow must be >= 0, was $originRow" }
     this.viewportSize = size
+    this.viewportMetrics = null
     this.originCol = originCol
     this.originRow = originRow
   }
 
   /**
-   * Translates [event] from terminal cell coordinates into local sub-viewport coordinates.
+   * Updates the sub-viewport [TerminalMetrics] (cell dimensions and cell count) used by
+   * [mapPointer] to translate SGR-Pixels (`?1016h`) coordinates and derive local cells.
+   */
+  fun setViewportMetrics(metrics: TerminalMetrics?, originCol: Int = 0, originRow: Int = 0) {
+    require(originCol >= 0) { "originCol must be >= 0, was $originCol" }
+    require(originRow >= 0) { "originRow must be >= 0, was $originRow" }
+    this.viewportMetrics = metrics
+    this.viewportSize = metrics?.let { TerminalSize(it.columns, it.rows) }
+    this.originCol = originCol
+    this.originRow = originRow
+  }
+
+  /**
+   * Translates [event] from terminal cell or SGR-Pixels coordinates into local sub-viewport
+   * coordinates.
    *
-   * When a [viewportSize] is configured, out-of-bounds [PointerKind.DOWN] and [PointerKind.SCROLL]
-   * events are dropped (`null`), while [PointerKind.MOVE], [PointerKind.UP], and
-   * [PointerKind.CANCEL] are forwarded with saturated local coordinates so active drags terminate
-   * cleanly. When `originCol != 0 || originRow != 0`, terminal-global `pixelX`/`pixelY` are cleared
-   * (`null`) so downstream hit-testing derives local coordinates from the translated cell position;
-   * at `(0, 0)` origin the original event (including any sub-cell `pixelX`/`pixelY`) is preserved.
+   * When [viewportMetrics] is configured and [event] carries `pixelX`/`pixelY`, pixel coordinates
+   * are offset by `(originCol * cellPixelWidth, originRow * cellPixelHeight)` and local `(col,
+   * row)` are derived via `floor`. Out-of-bounds [PointerKind.DOWN] and [PointerKind.SCROLL] events
+   * are dropped (`null`), while [PointerKind.MOVE], [PointerKind.UP], and [PointerKind.CANCEL] are
+   * forwarded so active drags terminate cleanly.
    */
   fun mapPointer(event: TerminalInputEvent.Pointer): TerminalInputEvent.Pointer? {
+    val metrics = viewportMetrics
+    if (metrics != null && event.pixelX != null && event.pixelY != null) {
+      return mapPixelPointer(event, metrics)
+    }
     val localColLong = event.col.toLong() - originCol.toLong()
     val localRowLong = event.row.toLong() - originRow.toLong()
     val bounds = viewportSize
@@ -133,6 +155,41 @@ internal constructor(
     val localCol = localColLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
     val localRow = localRowLong.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
     return event.copy(col = localCol, row = localRow, pixelX = null, pixelY = null)
+  }
+
+  private fun mapPixelPointer(
+    event: TerminalInputEvent.Pointer,
+    metrics: TerminalMetrics,
+  ): TerminalInputEvent.Pointer? {
+    val px = event.pixelX ?: return null
+    val py = event.pixelY ?: return null
+    val cellW = metrics.cellPixelWidth.toDouble()
+    val cellH = metrics.cellPixelHeight.toDouble()
+    val localPx = px.toDouble() - originCol.toDouble() * cellW
+    val localPy = py.toDouble() - originRow.toDouble() * cellH
+    val viewportW = metrics.columns.toDouble() * cellW
+    val viewportH = metrics.rows.toDouble() * cellH
+    val outsideBounds =
+      localPx < 0.0 || localPx >= viewportW || localPy < 0.0 || localPy >= viewportH
+    val isDropKind = event.kind == PointerKind.DOWN || event.kind == PointerKind.SCROLL
+    if (outsideBounds && isDropKind) return null
+    val localCol =
+      floor(localPx / cellW)
+        .toLong()
+        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+        .toInt()
+    val localRow =
+      floor(localPy / cellH)
+        .toLong()
+        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+        .toInt()
+    val maxF = Float.MAX_VALUE.toDouble()
+    return event.copy(
+      col = localCol,
+      row = localRow,
+      pixelX = localPx.coerceIn(-maxF, maxF).toFloat(),
+      pixelY = localPy.coerceIn(-maxF, maxF).toFloat(),
+    )
   }
 
   /**

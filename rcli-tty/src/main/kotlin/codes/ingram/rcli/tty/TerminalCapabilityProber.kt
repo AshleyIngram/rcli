@@ -93,7 +93,8 @@ internal constructor(
     private const val NANOS_PER_MILLI = 1_000_000L
     private const val MIN_OSC66_COLUMNS = 3
     private const val BASE_PROBE =
-      "\u001B[16t\u001B[14t\u001B[?2026\$p\u001B[?2031\$p\u001B[?2048\$p\u001B[?996n" +
+      "\u001B[16t\u001B[14t\u001B[?1016\$p\u001B[?2026\$p" +
+        "\u001B[?2031\$p\u001B[?2048\$p\u001B[?996n" +
         "\u001B_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u001B\\\u001B[?u"
     private const val OSC66_PROBE =
       "\u001B7\r\u001B[6n\u001B]66;w=2; \u001B\\\u001B[6n\r\u001B[K" +
