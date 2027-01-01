@@ -20,13 +20,16 @@ import codes.ingram.rcli.core.surface.TerminalMetrics
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.SequenceInputStream
 import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
+import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -350,6 +353,57 @@ class StreamProtocolTest {
     assertEquals(20, lastFrame.columns)
     assertEquals(6, lastFrame.rows)
     assertTrue(lastFrame.wire.contains("IntactView"))
+  }
+
+  @Test
+  fun serve_requestFrameAfterClockAdvances_emitsOnlyWhatMoved() {
+    val clock = FakeTestClock(initialMillis = 1_000L)
+    val protocol =
+      RcliPlayer.standard(clock = clock)
+        .createStreamProtocol(initialViewport = EmbeddedViewport.of(columns = 20, rows = 3))
+    val requestFrame = StreamProtocol.encodeInbound(StreamInboundMessage.RequestFrame)
+    val advanceClock =
+      object : InputStream() {
+        override fun read(): Int = (-1).also { clock.advanceBy(3_000L) }
+      }
+    val input =
+      SequenceInputStream(
+        Collections.enumeration(
+          listOf(
+            ByteArrayInputStream(binaryFrame(encodeSecondsDocument())),
+            ByteArrayInputStream(ndjsonBytes(requestFrame)),
+            advanceClock,
+            ByteArrayInputStream(ndjsonBytes(requestFrame)),
+          ),
+        ),
+      )
+
+    val frames = runSession(protocol, input).filterIsInstance<StreamOutboundMessage.Frame>()
+
+    assertEquals(3, frames.size)
+    assertTrue(frames.all { it.needsRepaint && it.nextWakeDelayMs != null })
+    assertEquals("1", visibleText(frames[0].wire))
+    assertEquals("", frames[1].wire)
+    assertEquals("4", visibleText(frames[2].wire))
+  }
+
+  @Test
+  fun serve_requestFrameWithoutDocument_emitsNonFatalError() {
+    val protocol = RcliPlayer.standard().createStreamProtocol()
+    val input =
+      ByteArrayOutputStream()
+        .apply {
+          write(ndjsonBytes(StreamProtocol.encodeInbound(StreamInboundMessage.RequestFrame)))
+          write(binaryFrame(encodeGreetingDocument(initialTitle = "StillServed")))
+        }
+        .toByteArray()
+
+    val messages = runSession(protocol, input)
+
+    val error = assertIs<StreamOutboundMessage.Error>(messages[1])
+    assertEquals("invalid_request_frame", error.code)
+    val frame = assertIs<StreamOutboundMessage.Frame>(messages.last())
+    assertTrue(frame.wire.contains("StillServed"))
   }
 
   @Test
@@ -696,12 +750,21 @@ class StreamProtocolInteractionTest {
   }
 }
 
-private fun runSession(protocol: StreamProtocol, input: ByteArray): List<StreamOutboundMessage> {
+private fun runSession(protocol: StreamProtocol, input: ByteArray): List<StreamOutboundMessage> =
+  runSession(protocol, ByteArrayInputStream(input))
+
+private fun runSession(
+  protocol: StreamProtocol,
+  input: InputStream,
+): List<StreamOutboundMessage> {
   val output = ByteArrayOutputStream()
-  protocol.serve(ByteArrayInputStream(input), output)
+  protocol.serve(input, output)
   val lines = output.toString(Charsets.UTF_8).lineSequence().filter { it.isNotBlank() }.toList()
   return lines.map(::decodeOutbound)
 }
+
+private fun visibleText(wire: String): String =
+  wire.replace(Regex("\u001b\\[[0-9;]*[A-Za-z]"), "").trim()
 
 private fun decodeOutbound(line: String): StreamOutboundMessage =
   STREAM_PROTOCOL_JSON.decodeFromString(StreamOutboundMessage.serializer(), line)

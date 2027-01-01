@@ -120,6 +120,15 @@ public sealed interface StreamInboundMessage {
     public val scrollDeltaY: Int = 0,
   ) : StreamInboundMessage
 
+  /**
+   * Renders and emits the loaded document's current [StreamOutboundMessage.Frame].
+   *
+   * The server never emits a frame unprompted, so a host animates a document by sending this once
+   * the last frame's [StreamOutboundMessage.Frame.nextWakeDelayMs] has passed. That leaves pacing
+   * to the host, which can slow down or stop while nobody is looking.
+   */
+  @Serializable @SerialName("request_frame") public data object RequestFrame : StreamInboundMessage
+
   /** Gracefully terminates the streaming session. */
   @Serializable @SerialName("shutdown") public data object Shutdown : StreamInboundMessage
 }
