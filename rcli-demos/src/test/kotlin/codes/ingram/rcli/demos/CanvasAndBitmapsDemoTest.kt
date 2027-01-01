@@ -314,6 +314,15 @@ class CanvasAndBitmapsDemoTest {
   }
 
   @Test
+  fun clipPathAndLayersDemo_narrowTerminal_keepsWrappedTextOffCardBorders() {
+    val bytes = DemoCatalog.default.findDemoById("canvas-clip-path-and-layers")!!.buildDocument()
+    val grid = renderDemo(bytes, TerminalMetrics(columns = 40, rows = 24)).frame.grid
+    val bottomBorders = (0 until 24).map { grid.rowText(it) }.filter { '╰' in it }
+    assertThat(bottomBorders).isNotEmpty()
+    for (border in bottomBorders) assertThat(border.any { it.isLetter() }).isFalse()
+  }
+
+  @Test
   fun clipPathAndLayersDemo_standardProfile_clipsDiamondAndRendersGraphicsLayers() {
     val bytes = DemoCatalog.default.findDemoById("canvas-clip-path-and-layers")!!.buildDocument()
     val rendered = renderDemo(bytes)

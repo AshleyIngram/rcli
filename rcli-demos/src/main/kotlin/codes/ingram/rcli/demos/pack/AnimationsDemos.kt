@@ -53,8 +53,8 @@ internal object AnimationsDemos {
       val elapsedId = textMerge(textCreateId("t="), elapsedNumId, textCreateId("s"))
       page("Live Clock & Wave", "Live clock + dual Braille wave") {
         flow(mod().fillMaxWidth(), FlowLayout.SPACE_BETWEEN, FlowLayout.TOP) {
-          dynamicText(clockId, CYAN, widthPx = 72)
-          dynamicText(elapsedId, AMBER, widthPx = 88, bold = false)
+          dynamicText(clockId, CYAN, widthPx = 80)
+          dynamicText(elapsedId, AMBER, widthPx = 104, bold = false)
         }
         column(mod().fillMaxWidth().verticalWeight(1f).card(CYAN)) {
           clipCanvas { width, height ->
@@ -108,7 +108,7 @@ internal object AnimationsDemos {
         val percentId = createTextFromFloat(scrubPercent, 3, 0, TextFromFloat.PAD_PRE_SPACE)
         val readoutId = textMerge(textCreateId("Scrub: "), percentId, textCreateId("%"))
         flow(mod().fillMaxWidth(), FlowLayout.SPACE_BETWEEN, FlowLayout.TOP) {
-          dynamicText(readoutId, EMERALD, widthPx = 96)
+          dynamicText(readoutId, EMERALD, widthPx = 112)
           demoText("Drag track", FG_MUTED)
         }
       }

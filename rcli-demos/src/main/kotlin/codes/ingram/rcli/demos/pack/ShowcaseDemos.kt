@@ -76,14 +76,14 @@ internal object ShowcaseDemos {
             flow(mod().fillMaxWidth(), FlowLayout.SPACE_BETWEEN, FlowLayout.TOP) {
               themedText("Telemetry Deck", primaryFg, bold = true)
               val badge =
-                mod(2501).width(96).height(16).backgroundId(accentCyan).onToggle(2501, modeToggle)
-              cBox(badge) { dynamicText(modeLabelId, FG_PRIMARY, 80, centered = true) }
+                mod(2501).width(112).height(16).backgroundId(accentCyan).onToggle(2501, modeToggle)
+              cBox(badge) { dynamicText(modeLabelId, FG_PRIMARY, 104, centered = true) }
             }
             themedText("Adaptive theme + live telemetry", primaryFg)
           }
           row(mod().fillMaxWidth().verticalWeight(1f)) {
             column(dynamicCard(cardBg, accentEmerald)) {
-              dynamicText(cpuLabelId, EMERALD, 72, colorId = accentEmerald.toInt())
+              dynamicText(cpuLabelId, EMERALD, 88, colorId = accentEmerald.toInt())
               clipCanvas { width, height ->
                 val geometry = circleGeometry(width, height, radiusScale = 0.42f)
                 paint(0xFF64748B.toInt())
@@ -117,7 +117,7 @@ internal object ShowcaseDemos {
           }
           column(mod().horizontalWeight(1f).fillMaxHeight().card(CYAN)) {
             demoText("Synthwave #04", FG_PRIMARY, bold = true)
-            dynamicText(statusId, EMERALD, widthPx = 64)
+            dynamicText(statusId, EMERALD, widthPx = 72)
             demoText("01:42 / 03:58", FG_MUTED)
           }
         }
@@ -125,7 +125,7 @@ internal object ShowcaseDemos {
           actionButton(2511, "[ Prev ]", CYAN, HostAction("media_prev"))
           val playMod =
             mod(2512).horizontalWeight(1f).fillMaxHeight().card(EMERALD).onToggle(2512, playToggle)
-          cBox(playMod) { dynamicText(toggleLabelId, EMERALD, 72, centered = true) }
+          cBox(playMod) { dynamicText(toggleLabelId, EMERALD, 88, centered = true) }
           actionButton(2513, "[ Next ]", CYAN, HostAction("media_next"))
         }
       }
