@@ -52,6 +52,13 @@ internal object InteractivityDemos {
             "form",
             ::textForm,
           ),
+          entry(
+            "interactivity-pointer-pad",
+            "Precision Pointer Pad",
+            "2D click & drag reticle with live SGR-Pixels (?1016h) readout.",
+            "interactive,pointer,mouse",
+            ::pointerPadDocument,
+          ),
         ),
     )
 
