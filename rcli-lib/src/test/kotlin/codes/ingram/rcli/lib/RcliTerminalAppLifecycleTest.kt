@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -234,7 +235,7 @@ class RcliTerminalAppLifecycleTest {
       val syncCancelled = AtomicBoolean(false)
       lateinit var syncJob: Job
       syncJob =
-        launch(Dispatchers.Default) {
+        launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
           try {
             syncApp.run(
               initialDocument = encodeGreetingDocument("SyncCancel"),
