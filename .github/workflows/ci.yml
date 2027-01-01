@@ -119,3 +119,21 @@ jobs:
             **/build/reports/tests/
             **/build/reports/detekt/
           if-no-files-found: ignore
+
+  rex-lua-tests:
+    name: Rex Lua 5.1 Integration Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
+      - name: Syntax-check and run Rex Lua 5.1 tests
+        run: |
+          luac5.1 -p integrations/rex/rcli.lua
+          luac5.1 -p integrations/rex/rcli_test.lua
+          lua5.1 integrations/rex/rcli_test.lua
