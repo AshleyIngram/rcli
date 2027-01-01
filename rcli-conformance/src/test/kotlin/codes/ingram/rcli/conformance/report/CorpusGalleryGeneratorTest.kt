@@ -1,12 +1,27 @@
 package codes.ingram.rcli.conformance.report
 
+import androidx.compose.remote.core.Operations
+import androidx.compose.remote.core.RcProfiles
+import androidx.compose.remote.core.WireBuffer
+import androidx.compose.remote.core.operations.ColorTheme
+import androidx.compose.remote.core.operations.DrawRect
+import androidx.compose.remote.core.operations.Header
+import androidx.compose.remote.core.operations.PaintData
+import androidx.compose.remote.core.operations.TextData
+import androidx.compose.remote.core.operations.paint.PaintBundle
+import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.conformance.corpus.CuratedCorpusLoader
 import codes.ingram.rcli.conformance.corpus.CuratedCorpusManifest
 import codes.ingram.rcli.conformance.corpus.CuratedFixture
 import codes.ingram.rcli.conformance.corpus.CuratedFixtureEntry
 import codes.ingram.rcli.conformance.corpus.UpstreamCorpusSource
+import codes.ingram.rcli.conformance.screenshot.AnsiToPngRenderer
+import codes.ingram.rcli.conformance.tier1.FakeRemoteClock
+import codes.ingram.rcli.core.context.SystemColorPalette
+import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.surface.TerminalMetrics
 import com.google.common.truth.Truth.assertThat
+import java.io.ByteArrayInputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.imageio.ImageIO
@@ -420,5 +435,90 @@ class CorpusGalleryGeneratorTest {
         ),
       )
     }
+  }
+
+  @Test
+  fun generate_androidColorThemeFixture_standardAndKittyBothUseFallbackWithoutMaterialOverride(
+    @TempDir tmp: Path,
+  ) {
+    val fallbackGreen = 0xFF00CC44.toInt()
+    val wb = WireBuffer(256)
+    wb.start(Operations.HEADER)
+    wb.writeInt(76283905)
+    wb.writeInt(2)
+    wb.writeInt(0)
+    wb.writeInt(3)
+    for ((key, value) in
+      listOf(
+        Header.DOC_WIDTH to 160,
+        Header.DOC_HEIGHT to 80,
+        Header.DOC_PROFILES to RcProfiles.PROFILE_ANDROIDX,
+      )) {
+      wb.writeShort(key.toInt())
+      wb.writeShort(0)
+      wb.writeInt(value)
+    }
+    TextData.apply(wb, 10, "android")
+    // Light=HOLO_BLUE_BRIGHT (4), Dark=HOLO_RED_DARK (12), fallback=green.
+    ColorTheme.apply(wb, 42, 10, 4.toShort(), 12.toShort(), fallbackGreen, fallbackGreen)
+    PaintData.apply(wb, PaintBundle().apply { setColorId(42) })
+    DrawRect.apply(wb, 0f, 0f, 160f, 80f)
+    val bytes = wb.buffer.copyOf(wb.size)
+    val fixture =
+      CuratedFixture(
+        entry =
+          CuratedFixtureEntry(
+            id = "color_theme_parity",
+            fileName = "color_theme_parity.rc",
+            category = "synthetic",
+            sizeBytes = bytes.size,
+            sha256 = CuratedCorpusLoader.sha256Hex(bytes),
+          ),
+        bytes = bytes,
+      )
+    val config = CorpusGalleryConfig(metrics = TerminalMetrics(columns = 16, rows = 4))
+
+    val result =
+      CorpusGalleryGenerator.generate(
+        listOf(fixture),
+        tmp,
+        corpusLabel = "synthetic",
+        config = config,
+        referenceRenderer = null,
+      )
+
+    val entry = result.entries.single()
+    val stdImg =
+      checkNotNull(
+        ImageIO.read(
+          tmp.resolve("images").resolve(checkNotNull(entry.images.standardPng)).toFile(),
+        ),
+      )
+    val kittyImg =
+      checkNotNull(
+        ImageIO.read(
+          tmp.resolve("images").resolve(checkNotNull(entry.images.kittyCompositedPng)).toFile(),
+        ),
+      )
+    assertThat(stdImg.getRGB(80, 40)).isEqualTo(fallbackGreen)
+    assertThat(kittyImg.getRGB(80, 40)).isEqualTo(fallbackGreen)
+
+    // Negative control: default ANDROID_MATERIAL palette overrides ColorTheme to HOLO_RED_DARK.
+    val materialPng =
+      TerminalDocumentPlayer(
+          profile = StandardTerminalProfile(),
+          clock = FakeRemoteClock(config.initialEpochMillis),
+          systemColorPalette = SystemColorPalette.ANDROID_MATERIAL,
+        )
+        .apply {
+          setViewport(config.metrics)
+          setTheme(config.theme)
+          load(bytes)
+        }
+        .renderFrame()
+        .frame
+        .let { AnsiToPngRenderer.renderToPng(it, theme = config.theme) }
+    val materialImg = checkNotNull(ImageIO.read(ByteArrayInputStream(materialPng)))
+    assertThat(materialImg.getRGB(80, 40)).isEqualTo(0xFFCC0000.toInt())
   }
 }
