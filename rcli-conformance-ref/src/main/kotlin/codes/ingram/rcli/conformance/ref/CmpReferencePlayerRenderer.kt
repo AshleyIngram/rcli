@@ -18,9 +18,12 @@ import ee.schimke.composeai.rcplayer.compose.RcFontFaces
 import ee.schimke.composeai.rcplayer.compose.RcPlayerTheme
 import ee.schimke.composeai.rcplayer.compose.RcTypefaceLoader
 import ee.schimke.composeai.rcplayer.protocol.RcDocumentCodec
+import ee.schimke.composeai.rcplayer.runtime.RcTimeSnapshot
 import ee.schimke.composeai.rcplayer.runtime.RcTimeSource
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
+import java.time.ZoneOffset
 import kotlin.math.roundToInt
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
@@ -113,10 +116,7 @@ object CmpReferencePlayerRenderer {
     val backdropArgb = (if (options.darkTheme) DARK_BG_ARGB else LIGHT_BG_ARGB).toInt()
     val elapsed = mutableFloatStateOf(0f)
     val clock = RcAnimationClock { elapsed.floatValue }
-    val timeSource =
-      object : RcTimeSource by RcTimeSource.System {
-        override fun currentTimeMillis(): Long = options.initialEpochMillis
-      }
+    val timeSource = utcTimeSource(options.initialEpochMillis)
 
     val fixedSizeModifier = Modifier.layout { measurable, _ ->
       val placeable = measurable.measure(Constraints.fixed(widthPx, heightPx))
@@ -154,6 +154,27 @@ object CmpReferencePlayerRenderer {
       scene.close()
     }
   }
+
+  internal fun utcTimeSource(initialEpochMillis: Long): RcTimeSource =
+    object : RcTimeSource {
+      override fun currentTimeMillis(): Long = initialEpochMillis
+
+      override fun snapshot(epochMillis: Long): RcTimeSnapshot {
+        val utc = Instant.ofEpochMilli(epochMillis).atOffset(ZoneOffset.UTC)
+        return RcTimeSnapshot(
+          epochMillis = epochMillis,
+          year = utc.year,
+          month = utc.monthValue,
+          dayOfMonth = utc.dayOfMonth,
+          dayOfYear = utc.dayOfYear,
+          hour = utc.hour,
+          minute = utc.minute,
+          second = utc.second,
+          isoDayOfWeek = utc.dayOfWeek.value,
+          offsetSeconds = 0,
+        )
+      }
+    }
 
   private fun compositeOverOpaqueBackdrop(
     foreground: Image,

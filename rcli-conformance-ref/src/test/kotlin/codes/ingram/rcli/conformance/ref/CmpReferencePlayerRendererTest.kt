@@ -2,11 +2,14 @@ package codes.ingram.rcli.conformance.ref
 
 import com.google.common.truth.Truth.assertThat
 import ee.schimke.composeai.rcplayer.compose.RcTypefaceLoader
+import ee.schimke.composeai.rcplayer.runtime.RcTimeSnapshot
+import ee.schimke.composeai.rcplayer.runtime.RcTimeSource
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.TimeZone
 import javax.imageio.ImageIO
 import kotlin.test.assertFailsWith
 import org.junit.jupiter.api.Test
@@ -111,6 +114,64 @@ class CmpReferencePlayerRendererTest {
 
     assertThat(bundled).isEqualTo(bundledRepeat)
     assertThat(bundled).isNotEqualTo(systemDefault)
+  }
+
+  @Test
+  fun utcTimeSource_nonUtcHostTimeZones_returnsIdenticalUtcSnapshot() {
+    // 2023-11-14T22:13:20Z (Tuesday, ISO day 2, day-of-year 318).
+    val epochMillis = CmpReferencePlayerRenderer.DEFAULT_EPOCH_MILLIS
+    val timeSource = CmpReferencePlayerRenderer.utcTimeSource(epochMillis)
+    val previousTz = TimeZone.getDefault()
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"))
+      val pacificSnapshot = timeSource.snapshot(epochMillis)
+      val systemPacific = RcTimeSource.System.snapshot(epochMillis)
+
+      TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"))
+      val tokyoSnapshot = timeSource.snapshot(epochMillis)
+      val systemTokyo = RcTimeSource.System.snapshot(epochMillis)
+
+      val expected =
+        RcTimeSnapshot(
+          epochMillis = epochMillis,
+          year = 2023,
+          month = 11,
+          dayOfMonth = 14,
+          dayOfYear = 318,
+          hour = 22,
+          minute = 13,
+          second = 20,
+          isoDayOfWeek = 2,
+          offsetSeconds = 0,
+        )
+      assertThat(timeSource.currentTimeMillis()).isEqualTo(epochMillis)
+      assertThat(pacificSnapshot).isEqualTo(expected)
+      assertThat(tokyoSnapshot).isEqualTo(expected)
+
+      // Distinct negative (pre-1970) timestamp: 1969-12-31T00:00:00Z (Wednesday, ISO day 3).
+      val preEpochMillis = -86_400_000L
+      assertThat(timeSource.snapshot(preEpochMillis))
+        .isEqualTo(
+          RcTimeSnapshot(
+            epochMillis = preEpochMillis,
+            year = 1969,
+            month = 12,
+            dayOfMonth = 31,
+            dayOfYear = 365,
+            hour = 0,
+            minute = 0,
+            second = 0,
+            isoDayOfWeek = 3,
+            offsetSeconds = 0,
+          ),
+        )
+
+      // Negative control: RcTimeSource.System shifts hour/offset with host default timezone.
+      assertThat(systemPacific.offsetSeconds).isNotEqualTo(systemTokyo.offsetSeconds)
+      assertThat(systemPacific.hour).isNotEqualTo(systemTokyo.hour)
+    } finally {
+      TimeZone.setDefault(previousTz)
+    }
   }
 
   @Test
