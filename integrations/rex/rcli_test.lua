@@ -226,11 +226,11 @@ local function utf8_width_mock(ch)
   return 1
 end
 
-local function make_plugin_env()
+local function make_plugin_env(settings)
   local rex = make_base_rex()
   local registered = nil
   local calls = {}
-  rex.settings = { rcli = "/opt/bin/rcli" }
+  rex.settings = settings or { rcli = "/opt/bin/rcli" }
   rex.text = { width = utf8_width_mock }
   rex.tui = {
     style = function(spec)
@@ -442,6 +442,60 @@ run_test("playerMode_sendsBinaryFrameAndBuffersPartialLines", function()
     assert_eq(stopped_code, 0, "calls rex.stop(0)")
   end)
   os.remove(tmp_path)
+  if restore then restore() end
+  if not ok then error(err) end
+end)
+
+run_test("playerMode_picture_runsRcrenderWithoutSendingTheDocument", function()
+  local tmp_path, picture = os.tmpname(), os.tmpname()
+  local restore = nil
+  local ok, err = pcall(function()
+    local rex = make_base_rex()
+    rex.args = {
+      rcli_block = "blk-9", token = "tok-9", path = tmp_path, rcli = "/bin/rcli",
+      rcrender = "/bin/rcrender", picture = picture,
+    }
+    local started, writes, running, every_cb, problem = nil, {}, true, nil, nil
+    local stderr_cb, killed = nil, false
+    rex.on = function() end
+    rex.every = function(_, fn) every_cb = fn end
+    rex.stop = function() end
+    rex.call = function(name, args)
+      if name == "session.list" then return { sessions = { { session_id = "s" } } } end
+      if name == "session.list_blocks" then return { blocks = { { block_id = "blk-9" } } } end
+      if name == "block.method" then
+        problem = args.args.problem or problem
+        return { result = { playing = true, lines = args.args.ready and { "size" } or nil } }
+      end
+      return {}
+    end
+    rex.exec = {
+      login_path = function() return "/usr/bin:/bin" end,
+      start = function(cmd, opts)
+        started, stderr_cb = cmd, opts.stderr
+        return {
+          kill = function() killed = true end,
+          wait = function() end,
+          write = function(_, data) writes[#writes + 1] = data end,
+          running = function() return running end,
+        }
+      end,
+    }
+    local _
+    _, restore = load_rcli(rex)
+
+    assert_eq(table.concat(started, " "), "/bin/rcrender -l -i " .. picture .. " " .. tmp_path, "command")
+    assert_eq(#writes, 1, "only the queued line: rcrender reads the document itself")
+    assert_eq(writes[1], "size\n", "queued line")
+    running = false
+    stderr_cb("starting\nrcrender: Truncated input\n")
+    every_cb()
+    assert_eq(problem, "rcrender stopped: rcrender: Truncated input", "names the program, and why it stopped")
+    assert_eq(killed, true, "stops rcrender before it removes the picture")
+    assert_eq(io.open(picture), nil, "removes the picture")
+  end)
+  os.remove(tmp_path)
+  os.remove(picture)
   if restore then restore() end
   if not ok then error(err) end
 end)
@@ -685,6 +739,68 @@ run_test("playerMode_missingFile_reportsProblemAndStops", function()
     assert_eq(stopped_code, 0, "stops player after reporting problem")
   end)
   restore()
+  if not ok then error(err) end
+end)
+
+run_test("blockMode_picture_streamsImageAndAsksForFramesAfterEachPicture", function()
+  local getenv, kit_before = os.getenv, package.loaded.rexkit
+  local streamed = {}
+  os.getenv = function(name) return name == "REXKIT_IMAGES" and "/tmp/pictures" or getenv(name) end
+  package.loaded.rexkit = {
+    stream = function(blk, _, path)
+      streamed[#streamed + 1] = path
+      if #streamed > 1 then blk.cache.rexkit_cell = { wide = 8, tall = 16 } end
+    end,
+  }
+  local loaded, env = pcall(make_plugin_env, { rcrender = "/bin/rcrender" })
+  local ok, err = pcall(function()
+    assert_true(loaded, env)
+    local blk = env.make_block("b5", "/tmp/demo.rc")
+    env.spec.draw(blk, env.make_frame(20, 5))
+    local picture = "/tmp/pictures/rcli-" .. blk.cache.token .. ".png"
+    assert_eq(streamed[1], picture, "shows the player's own picture")
+    blk._timers[1].fn()
+    assert_eq(env.calls[1].args.args.picture, picture, "tells the player where it is")
+    local ready = env.spec.methods.player.run(blk, { token = blk.cache.token, ready = true })
+    local size = json_decode(ready.lines[1])
+    assert_eq(size.columns, 20, "columns")
+    assert_eq(size.cellPixelHeight, nil, "RexKit doesn't know the cell's shape yet")
+
+    -- A frame of a picture has no cells. It redraws, and the draw asks for the next one.
+    local out = json_encode({ type = "frame", bytes = 9 }) .. "\n"
+    env.spec.methods.player.run(blk, { token = blk.cache.token, output = out })
+    assert_eq(blk._redraws(), 1, "redraws for a new picture")
+    local timers_before = #blk._timers
+    env.spec.draw(blk, env.make_frame(200, 5))
+    for i = timers_before + 1, #blk._timers do blk._timers[i].fn() end
+    local sent = {}
+    for _, event in ipairs(blk._emitted) do
+      local message = json_decode(event.payload.line)
+      sent[message.type] = message
+    end
+    assert_true(sent.request_frame, "asks for the next picture")
+    assert_eq(sent.resize.columns, 160, "no wider than RexKit shows")
+    assert_eq(sent.resize.cellPixelWidth, 10, "cell width, as in rcli")
+    assert_eq(sent.resize.cellPixelHeight, 20, "cell height from the terminal's cell shape")
+
+    -- Negative control: a block with `text` shows no picture.
+    local text = env.make_block("b6", "/tmp/demo.rc")
+    text.options.text = true
+    local before = #streamed
+    env.spec.draw(text, env.make_frame(20, 5))
+    assert_eq(#streamed, before, "no picture for a text block")
+    assert_eq(text.cache.picture, nil, "no picture path")
+
+    -- Nor does any block where Rex can't show pictures.
+    env.restore()
+    os.getenv = getenv
+    env = make_plugin_env({ rcrender = "/bin/rcrender" })
+    local plain = env.make_block("b7", "/tmp/demo.rc")
+    env.spec.draw(plain, env.make_frame(20, 5))
+    assert_eq(#streamed, before, "no picture without REXKIT_IMAGES")
+  end)
+  os.getenv, package.loaded.rexkit = getenv, kit_before
+  if loaded then env.restore() end
   if not ok then error(err) end
 end)
 

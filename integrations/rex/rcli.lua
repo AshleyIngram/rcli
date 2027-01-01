@@ -6,6 +6,9 @@
 --   * As a script, it is the player: it runs one `rcli stream`, passes the block what rcli says, and
 --     rcli the block's sizes, keys and mouse events.
 --
+-- With RexKit and rcrender a block can show pictures instead: rcrender takes the same messages, and
+-- keeps replacing an image file.
+--
 -- See README.md. Rex runs this with Lua 5.1, and its API for blocks (`rex.block_type`) is
 -- experimental.
 
@@ -37,6 +40,18 @@ end
 local function play(job)
   local session = attach_to_session_of(job.block)
   local process, output, telling = nil, "", false
+  local last_error = "" -- the end of what rcrender says about what went wrong
+
+  -- Ends the player. rcrender goes first, or it could replace the picture after it is removed.
+  local function quit()
+    if process and job.picture then
+      process:kill()
+      process:wait(2)
+      os.remove(job.picture)
+      os.remove(job.picture .. ".part")
+    end
+    rex.stop(0)
+  end
 
   -- Calls the block. It answers with nothing once it is closed, or has another player.
   local function tell(message)
@@ -52,7 +67,7 @@ local function play(job)
       session = attach_to_session_of(job.block) -- its window may have moved to another session
       answer = call()
     end
-    if not answer or not answer.playing then rex.stop(0) end
+    if not answer or not answer.playing then quit() end
     return answer
   end
 
@@ -72,7 +87,7 @@ local function play(job)
 
   local function stop(problem)
     tell({ problem = problem })
-    rex.stop(0)
+    quit()
   end
 
   local file, problem = io.open(job.path, "rb")
@@ -91,22 +106,28 @@ local function play(job)
     if event.block_id == job.block then tell({}) end
   end)
 
-  process, problem = rex.exec.start({ job.rcli, "stream", "--profile", "standard" }, {
+  local command = job.picture and { job.rcrender, "-l", "-i", job.picture, job.path }
+    or { job.rcli, "stream", "--profile", "standard" }
+  process, problem = rex.exec.start(command, {
     env = { PATH = rex.exec.login_path() },
     stdin = true,
     stdout = function(text)
       output = output .. text
       pass_on()
     end,
+    stderr = job.picture and function(text) last_error = (last_error .. text):sub(-2000) end or nil,
   })
-  if not process then return stop("Can't run " .. job.rcli .. ": " .. tostring(problem)) end
+  if not process then return stop("Can't run " .. command[1] .. ": " .. tostring(problem)) end
   -- What the block wanted to say before now, which starts with its size.
   for _, line in ipairs(tell({ ready = true }).lines or {}) do process:write(line .. "\n") end
-  process:write(binary_frame(document))
+  if not job.picture then process:write(binary_frame(document)) end
 
   local checks = 0
   rex.every(1, function()
-    if not process:running() then return stop("rcli stopped") end
+    if not process:running() then
+      local reason = last_error:match("([^\n]+)%s*$")
+      return stop((job.picture and "rcrender" or "rcli") .. " stopped" .. (reason and ": " .. reason or ""))
+    end
     -- In case the block went without an event.
     checks = checks + 1
     if checks % 5 == 0 then tell({}) end
@@ -114,7 +135,11 @@ local function play(job)
 end
 
 if rex.args and rex.args.rcli_block then
-  play({ block = rex.args.rcli_block, token = rex.args.token, path = rex.args.path, rcli = rex.args.rcli })
+  local args = rex.args
+  play({
+    block = args.rcli_block, token = args.token, path = args.path,
+    rcli = args.rcli, rcrender = args.rcrender, picture = args.picture,
+  })
   return
 end
 
@@ -132,7 +157,8 @@ local function setup()
     name = PLAY,
     title = "RemoteCompose: Start a Player",
     description = "A RemoteCompose block does this itself.",
-    args = { rcli_block = "string", token = "string", path = "string", rcli = "string" },
+    args = { rcli_block = "string", token = "string", path = "string", rcli = "string",
+      rcrender = "string?", picture = "string?" },
     run = function(_, args)
       local command = {
         rex_program(), "do", "--autostart=false", THIS_FILE, "--args", rex.json.encode(args),
@@ -147,6 +173,17 @@ end
 if not rex.block_type then return { setup = setup } end
 
 local RCLI = (rex.settings or {}).rcli or "rcli"
+
+-- What pictures need: rcrender, and RexKit, which has the directory only if Rex can show them.
+local RCRENDER = (rex.settings or {}).rcrender
+local has_kit, kit = pcall(require, "rexkit")
+local PICTURES = RCRENDER and has_kit and os.getenv("REXKIT_IMAGES")
+
+-- The most columns of a picture that RexKit shows.
+local PICTURE_COLUMNS = 160
+
+-- The width of a cell in a document's pixels, as in rcli.
+local CELL_WIDTH = 10
 
 -- The most frames a second for a document that animates.
 local FRAMES_PER_SECOND = 20
@@ -282,7 +319,15 @@ local function send(self, message)
 end
 
 local function send_size(self, width, height)
-  send(self, { type = "resize", columns = width, rows = height })
+  -- A picture has the shape of the cells. RexKit knows it, some time after it first draws.
+  local cell = self.cache.picture and self.cache.rexkit_cell
+  send(self, {
+    type = "resize",
+    columns = width,
+    rows = height,
+    cellPixelWidth = cell and CELL_WIDTH or nil,
+    cellPixelHeight = cell and CELL_WIDTH * cell.tall / cell.wide or nil,
+  })
 end
 
 local function fail(self, message)
@@ -313,6 +358,10 @@ local function receive(self, output)
     local read, message = pcall(rex.json.decode, line)
     if not read or type(message) ~= "table" then
       rex.log("warn", "rcli said something that isn't JSON: " .. line)
+    elseif message.type == "frame" and cache.picture then
+      -- rcrender answers the next request only when something has changed.
+      cache.wake = 0
+      self:redraw()
     elseif message.type == "frame" then
       -- A frame for an earlier size is followed by one for this size.
       if message.columns == cache.width and message.rows == cache.height then
@@ -343,6 +392,7 @@ local function start(self)
   if cache.screen then return end
   cache.lines, cache.screen = {}, new_screen()
   cache.token = self.id .. "-" .. rex.time.now()
+  cache.picture = PICTURES and not self.options.text and PICTURES .. "/rcli-" .. cache.token .. ".png" or nil
 end
 
 -- Says so when the player has gone without a word. It calls at least every five seconds.
@@ -361,7 +411,10 @@ local function start_player(self)
   self.cache.silence = 0
   local _, problem = rex.call("client.action", {
     action = PLAY,
-    args = { rcli_block = self.id, token = self.cache.token, path = self.options.path, rcli = RCLI },
+    args = {
+      rcli_block = self.id, token = self.cache.token, path = self.options.path, rcli = RCLI,
+      rcrender = RCRENDER, picture = self.cache.picture,
+    },
   })
   if problem then
     fail(self, "Can't start rcli. Is setup() in init.lua, as the README says? " .. tostring(problem))
@@ -383,7 +436,7 @@ rex.block_type{
   name = "codes.ingram.rcli.document",
   title = "RemoteCompose",
   description = "Plays a RemoteCompose document with rcli.",
-  options = { path = "string" },
+  options = { path = "string", text = "boolean?" },
   events = {
     host_action = { id = "string", name = "string", value = "string" },
     player_input = { token = "string", line = "string" },
@@ -453,7 +506,14 @@ rex.block_type{
       return
     end
     local width, height = frame.width, frame.height
-    if cache.width ~= width or cache.height ~= height then
+    local shape
+    if cache.picture then
+      width = math.min(width, PICTURE_COLUMNS)
+      kit.stream(self, frame, cache.picture, { fps = 30 })
+      shape = cache.rexkit_cell and cache.rexkit_cell.tall / cache.rexkit_cell.wide
+    end
+    if cache.width ~= width or cache.height ~= height or cache.shape ~= shape then
+      cache.shape = shape
       local first = not cache.width
       cache.width, cache.height, cache.screen = width, height, new_screen()
       -- Every size is sent, even one that has already changed again: rcli draws the whole document
