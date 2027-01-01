@@ -2,7 +2,6 @@ package codes.ingram.rcli.ansi.paint
 
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import codes.ingram.rcli.core.context.DecodedBitmap
-import codes.ingram.rcli.core.context.TerminalRemoteContext
 import codes.ingram.rcli.core.paint.ColorFilterSpec
 import codes.ingram.rcli.core.paint.Matrix2D
 import codes.ingram.rcli.core.surface.Cell
@@ -88,8 +87,7 @@ internal class HalfBlockBitmapDrawer(private val owner: StandardPaintContext) {
   }
 
   private fun lookupBitmap(id: Int): DecodedBitmap? {
-    val terminalContext = owner.context as? TerminalRemoteContext ?: return null
-    val bitmap = terminalContext.getBitmap(id) ?: return null
+    val bitmap = owner.resolveBitmap(id) ?: return null
     return if (bitmap.width > 0 && bitmap.height > 0) bitmap else null
   }
 
