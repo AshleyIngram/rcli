@@ -10,7 +10,7 @@ fun main(args: Array<String>) {
   require(args.isNotEmpty()) {
     "Expected command: report <outDir> [gitSha] | " +
       "diff <baselineJson> <currentJson> <outMd> | site <outDir> [gitSha] | " +
-      "gallery <outDir> [fullCorpus] [upstreamCorpusDir] [dashboardHref]"
+      "gallery <outDir> [fullCorpus] [upstreamCorpusDir] [dashboardHref] | demos <outDir>"
   }
   when (val cmd = args[0]) {
     "report" -> {
@@ -47,6 +47,10 @@ fun main(args: Array<String>) {
       ConformanceSiteGenerator.generateSite(report, outDir)
     }
     "gallery" -> runGalleryCommand(args)
+    "demos" -> {
+      require(args.size >= 2) { "Usage: demos <outDir>" }
+      DemoPreviewGallery.writeAll(Path.of(args[1]))
+    }
     else -> throw IllegalArgumentException("Unknown conformance command: $cmd")
   }
 }
