@@ -1,8 +1,8 @@
 package codes.ingram.rcli.lib
 
-import androidx.compose.remote.core.CoreDocument
+import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.RemoteClock
-import androidx.compose.remote.core.RemoteComposeBuffer
+import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.SystemClock
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
@@ -12,13 +12,14 @@ import codes.ingram.rcli.core.events.HostActionEvent
 import codes.ingram.rcli.core.events.RenderResult
 import codes.ingram.rcli.core.inspect.DocumentInspection
 import codes.ingram.rcli.core.inspect.DocumentInspector
+import codes.ingram.rcli.core.player.RemoteDocumentDecoder
 import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.profile.AnsiLevel
 import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalFrameEmitter
 import codes.ingram.rcli.core.surface.TerminalMetrics
-import java.io.ByteArrayInputStream
+import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 
 /**
  * Factory creating a protocol-specific [TerminalFrameEmitter] bound to a target [EmbeddedViewport].
@@ -51,19 +52,53 @@ public class RcliPlayer(
    * @throws IllegalArgumentException if [bytes] is empty or malformed.
    */
   public fun inspect(bytes: ByteArray): DocumentInspection {
-    val copy = bytes.copyOf()
-    // Run the hardened, bounds-checked decoder and context initializer before building the
-    // inspection view so malformed or hostile streams fail fast with IllegalArgumentException.
-    // Use a no-op BitmapLoader so static inspection never triggers image decoding or I/O.
-    TerminalDocumentPlayer(
-        profile = profile,
-        clock = clock,
-        bitmapLoader = NO_OP_BITMAP_LOADER,
-      )
-      .load(copy)
-    val buffer = RemoteComposeBuffer.fromInputStream(ByteArrayInputStream(copy))
-    val document = CoreDocument(clock).apply { initFromBuffer(buffer) }
+    val document = RemoteDocumentDecoder.decode(bytes, clock)
     return DocumentInspector.inspect(document, profile)
+  }
+
+  /**
+   * Validates, loads, and measures a RemoteCompose `.rc` stream ([bytes]) at [metrics] and [theme],
+   * returning its canonical Tier 2 layout tree dump (or `""` if the document has no root layout
+   * component).
+   *
+   * Uses a no-op [BitmapLoader] so layout inspection never triggers image decoding or I/O.
+   *
+   * @throws IllegalArgumentException if [bytes] is empty or malformed.
+   */
+  public fun inspectLayout(
+    bytes: ByteArray,
+    metrics: TerminalMetrics = TerminalMetrics(columns = 80, rows = 24),
+    theme: TerminalTheme = TerminalTheme.UNKNOWN,
+  ): String {
+    val closeables = mutableListOf<AutoCloseable>()
+    val trackingProfile =
+      object : TerminalProfile by profile {
+        override fun createPaintContext(
+          context: RemoteContext,
+          metrics: TerminalMetrics,
+          surface: TerminalSurfaceWriter,
+        ): PaintContext =
+          profile.createPaintContext(context, metrics, surface).also { pc ->
+            if (pc is AutoCloseable) closeables.add(pc)
+          }
+      }
+    return try {
+      val docPlayer =
+        TerminalDocumentPlayer(
+          profile = trackingProfile,
+          clock = clock,
+          bitmapLoader = NO_OP_BITMAP_LOADER,
+        )
+      docPlayer.setViewport(metrics)
+      docPlayer.setTheme(theme)
+      docPlayer.load(bytes)
+      docPlayer.renderFrame()
+      docPlayer.dumpLayoutTree()
+    } finally {
+      for (closeable in closeables.asReversed()) {
+        runCatching { closeable.close() }
+      }
+    }
   }
 
   /**

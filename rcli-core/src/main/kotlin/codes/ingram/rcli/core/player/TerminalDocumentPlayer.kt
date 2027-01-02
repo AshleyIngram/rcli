@@ -5,11 +5,9 @@ import androidx.compose.remote.core.Operation
 import androidx.compose.remote.core.Operations
 import androidx.compose.remote.core.PaintContext
 import androidx.compose.remote.core.RemoteClock
-import androidx.compose.remote.core.RemoteComposeBuffer
 import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.VariableSupport
 import androidx.compose.remote.core.operations.ConditionalOperations
-import androidx.compose.remote.core.operations.Header
 import androidx.compose.remote.core.operations.RootContentBehavior
 import androidx.compose.remote.core.operations.Theme
 import androidx.compose.remote.core.operations.layout.Container
@@ -27,8 +25,6 @@ import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.MutableTerminalSurface
 import codes.ingram.rcli.core.surface.TerminalMetrics
-import java.io.ByteArrayInputStream
-import java.io.DataInputStream
 import java.util.Collections
 import java.util.IdentityHashMap
 
@@ -79,8 +75,7 @@ public class TerminalDocumentPlayer(
    * previously loaded document state.
    */
   public fun load(bytes: ByteArray): ProfileCompatibilityReport {
-    require(bytes.isNotEmpty()) { "RemoteCompose document bytes must not be empty" }
-    val newDocument = decodeDocument(bytes, clock)
+    val newDocument = RemoteDocumentDecoder.decode(bytes, clock)
     val newContext =
       TerminalRemoteContext(
         clock = clock,
@@ -592,72 +587,6 @@ private fun resolveNextWakeDelayMs(
     stateWakeMs > 1 -> stateWakeMs.toLong()
     else -> null
   }
-
-private const val HEADER_VERSION_PREFIX_BYTES: Int = 13
-private const val HEADER_MAGIC_THRESHOLD: Int = 0x10000
-private const val HEADER_MAJOR_VERSION_MASK: Int = 0xFFFF
-
-private fun validateHeaderPrefix(bytes: ByteArray) {
-  require(bytes.size >= HEADER_VERSION_PREFIX_BYTES) {
-    "Truncated RemoteCompose header: expected at least $HEADER_VERSION_PREFIX_BYTES bytes, " +
-      "got ${bytes.size}"
-  }
-  val input = DataInputStream(ByteArrayInputStream(bytes))
-  val opCode = input.readUnsignedByte()
-  require(opCode == Operations.HEADER) {
-    "Invalid RemoteCompose header opcode: expected ${Operations.HEADER}, got $opCode"
-  }
-  val rawMajor = input.readInt()
-  val minor = input.readInt()
-  val patch = input.readInt()
-  val major =
-    if (rawMajor < HEADER_MAGIC_THRESHOLD) {
-      rawMajor
-    } else {
-      rawMajor and HEADER_MAJOR_VERSION_MASK
-    }
-  require(major >= 1 && minor >= 0 && patch >= 0) {
-    "Invalid RemoteCompose header version: $major.$minor.$patch"
-  }
-}
-
-private fun decodeDocument(bytes: ByteArray, clock: RemoteClock): CoreDocument {
-  val decodeResult = runCatching {
-    validateHeaderPrefix(bytes)
-    val header = Header.readDirect(ByteArrayInputStream(bytes))
-    val wireBuffer = BoundsCheckedWireBuffer(bytes.copyOf())
-    val apiLevel = Header.peekApiLevel(wireBuffer)
-    val profiles = if (apiLevel >= REMOTE_COMPOSE_API_LEVEL_V7) header.profiles else 0
-    val buffer =
-      RemoteComposeBuffer().apply {
-        setBuffer(wireBuffer)
-        installBoundsCheckedCompanionOperations(apiLevel = apiLevel, profiles = profiles)
-      }
-    val decoded = CoreDocument(clock).apply { initFromBuffer(buffer) }
-    val finalWireBuffer = buffer.buffer
-    require(finalWireBuffer.index <= finalWireBuffer.size()) {
-      "Truncated RemoteCompose stream: read index ${finalWireBuffer.index} > " +
-        "size ${finalWireBuffer.size()}"
-    }
-    decoded
-  }
-  val failure = decodeResult.exceptionOrNull()
-  if (failure != null) {
-    if (failure is Error) throw failure
-    throw IllegalArgumentException(
-      "Failed to decode RemoteCompose document: ${failure.message}",
-      failure,
-    )
-  }
-  val decoded = decodeResult.getOrThrow()
-  require(decoded.operations.firstOrNull() is Header) {
-    "Invalid RemoteCompose document: missing leading Header operation"
-  }
-  require(decoded.operations.count { it is Header } == 1) {
-    "Invalid RemoteCompose document: unexpected duplicate Header operations"
-  }
-  return decoded
-}
 
 private fun TerminalTheme.toRemoteTheme(): Int =
   when (this) {

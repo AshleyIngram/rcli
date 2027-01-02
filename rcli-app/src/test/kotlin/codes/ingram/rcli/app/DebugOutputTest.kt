@@ -37,7 +37,7 @@ class DebugOutputTest {
 
   @Test
   fun inspect_documentPrintsDebugMessages_keepsThemOffStandardOutput() {
-    assertDebugOutputOnStderr(InspectCommand(), documentFile())
+    assertDebugOutputOnStderr(InspectCommand(), "--layout ${documentFile()}")
   }
 
   private fun documentFile(): String =
