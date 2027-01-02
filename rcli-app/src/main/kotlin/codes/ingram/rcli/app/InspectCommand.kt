@@ -3,7 +3,6 @@ package codes.ingram.rcli.app
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.core.inspect.DocumentInspection
 import codes.ingram.rcli.core.inspect.NamedVariableInfo
-import codes.ingram.rcli.core.player.TerminalDocumentPlayer
 import codes.ingram.rcli.core.profile.OpcodeDiagnostic
 import codes.ingram.rcli.core.profile.ProfileCompatibilityReport
 import codes.ingram.rcli.core.profile.TerminalProfile
@@ -69,7 +68,15 @@ public class InspectCommand : CliktCommand(name = "inspect") {
       try {
         withDebugOutputOnStderr {
           val result = player.inspect(bytes)
-          val tree = if (showLayout) measureLayoutTree(bytes, profile, clock) else null
+          val tree =
+            if (showLayout) {
+              player.inspectLayout(
+                bytes = bytes,
+                metrics = TerminalMetrics(columns = DEFAULT_COLS, rows = DEFAULT_ROWS),
+              )
+            } else {
+              null
+            }
           result to tree
         }
       } catch (e: IllegalArgumentException) {
@@ -84,23 +91,6 @@ public class InspectCommand : CliktCommand(name = "inspect") {
     } else {
       echo(formatInspectionText(file, inspection, layoutTree, showOps, showVars))
     }
-  }
-
-  private fun measureLayoutTree(
-    bytes: ByteArray,
-    profile: TerminalProfile,
-    clock: ManualRemoteClock,
-  ): String {
-    val docPlayer =
-      TerminalDocumentPlayer(
-        profile = profile,
-        clock = clock,
-        bitmapLoader = NO_OP_BITMAP_LOADER,
-      )
-    docPlayer.setViewport(TerminalMetrics(columns = DEFAULT_COLS, rows = DEFAULT_ROWS))
-    docPlayer.load(bytes.copyOf())
-    docPlayer.renderFrame()
-    return docPlayer.dumpLayoutTree()
   }
 
   private companion object {

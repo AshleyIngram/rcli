@@ -1,15 +1,22 @@
 package codes.ingram.rcli.lib
 
 import androidx.compose.remote.core.Operations
+import androidx.compose.remote.core.PaintContext
+import androidx.compose.remote.core.RemoteContext
 import androidx.compose.remote.core.operations.NamedVariable
+import androidx.compose.remote.core.operations.layout.ContainerEnd
+import androidx.compose.remote.core.operations.layout.RootLayoutComponent
+import androidx.compose.remote.core.operations.layout.managers.BoxLayout
 import codes.ingram.rcli.ansi.StandardTerminalProfile
 import codes.ingram.rcli.ansi.emit.StandardFrameEmitter
 import codes.ingram.rcli.core.context.BitmapLoader
 import codes.ingram.rcli.core.context.DecodedBitmap
 import codes.ingram.rcli.core.profile.AnsiLevel
+import codes.ingram.rcli.core.profile.TerminalProfile
 import codes.ingram.rcli.core.profile.TerminalTheme
 import codes.ingram.rcli.core.surface.TerminalColor
 import codes.ingram.rcli.core.surface.TerminalMetrics
+import codes.ingram.rcli.core.surface.TerminalSurfaceWriter
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.assertFailsWith
 import org.junit.jupiter.api.Test
@@ -102,6 +109,71 @@ class RcliPlayerTest {
     assertThat(experimentalInspection.apiLevel).isEqualTo(8)
     assertThat(experimentalInspection.compatibilityReport.diagnostics.map { it.opcode })
       .contains(Operations.CLICK_AREA)
+  }
+
+  @Test
+  fun inspectLayout_layoutNonLayoutAndMalformedDocuments_returnsTreeEmptyOrThrows() {
+    var bitmapLoaderCalls = 0
+    val countingLoader = BitmapLoader { _, _, _, _, _ ->
+      bitmapLoaderCalls++
+      DecodedBitmap(1, 1, intArrayOf(0xFFFFFFFF.toInt()))
+    }
+    val player = RcliPlayer.standard(bitmapLoader = countingLoader)
+
+    // Layout document: returns canonical Tier 2 layout tree measured at the requested viewport.
+    val layoutBytes = encodeDocument { wb ->
+      writeV8Header(wb, width = 200, height = 100)
+      RootLayoutComponent.apply(wb, 1)
+      BoxLayout.apply(wb, 2, 1, 0, 0)
+      ContainerEnd.apply(wb)
+      ContainerEnd.apply(wb)
+    }
+    val tree = player.inspectLayout(layoutBytes, TerminalMetrics(columns = 20, rows = 5))
+    assertThat(tree).contains("LAYOUT id=1 type=RootLayoutComponent")
+    assertThat(tree).contains("LAYOUT id=2 type=BoxLayout")
+
+    // Non-layout document: returns empty string and never invokes bitmapLoader.
+    assertThat(player.inspectLayout(encodeBitmapDocument())).isEmpty()
+    assertThat(bitmapLoaderCalls).isEqualTo(0)
+
+    // Negative control: malformed bytes fail fast with IllegalArgumentException.
+    assertFailsWith<IllegalArgumentException> { player.inspectLayout(ByteArray(0)) }
+  }
+
+  @Test
+  fun inspectLayout_autoCloseablePaintContext_closesOnSuccessAndFailure() {
+    val baseProfile = StandardTerminalProfile()
+    var created = 0
+    var closed = 0
+    var failDuringDraw = false
+    val profile =
+      object : TerminalProfile by baseProfile {
+        override fun createPaintContext(
+          context: RemoteContext,
+          metrics: TerminalMetrics,
+          surface: TerminalSurfaceWriter,
+        ): PaintContext {
+          created++
+          return AutoCloseablePaintContext(
+            context = context,
+            delegate = baseProfile.createPaintContext(context, metrics, surface),
+            onClose = { closed++ },
+            shouldFailDraw = { failDuringDraw },
+          )
+        }
+      }
+    val player = RcliPlayer.custom(profile, FrameEmitterFactory { RecordingFrameEmitter(it) })
+    val doc = encodeGreetingDocument("CloseMe")
+
+    // Success path closes the created PaintContext.
+    player.inspectLayout(doc)
+    assertThat(created).isGreaterThan(0)
+    assertThat(closed).isEqualTo(created)
+
+    // Failure path also closes the created PaintContext.
+    failDuringDraw = true
+    assertFailsWith<IllegalStateException> { player.inspectLayout(doc) }
+    assertThat(closed).isEqualTo(created)
   }
 
   @Test

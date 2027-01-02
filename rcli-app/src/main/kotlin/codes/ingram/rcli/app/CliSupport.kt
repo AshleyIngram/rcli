@@ -1,7 +1,6 @@
 package codes.ingram.rcli.app
 
 import androidx.compose.remote.core.RemoteClock
-import codes.ingram.rcli.core.context.BitmapLoader
 import codes.ingram.rcli.core.surface.CellGridSnapshot
 import codes.ingram.rcli.kitty.KittyFrameEmitter
 import codes.ingram.rcli.kitty.KittyFrameEmitterConfig
@@ -14,8 +13,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
 import java.time.ZoneOffset
-
-internal val NO_OP_BITMAP_LOADER: BitmapLoader = BitmapLoader { _, _, _, _, _ -> null }
 
 internal fun cliError(message: String, cause: Exception): CliktError =
   CliktError(message = message, cause = cause, statusCode = 1, printError = true)
