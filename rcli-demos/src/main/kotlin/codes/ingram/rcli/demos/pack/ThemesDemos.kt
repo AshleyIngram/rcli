@@ -49,8 +49,13 @@ internal object ThemesDemos {
         column(mod().fillMaxSize().backgroundId(canvas).padding(8, 16, 8, 16)) {
           flow(mod().fillMaxWidth(), FlowLayout.SPACE_BETWEEN, FlowLayout.TOP) {
             box(mod().padding(0, 0, 8, 0)) { tText("Adaptive Theme", fg, bold = true) }
-            cBox(mod().width(184).backgroundId(accent).padding(8, 0, 8, 0)) {
-              text(modeId, modifier = mod().width(168).height(16), textStyleId = style)
+            cBox(mod().width(184).backgroundId(accent)) {
+              text(
+                modeId,
+                modifier = mod().width(184).height(16),
+                textStyleId = style,
+                overflow = CoreText.OVERFLOW_VISIBLE,
+              )
             }
           }
           gap()

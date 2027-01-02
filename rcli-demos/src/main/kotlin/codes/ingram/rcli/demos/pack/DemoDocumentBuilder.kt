@@ -87,8 +87,20 @@ internal fun RemoteComposeContext.page(t: String, s: String, b: RemoteComposeCon
     }
   }
 
-internal fun RemoteComposeContext.demoText(s: String, c: Int, bold: Boolean = false) =
-  text(s, mod(), c, fontSize = FONT_PX, fontWeight = if (bold) 700f else 400f)
+internal fun RemoteComposeContext.demoText(
+  s: String,
+  c: Int,
+  bold: Boolean = false,
+  overflow: Int = CoreText.OVERFLOW_VISIBLE,
+) =
+  text(
+    s,
+    mod(),
+    c,
+    fontSize = FONT_PX,
+    fontWeight = if (bold) 700f else 400f,
+    overflow = overflow,
+  )
 
 internal fun RemoteComposeContext.demoThemedColor(light: Int, dark: Int): Short =
   writer.addThemedColor("rcli_theme", 0.toShort(), 0.toShort(), light, dark)
@@ -240,6 +252,7 @@ internal fun RemoteComposeContext.dynamicText(
     fontSize = FONT_PX,
     fontWeight = if (bold) 700f else 400f,
     textAlign = if (centered) CoreText.TEXT_ALIGN_CENTER else CoreText.TEXT_ALIGN_LEFT,
+    overflow = CoreText.OVERFLOW_VISIBLE,
     maxLines = 1,
   )
 }

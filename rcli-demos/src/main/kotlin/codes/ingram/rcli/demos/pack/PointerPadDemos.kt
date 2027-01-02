@@ -64,7 +64,7 @@ internal fun pointerPadDocument(): ByteArray =
       val readoutId =
         textMerge(textCreateId("X:"), xText, textCreateId("px  Y:"), yText, textCreateId("px"))
       flow(mod().fillMaxWidth(), FlowLayout.SPACE_BETWEEN, FlowLayout.TOP) {
-        dynamicText(readoutId, EMERALD, widthPx = 152)
+        dynamicText(readoutId, EMERALD, widthPx = 176)
         demoText("Drag anywhere in pad", FG_MUTED)
       }
     }

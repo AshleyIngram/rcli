@@ -1,5 +1,6 @@
 package codes.ingram.rcli.demos.pack
 
+import androidx.compose.remote.core.operations.layout.managers.CoreText
 import androidx.compose.remote.core.operations.layout.modifiers.GraphicsLayerModifierOperation
 import androidx.compose.remote.core.operations.paint.PaintBundle
 import androidx.compose.remote.creation.RemoteComposeContext
@@ -120,7 +121,8 @@ private fun RemoteComposeContext.graphicsLayerCard() =
         .card(AMBER, bg = LAYER_CARD_BG),
     ) {
       demoText("Alpha 0.72 Layer", AMBER, bold = true)
-      demoText("Crisp composited text", FG_PRIMARY)
+      // Wraps at 40 columns, where a visible overflow would draw over the card's border.
+      demoText("Crisp composited text", FG_PRIMARY, overflow = CoreText.OVERFLOW_CLIP)
     }
     gap()
     val rotatedLayer =
