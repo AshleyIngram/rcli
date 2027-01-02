@@ -108,7 +108,7 @@ def comment_body(before, after, demos, commit):
     head = os.environ["HEAD_SHA"][:7]
     lines = [MARKER, "### Terminal previews", ""]
     if not demos:
-        lines.append(f"No demo's terminal output changes in {head}.")
+        lines.append(f"No demo looks different in the terminal in {head}.")
         return "\n".join(lines)
 
     def image(side, images, demo, missing):
@@ -117,8 +117,8 @@ def comment_body(before, after, demos, commit):
         url = f"https://raw.githubusercontent.com/{REPO}/{commit}/{side}/{demo}.png"
         return f'<a href="{url}"><img src="{url}" width="400" alt="{demo}, {side}"></a>'
 
-    noun = "demo changes" if len(demos) == 1 else "demos change"
-    lines += [f"The terminal output of {len(demos)} {noun} in {head}.", ""]
+    count = "1 demo looks" if len(demos) == 1 else f"{len(demos)} demos look"
+    lines += [f"{count} different in the terminal in {head}.", ""]
     for demo in demos[:MAX_DEMOS]:
         lines += [
             f"**{demo}**",

@@ -48,12 +48,13 @@ class CommentTerminalPreviewsTest(unittest.TestCase):
 
     def test_commentBody_newAndRemovedDemos_showsOneImageEach(self):
         body = previews.comment_body({"old": PNG}, {"fresh": PNG}, ["fresh", "old"], "c0")
+        self.assertIn("2 demos look different", body)
         self.assertIn("| *new* | <a href=", body)
         self.assertIn("| *removed* |", body)
         self.assertIn("owner/repo/c0/before/old.png", body)
 
     def test_commentBody_noDemos_saysSo(self):
-        self.assertIn("No demo's terminal output", previews.comment_body({}, {}, [], None))
+        self.assertIn("No demo looks different", previews.comment_body({}, {}, [], None))
 
 
 if __name__ == "__main__":
