@@ -40,9 +40,11 @@ public class RcliPlayer(
   /** Active [TerminalProfile] used for compatibility checks and rendering. */
   public val profile: TerminalProfile,
   private val emitterFactory: FrameEmitterFactory,
-  private val clock: RemoteClock = SystemClock(),
+  clock: RemoteClock = SystemClock(),
   private val bitmapLoader: BitmapLoader = DefaultBitmapLoader,
 ) {
+  private val clock: RemoteClock = if (clock === RemoteClock.SYSTEM) SystemClock() else clock
+
   /**
    * Validates and inspects a RemoteCompose `.rc` stream ([bytes]), returning its metadata, named
    * variables, and [codes.ingram.rcli.core.profile.ProfileCompatibilityReport] for [profile].
@@ -213,25 +215,6 @@ public class RcliPlayer(
 
   internal fun createEmitter(viewport: EmbeddedViewport): TerminalFrameEmitter =
     emitterFactory.create(viewport)
-
-  internal fun openStreamView(
-    profile: TerminalProfile,
-    viewport: EmbeddedViewport,
-    initialTheme: TerminalTheme,
-    onHostAction: (HostActionEvent) -> Unit,
-  ): EmbeddedRemoteComposeView =
-    EmbeddedRemoteComposeView(
-      EmbeddedViewConfig(
-        profile = profile,
-        emitterFactory = emitterFactory,
-        clock = if (clock === RemoteClock.SYSTEM) SystemClock() else clock,
-        bitmapLoader = bitmapLoader,
-        initialTheme = initialTheme,
-        onHostAction = onHostAction,
-        onHaptic = {},
-      ),
-      viewport,
-    )
 
   public companion object {
     private val NO_OP_BITMAP_LOADER: BitmapLoader = BitmapLoader { _, _, _, _, _ -> null }

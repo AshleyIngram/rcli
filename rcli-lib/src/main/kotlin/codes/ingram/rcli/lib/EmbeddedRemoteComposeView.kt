@@ -139,6 +139,13 @@ internal constructor(
   public val isClosed: Boolean
     get() = closed
 
+  /**
+   * Component ID of the currently focused visible focusable component, or `null` if this view is
+   * closed, no document is loaded, or no component currently holds focus.
+   */
+  public val focusedComponentId: Int?
+    get() = if (closed) null else player.focusedComponentId
+
   /** Hot stream emitting every [HostActionEvent] triggered by the loaded document. */
   public val hostActions: SharedFlow<HostActionEvent> = _hostActions.asSharedFlow()
 

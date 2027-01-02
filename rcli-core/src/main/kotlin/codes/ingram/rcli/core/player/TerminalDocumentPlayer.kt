@@ -353,6 +353,13 @@ public class TerminalDocumentPlayer(
   }
 
   /**
+   * Component ID of the currently focused visible focusable component, or `null` if no document is
+   * loaded or no component currently holds focus.
+   */
+  public val focusedComponentId: Int?
+    get() = resolveFocusedComponentId(context)
+
+  /**
    * Returns a deterministic snapshot of live tracked state IDs via
    * [TerminalRemoteContext.snapshotState].
    *
