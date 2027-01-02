@@ -1,0 +1,80 @@
+name: Terminal previews
+
+# Renders every demo's terminal output for a pull request and for its base, and keeps the images
+# that differ. A pull request from a fork gets a read-only token, so this workflow only uploads
+# them; terminal-previews-comment.yml posts the comment.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terminal-previews-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    name: Render terminal previews
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Test the comment script
+        run: python3 .github/scripts/comment_terminal_previews_test.py
+
+      - name: Render the pull request
+        run: |
+          ./gradlew :rcli-conformance:renderDemoPreviews
+          mkdir previews
+          cp -r rcli-conformance/build/reports/demo-previews previews/after
+
+      # The checkout is the pull request merged into its base, so its first parent is that base.
+      - name: Render the base
+        id: base
+        run: |
+          git worktree add ../base HEAD^1
+          cd ../base
+          if ! grep -q renderDemoPreviews rcli-conformance/build.gradle.kts; then
+            echo "The base has no renderDemoPreviews task yet, so there is nothing to compare."
+            exit 0
+          fi
+          ./gradlew :rcli-conformance:renderDemoPreviews
+          cp -r rcli-conformance/build/reports/demo-previews "$GITHUB_WORKSPACE/previews/before"
+          echo "rendered=true" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the images that differ
+        if: steps.base.outputs.rendered == 'true'
+        run: |
+          cd previews
+          for image in after/*.png; do
+            name="${image#after/}"
+            if cmp -s "before/$name" "$image"; then rm "before/$name" "$image"; fi
+          done
+          # An artifact can't be empty, and no change is a result too.
+          touch compared
+          ls before after
+
+      - name: Upload the images
+        if: steps.base.outputs.rendered == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: terminal-previews
+          path: previews/
+          retention-days: 7

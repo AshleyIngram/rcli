@@ -18,6 +18,7 @@ dependencies {
   implementation(project(":rcli-kitty"))
   implementation(project(":rcli-tty"))
   implementation(project(":rcli-lib"))
+  implementation(project(":rcli-demos"))
   implementation(libs.androidx.remote.creation.core)
   implementation(libs.androidx.remote.creation.compose)
   implementation(libs.androidx.remote.generator)
@@ -142,6 +143,19 @@ tasks.register<JavaExec>("diffConformanceReport") {
         diffMdFile.get().asFile.absolutePath,
       )
     },
+  )
+}
+
+val demoPreviewsDir = layout.buildDirectory.dir("reports/demo-previews")
+
+tasks.register<JavaExec>("renderDemoPreviews") {
+  group = "verification"
+  description = "Renders the Standard ANSI output of every demo to <demo id>.png."
+  classpath = sourceSets.main.get().runtimeClasspath
+  mainClass.set("codes.ingram.rcli.conformance.report.ConformanceMainKt")
+  outputs.dir(demoPreviewsDir)
+  argumentProviders.add(
+    CommandLineArgumentProvider { listOf("demos", demoPreviewsDir.get().asFile.absolutePath) },
   )
 }
 
